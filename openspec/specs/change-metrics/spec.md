@@ -6,7 +6,7 @@ change-metrics — requirements merged from change fix-metrics-model-and-spend.
 
 ### Requirement: Файл metrics.json є git-tracked журналом change-у
 
-Kit SHALL писати `openspec/changes/<name>/metrics.json` (після archive — у `openspec/changes/archive/YYYY-MM-DD-<name>/metrics.json`) зі схемою версії `2`: `version`, `change`, `createdAt`, `updatedAt`, `archivedAt` (`null` до фіналізації), `spend` (`inputTokens`, `outputTokens`, `totalTokens`, `costUsd`, `costUsdEstimated`), `spendByPlatform` (ключі `cursor`, `claude`, `amp` → `inputTokens`, `outputTokens`, `totalTokens`, `costUsd`, `costUsdEstimated`, `ampCredits`, `source`), `spendByModel` (масив `{ model, platform, inputTokens, outputTokens, totalTokens, costUsd, costUsdEstimated, ampCredits }`), `totals` (`sessions`, `durationMs`, `leadTimeMs`, `cloudSessions`), `phases` (ключ фази → `sessions`, `durationMs`, `startedAt`, `endedAt`, `leadTimeMs`, spend-поля включно з `costUsd` і `costUsdEstimated`, `agents`, `models`), `sessions` (масив записів), `pending` (`{ startedAt, role, platform, threadId, clientSource }` або `null`). Запис сесії SHALL містити `spendSource` (непорожній рядок), `ampCredits` (число або `null`), `costUsdEstimated` (число або `null`), `threadId` (Amp thread id, Cursor `conversationId`, або `null`), `sourceIds` (масив рядків id зібраних подій: Cursor `id`, Claude `message.id`, Amp `<thread>:<n>`; порожній, коли клієнт невідомий і немає `--collect`), `sourceTotals` (об'єкт `{ [id]: totalTokens }` для upgrade кумулятивних Cursor-рядків того самого id), `byModel` (масив `{ model, platform, inputTokens, outputTokens, totalTokens, costUsd, costUsdEstimated, costSource? }` — per-model агрегат цієї сесії) і опційно `models` (масив id), коли моделей більше однієї. Optional `byModel[].costSource`, when present, MUST be one of `api-estimate`, `api-estimate-fallback`, or `amp-usage`; absence means no applicable provenance. `costUsd` SHALL містити лише billed / self-report / Amp usage `Cost: $N`. `costUsdEstimated` SHALL містити лише оцінений USD і MUST NOT дублювати billed `costUsd`. Запис сесії MUST NOT містити масив per-message `sources`; per-message об'єкти живуть лише в пам'яті адаптера під час collect. Файл change-у з 8 сесій SHALL лишатись близько 1k рядків незалежно від кількості повідомлень. Файл MUST бути git-tracked (не в gitignored cache). Пошкоджений або відсутній JSON SHALL замінюватись default-об'єктом з тими самими ключами, без падіння CLI. Відсутні нові поля в legacy-файлі SHALL мержитись з default (`spendByPlatform` з трьома ключами і `null`-полями включно з `costUsdEstimated`, `spendByModel: []`, `sourceIds: []`, `sourceTotals: {}`, `byModel: []`, `spendSource: "unreported"`, `ampCredits: null`, `costUsdEstimated: null` на `spend` і сесіях). Legacy v1-файл із `sessions[].sources` SHALL нормалізуватись при читанні шляхом representation-only conversion: `sourceIds` = унікальні `sources[].id`, `sourceTotals` = `id → totalTokens`, `byModel` = агрегат `sources` за `platform` + `model`; після нормалізації ключ `sources` MUST бути відсутній. Schema-only migration MUST preserve every existing session numeric field and every existing top-level aggregate, including `spend`, `totals`, `spendByPlatform`, `spendByModel`, and `phases`; it MUST NOT recompute or invent consumer numbers. Derived fields without a legacy value SHALL remain null-honest. `metrics <name>` і `metrics <name> --json` SHALL читати v1 і v2 без запису на диск; `metrics <name> --migrate` SHALL переписати файл (включно з архівним) у v2 з цією exact numeric invariance і MUST NOT запускати recompute. Наступний звичайний persist/archive write після conversion SHALL додати свою сесію або contributions і перерахувати агрегати за звичайними правилами запису.
+Kit SHALL писати `openspec/changes/<name>/metrics.json` (після archive — у `openspec/changes/archive/YYYY-MM-DD-<name>/metrics.json`) зі схемою версії `2`: `version`, `change`, `createdAt`, `updatedAt`, `archivedAt` (`null` до фіналізації), `spend` (`inputTokens`, `outputTokens`, `totalTokens`, `costUsd`, `costUsdEstimated`), `spendByPlatform` (ключі `cursor`, `claude`, `amp`, `codex` → `inputTokens`, `outputTokens`, `totalTokens`, `costUsd`, `costUsdEstimated`, `ampCredits`, `source`), `spendByModel` (масив `{ model, platform, inputTokens, outputTokens, totalTokens, costUsd, costUsdEstimated, ampCredits }`), `totals` (`sessions`, `durationMs`, `leadTimeMs`, `cloudSessions`), `phases` (ключ фази → `sessions`, `durationMs`, `startedAt`, `endedAt`, `leadTimeMs`, spend-поля включно з `costUsd` і `costUsdEstimated`, `agents`, `models`), `sessions` (масив записів), `pending` (`{ startedAt, role, platform, threadId, clientSource }` або `null`). Запис сесії SHALL містити `spendSource` (непорожній рядок), `ampCredits` (число або `null`), `costUsdEstimated` (число або `null`), `threadId` (Amp thread id, Cursor `conversationId`, або `null`), `sourceIds` (масив рядків id зібраних подій: Cursor `id`, Claude `message.id`, Amp `<thread>:<n>`, Codex `session_id`; порожній, коли клієнт невідомий і немає `--collect`), `sourceTotals` (об'єкт `{ [id]: totalTokens }` для upgrade кумулятивних Cursor-рядків того самого id), `byModel` (масив `{ model, platform, inputTokens, outputTokens, totalTokens, costUsd, costUsdEstimated, costSource? }` — per-model агрегат цієї сесії) і опційно `models` (масив id), коли моделей більше однієї. Optional `byModel[].costSource`, when present, MUST be one of `api-estimate`, `api-estimate-fallback`, or `amp-usage`; absence means no applicable provenance. `costUsd` SHALL містити лише billed / self-report / Amp usage `Cost: $N`. `costUsdEstimated` SHALL містити лише оцінений USD і MUST NOT дублювати billed `costUsd`. Запис сесії MUST NOT містити масив per-message `sources`; per-message об'єкти живуть лише в пам'яті адаптера під час collect. Файл change-у з 8 сесій SHALL лишатись близько 1k рядків незалежно від кількості повідомлень. Файл MUST бути git-tracked (не в gitignored cache). Пошкоджений або відсутній JSON SHALL замінюватись default-об'єктом з тими самими ключами, без падіння CLI. Відсутні нові поля в legacy-файлі SHALL мержитись з default (`spendByPlatform` з чотирма ключами (`cursor`, `claude`, `amp`, `codex`) і `null`-полями включно з `costUsdEstimated`, `spendByModel: []`, `sourceIds: []`, `sourceTotals: {}`, `byModel: []`, `spendSource: "unreported"`, `ampCredits: null`, `costUsdEstimated: null` на `spend` і сесіях). Legacy v1-файл із `sessions[].sources` SHALL нормалізуватись при читанні шляхом representation-only conversion: `sourceIds` = унікальні `sources[].id`, `sourceTotals` = `id → totalTokens`, `byModel` = агрегат `sources` за `platform` + `model`; після нормалізації ключ `sources` MUST бути відсутній. Schema-only migration MUST preserve every existing session numeric field and every existing top-level aggregate, including `spend`, `totals`, `spendByPlatform`, `spendByModel`, and `phases`; it MUST NOT recompute or invent consumer numbers. Derived fields without a legacy value SHALL remain null-honest. `metrics <name>` і `metrics <name> --json` SHALL читати v1 і v2 без запису на диск; `metrics <name> --migrate` SHALL переписати файл (включно з архівним) у v2 з цією exact numeric invariance і MUST NOT запускати recompute. Наступний звичайний persist/archive write після conversion SHALL додати свою сесію або contributions і перерахувати агрегати за звичайними правилами запису.
 
 #### Scenario: Restore створює валідний скелет
 
@@ -28,7 +28,7 @@ Kit SHALL писати `openspec/changes/<name>/metrics.json` (після archiv
 
 - **GIVEN** `metrics.json` без полів `spendByPlatform` і `spendByModel`
 - **WHEN** виконується persist без `--no-metrics`
-- **THEN** файл після запису містить `spendByPlatform` з ключами `cursor`, `claude`, `amp`
+- **THEN** файл після запису містить `spendByPlatform` з ключами `cursor`, `claude`, `amp`, `codex`
 - **AND** exit code 0
 
 #### Scenario: Legacy сесія без spendSource читається як unreported
@@ -66,6 +66,12 @@ Kit SHALL писати `openspec/changes/<name>/metrics.json` (після archiv
 - **WHEN** виконується `metrics x --migrate`
 - **THEN** файл на диску має `version: 2` і ті самі session numeric fields, `spend`, `totals`, `spendByPlatform`, `spendByModel` і `phases`
 - **AND** schema-only `--migrate` не запускає recompute
+#### Scenario: Legacy three-key spendByPlatform gains codex
+
+- **GIVEN** `spendByPlatform` has only `cursor`, `claude`, and `amp`, and `cursor.totalTokens` is `12`
+- **WHEN** persist runs without `--no-metrics`
+- **THEN** the written object also has `codex`
+- **AND** `spendByPlatform.cursor.totalTokens` is still `12`
 
 ### Requirement: Restore записує старт сесії, persist — її закриття
 
@@ -106,9 +112,9 @@ Persist без `pending` і без `--started-at` SHALL надрукувати �
 
 ### Requirement: Restore фіксує клієнта сесії, persist йде його флоу
 
-`handoff --restore` SHALL визначити клієнта сесії і записати його в `pending`: `platform` (`cursor` | `claude` | `amp` | `null`), `threadId` (Amp thread id, або Cursor `conversationId`, або `null`), `clientSource` (непорожній рядок джерела). Резолв клієнта: `--platform` / `AOK_PLATFORM` → `AMP_CURRENT_THREAD` / `AMP_THREAD_ID` → `CURSOR_AGENT` / `CURSOR_CONVERSATION_ID` → Claude Code env → батьківський процес `amp` і/або свіжий `~/.local/share/amp/session.json` `lastThreadByTerminal[tty]` (вікно свіжості ≤ 2h; `/dev/null` і pipe MUST NOT рахуватись як tty) → якщо env і Amp parent не перемогли, свіжий `session.json` `lastThreadId` (те саме вікно ≤ 2h; свіжість з кореневого `updatedAt`, інакше mtime файла) з `clientSource: amp-session-last` → якщо `lastThreadId` порожній, але `session.json` існує і свіжий — перший id `amp threads list` з `clientSource: amp-session-list` → `null`. Якщо батько є `amp` і tty немає, `pending.threadId` SHALL братися з першого id `amp threads list` (`clientSource: amp-threads-list`), MUST NOT з `session.json` `lastThreadId`. Для cursor непорожній `CURSOR_CONVERSATION_ID` SHALL стати `pending.threadId`; на persist без `pending` той самий env SHALL стати `session.threadId` (id, використаний як фільтр collect, MUST бути записаний у сесію). Amp env MUST перемагати Cursor env. `agentMode` (`low`/`medium`/`high`/`ultra`) MUST NOT ставати `session.model`.
+`handoff --restore` SHALL визначити клієнта сесії і записати його в `pending`: `platform` (`cursor` | `claude` | `amp` | `codex` | `null`), `threadId` (Amp thread id, або Cursor `conversationId`, або `null`), `clientSource` (непорожній рядок джерела). Резолв клієнта: `--platform` / `AOK_PLATFORM` → `AMP_CURRENT_THREAD` / `AMP_THREAD_ID` → `CURSOR_AGENT` / `CURSOR_CONVERSATION_ID` → Claude Code env → батьківський процес `codex` (`clientSource: codex-parent`; `threadId` = `session_id` свіжого rollout цього cwd, інакше `null`) → батьківський процес `amp` і/або свіжий `~/.local/share/amp/session.json` `lastThreadByTerminal[tty]` (вікно свіжості ≤ 2h; `/dev/null` і pipe MUST NOT рахуватись як tty) → якщо env і Amp parent не перемогли, свіжий `session.json` `lastThreadId` (те саме вікно ≤ 2h; свіжість з кореневого `updatedAt`, інакше mtime файла) з `clientSource: amp-session-last` → якщо `lastThreadId` порожній, але `session.json` існує і свіжий — перший id `amp threads list` з `clientSource: amp-session-list` → якщо досі `null`, найновіший `~/.codex/sessions/**/rollout-*.jsonl` не старший за 2h із `session_meta.payload.cwd` = cwd (`clientSource: codex-rollout`, `threadId` = `payload.session_id`) → `null`. `CODEX_HOME` лише переносить каталог sessions і сам MUST NOT обирати platform `codex`. Якщо батько є `amp` і tty немає, `pending.threadId` SHALL братися з першого id `amp threads list` (`clientSource: amp-threads-list`), MUST NOT з `session.json` `lastThreadId`. Для cursor непорожній `CURSOR_CONVERSATION_ID` SHALL стати `pending.threadId`; на persist без `pending` той самий env SHALL стати `session.threadId` (id, використаний як фільтр collect, MUST бути записаний у сесію). Amp env MUST перемагати Cursor env. `agentMode` (`low`/`medium`/`high`/`ultra`) MUST NOT ставати `session.model`.
 
-`handoff <name>` SHALL резолвити `session.platform` так: `--platform` → `AOK_PLATFORM` → `pending.platform` → host env → transient sources. Коли резолвлений клієнт є `amp` / `cursor` / `claude`, persist SHALL зібрати spend лише цього клієнта навіть без `--collect`. Amp-флоу: `amp threads export <pending.threadId>` (бінар `AOK_AMP_BIN` або `amp`; fail-open) плюс локальні `threads/*.json` **лише цього thread id**. Persist і archive MUST NOT викликати `listRecentAmpThreadIds`; без thread id (`pending.threadId`, `--amp-thread`, `AMP_CURRENT_THREAD` / `AMP_THREAD_ID`) Amp-флоу MUST пропустити локальні `threads/*.json` з note у stderr. Cost треда, чий id уже є `threadId` попередньої сесії, MUST NOT додаватись до нової сесії. Cursor-флоу: hook-файл з фільтром conversationId. Claude-флоу: `~/.claude/projects`. `--collect` SHALL як і раніше запускати всі три адаптери. Відсутній Amp CLI MUST NOT валити persist.
+`handoff <name>` SHALL резолвити `session.platform` так: `--platform` → `AOK_PLATFORM` → `pending.platform` → host env → transient sources. Коли резолвлений клієнт є `amp` / `cursor` / `claude` / `codex`, persist SHALL зібрати spend лише цього клієнта навіть без `--collect`. Amp-флоу: `amp threads export <pending.threadId>` (бінар `AOK_AMP_BIN` або `amp`; fail-open) плюс локальні `threads/*.json` **лише цього thread id**. Persist і archive MUST NOT викликати `listRecentAmpThreadIds`; без thread id (`pending.threadId`, `--amp-thread`, `AMP_CURRENT_THREAD` / `AMP_THREAD_ID`) Amp-флоу MUST пропустити локальні `threads/*.json` з note у stderr. Cost треда, чий id уже є `threadId` попередньої сесії, MUST NOT додаватись до нової сесії. Cursor-флоу: hook-файл з фільтром conversationId. Claude-флоу: `~/.claude/projects`. `--collect` SHALL як і раніше запускати всі чотири адаптери. Відсутній Amp CLI MUST NOT валити persist.
 
 #### Scenario: Amp restore + persist без Amp env збирає thread
 
@@ -196,6 +202,13 @@ Persist без `pending` і без `--started-at` SHALL надрукувати �
 - **THEN** `sessions[n].sourceIds` порожній
 - **AND** `listRecentAmpThreadIds` не викликається
 - **AND** stderr містить note про пропущений Amp collect без thread id
+#### Scenario: Resolved codex collects only the Codex adapter
+
+- **GIVEN** `pending.platform` is `codex` and a matching rollout's last `token_count` `timestamp` is inside the persist window
+- **AND** a Claude JSONL fixture for the same cwd is also in range
+- **WHEN** persist runs without `--collect`
+- **THEN** `spendByPlatform.codex.source` is `codex-rollout`
+- **AND** the Claude message id is not in `sessions[0].sourceIds`
 
 ### Requirement: Модель сесії — LLM product id з sources, flag або env, інакше null
 
@@ -258,13 +271,13 @@ Persist без `pending` і без `--started-at` SHALL надрукувати �
 
 ### Requirement: Три read-only адаптери без мережі і без нових npm-залежностей
 
-Collect усіх трьох адаптерів в одному проході запускається за явним `--collect` (на `handoff <name>`, `archive`) або командою `metrics --collect`. Persist і archive без `--collect` SHALL збирати лише locked/resolved клієнта (див. «Restore фіксує клієнта сесії» та «Archive завжди фіналізує metrics.json»). Модуль SHALL жити в `bin/spend-collect.js` і бути імпортованим з `bin/agent-orchestrator.js`. Адаптери MUST бути read-only і offline: без API-ключів, без HTTP, без Cursor SDK, без Amp billing API, без парсера Claude `/cost` як залежності. Нових npm-залежностей (`better-sqlite3`, `sql.js`, `ccusage`) MUST NOT з'являтись. Тести MUST підміняти `HOME` / `AMP_DATA_DIR` / `XDG_CONFIG_HOME` на tmp і MUST NOT читати реальний `~/.claude` розробника в CI.
+Collect усіх чотирьох адаптерів (claude, amp, cursor і codex) в одному проході запускається за явним `--collect` (на `handoff <name>`, `archive`) або командою `metrics --collect`. Persist і archive без `--collect` SHALL збирати лише locked/resolved клієнта (див. «Restore фіксує клієнта сесії» та «Archive завжди фіналізує metrics.json»). Модуль SHALL жити в `bin/spend-collect.js` і бути імпортованим з `bin/agent-orchestrator.js`. Адаптери MUST бути read-only і offline: без API-ключів, без HTTP, без Cursor SDK, без Amp billing API, без парсера Claude `/cost` як залежності. Нових npm-залежностей (`better-sqlite3`, `sql.js`, `ccusage`) MUST NOT з'являтись. Тести MUST підміняти `HOME` / `AMP_DATA_DIR` / `XDG_CONFIG_HOME` на tmp і MUST NOT читати реальний `~/.claude` розробника в CI.
 
 Адаптер **claude** SHALL читати `~/.claude/projects/<cwd-encoded>/*.jsonl`, де cwd-encoded будується з аргумента `collectSpend({ cwd })` (якщо `cwd` опущено — `process.cwd()`) заміною кожного `/` і кожного `.` на `-`. Парсити assistant-рядки з `message.usage` і `message.model`, рахувати `cache_*` у `inputTokens`, якщо поля є, брати billed `costUsd` лише з `total_cost_usd` (або аналога) на записі, інакше `null`, фільтрувати вікно за полем рядка `timestamp`, і ставити `source: "claude-jsonl"`. Project matching SHALL accept `row.cwd === cwd` or `row.cwd` starting with `cwd + sep` and reject missing `row.cwd`. Static versioned Anthropic prices SHALL be used only for `costUsdEstimated`; live price lookup MUST NOT be used.
 
 Адаптер **amp** SHALL читати `~/.local/share/amp/threads/*.json` з override `AMP_DATA_DIR` або `$XDG_DATA_HOME/amp`. Проєктний match порівнює `collectSpend` `cwd` (або `process.cwd()`, якщо аргумент опущено) після strip `file://` і нормалізації trailing slash. Якщо `env.initial.trees` непорожній — thread входить лише коли хоча б один `trees[].uri` дорівнює cwd; чужий trees MUST відкидатись навіть якщо JSON згадує cwd. Якщо `trees` відсутній або порожній, thread SHALL все одно входити, коли є інший консервативний сигнал того самого репо: `env.initial.cwd` / `env.cwd` / `thread.cwd` / `meta.cwd` (лише якщо поле реально є), `AMP_CURRENT_THREAD` / `AMP_THREAD_ID` дорівнює `thread.id` або basename файла, або точний cwd / `file://`+cwd є в JSON thread. Thread без trees і без цих сигналів MUST пропускатись. MUST NOT вигадувати `cwd` / `meta.cwd`. `inputTokens` SHALL бути `usage.totalInputTokens`, якщо поле є, інакше `usage.inputTokens` плюс `cacheCreationInputTokens` і `cacheReadInputTokens`, якщо вони є. Також брати `usage.model` / `usage.outputTokens` / `usage.timestamp`. Оскільки `messageId` є thread-локальним лічильником, `source.id` MUST бути `<thread.id || basename файла>:<messageId|toMessageId>` — голий `messageId` колізує між threads. `ledger.jsonl` MAY бути відсутнім; без іменованої форми запису адаптер MUST NOT вимагати реальних `ampCredits` (відсутній ledger → `ampCredits: null`). Зберігати токени і `ampCredits` окремо, ставити `source: "amp-thread"` і MUST NOT конвертувати credits у USD.
 
-Адаптер **cursor** SHALL НЕ брати usage з `agent-transcripts/*.jsonl` і MUST NOT читати `state.vscdb`, cookies чи server CSV (локальні бази Cursor не містять token usage). Він SHALL читати `<cwd>/.agents/spend/cursor-usage.jsonl` — файл, який пише опційний hook `scripts/cursor-spend-hook.cjs` з payload подій `stop` / `subagentStop` / `afterAgentResponse`. Кожен рядок: `{ id, event, conversationId, model, modelId, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, at }`, де `inputTokens` уже включає cache-токени за семантикою Cursor. Фільтр вікна — за полем `at`; dedup — за `id` (`generation_id`); якщо той самий `id` зустрічається кілька разів, адаптер SHALL взяти запис з найбільшим `totalTokens`. Рядки без жодного token-поля MUST пропускатись. Якщо файла немає — порожньо + note. `source: "cursor-hook"`. MUST NOT оцінювати з `text.length`.
+Адаптер **cursor** SHALL НЕ брати usage з `agent-transcripts/*.jsonl` і MUST NOT читати `state.vscdb`, cookies чи server CSV (локальні бази Cursor не містять token usage). Він SHALL читати `<cwd>/.agents/spend/cursor-usage.jsonl` — файл, який пише опційний hook `scripts/cursor-spend-hook.cjs` з payload подій `stop` / `subagentStop` / `afterAgentResponse`. Кожен рядок: `{ id, event, conversationId, model, modelId, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, at }`, де `inputTokens` уже включає cache-токени за семантикою Cursor. Фільтр вікна — за полем `at`; dedup — за `id` (`generation_id`); якщо той самий `id` зустрічається кілька разів, адаптер SHALL взяти запис з найбільшим `totalTokens`. Рядки без жодного token-поля MUST пропускатись. Якщо файла немає — порожньо + note. `source: "cursor-hook"`. MUST NOT оцінювати з `text.length`. Адаптер **codex** входить у той самий прохід; формат rollout задають вимоги «Codex rollout spend is one cumulative record», «Codex token fields map into the spend record» і «Codex rollout window and cumulative upgrade».
 
 
 Claude-адаптер SHALL читати `<projectDir>/*.jsonl`, `<projectDir>/*/subagents/*.jsonl` і `<projectDir>/agent-*.jsonl` (транскрипти субагентів Claude Code). Рядки з однаковим `message.id` в одному проході MUST зливатись в одну подію (лишити запис із найбільшим `totalTokens`; `at` — найраніший). Cwd-match SHALL бути префіксним: `row.cwd === cwd` або `row.cwd` починається з `cwd + sep`; рядок без `cwd` MUST NOT включатись.
@@ -418,7 +431,7 @@ Leftover без `--collect` MUST бути scoped до `last.platform` і Amp lef
 
 ### Requirement: Опційна платформа сесії — flag/env/host/sources/null
 
-`session.platform` SHALL бути `cursor`, `claude`, `amp` або `null`. Резолв: `--platform` → env `AOK_PLATFORM` → host env (Amp: `AMP_CURRENT_THREAD` / `AMP_THREAD_ID`; Cursor: `CURSOR_AGENT` / `CURSOR_CONVERSATION_ID`; Claude Code: `CLAUDECODE` / `CLAUDE_CODE` / `CLAUDE_CODE_ENTRYPOINT`) → primary platform з transient adapter sources при `--collect` → `null`. Transient adapter sources MAY існувати в пам'яті під час collect, але MUST NOT записуватись як `session.sources`; persisted v2-сесія SHALL зберігати їхні ідентифікатори в `sourceIds`, compact totals у `sourceTotals`, а модельні суми в `byModel`. Невалідний `--platform` (не з трьох значень) MUST завершувати persist/archive з non-zero. Невалідний непорожній `AOK_PLATFORM` SHALL давати `null` і warning, не fail (без fallback на host). `--platform` MUST перемагати `AOK_PLATFORM`, а `AOK_PLATFORM` MUST перемагати host env.
+`session.platform` SHALL бути `cursor`, `claude`, `amp`, `codex` або `null`. Резолв: `--platform` → env `AOK_PLATFORM` → host env (Amp: `AMP_CURRENT_THREAD` / `AMP_THREAD_ID`; Cursor: `CURSOR_AGENT` / `CURSOR_CONVERSATION_ID`; Claude Code: `CLAUDECODE` / `CLAUDE_CODE` / `CLAUDE_CODE_ENTRYPOINT`) → Codex: батьківський процес `codex`, або якщо жоден клієнт не визначено — найновіший `~/.codex/sessions/**/rollout-*.jsonl` (≤ 2h) з `session_meta.payload.cwd` = cwd проєкту; `CODEX_HOME` лише корінь sessions і сам не обирає platform → primary platform з transient adapter sources при `--collect` → `null`. Transient adapter sources MAY існувати в пам'яті під час collect, але MUST NOT записуватись як `session.sources`; persisted v2-сесія SHALL зберігати їхні ідентифікатори в `sourceIds`, compact totals у `sourceTotals`, а модельні суми в `byModel`. Невалідний `--platform` (не з чотирьох значень (`cursor`, `claude`, `amp`, `codex`)) MUST завершувати persist/archive з non-zero. Невалідний непорожній `AOK_PLATFORM` SHALL давати `null` і warning, не fail (без fallback на host). `--platform` MUST перемагати `AOK_PLATFORM`, а `AOK_PLATFORM` MUST перемагати host env.
 
 #### Scenario: --platform записує cursor
 
@@ -445,6 +458,47 @@ Leftover без `--collect` MUST бути scoped до `last.platform` і Amp lef
 - **WHEN** виконується persist без `--no-metrics`
 - **THEN** `sessions[0].platform` є `cursor` (або `claude` / `amp` відповідно)
 - **AND** exit code 0
+#### Scenario: --platform codex records codex
+
+- **WHEN** persist runs with `--platform codex`
+- **THEN** `sessions[0].platform` is `codex`
+- **AND** the exit code is 0
+
+#### Scenario: Parent process codex wins over a fresh Amp session file
+
+- **GIVEN** the parent comm is `codex`, Amp/Cursor/Claude env vars are unset, and a fresh Amp `session.json` has `lastThreadId`
+- **WHEN** `handoff --restore` runs
+- **THEN** `pending.platform` is `codex`
+- **AND** `pending.clientSource` is `codex-parent`
+- **AND** `pending.platform` is not `amp`
+
+#### Scenario: Freshest matching rollout detects codex
+
+- **GIVEN** no Amp, Cursor, or Claude signal and the parent is neither `codex` nor `amp`
+- **AND** the newest `~/.codex/sessions/**/rollout-*.jsonl` is younger than 2h and `session_meta.payload.cwd` equals the project cwd
+- **WHEN** `handoff --restore` runs
+- **THEN** `pending.platform` is `codex` and `pending.clientSource` is `codex-rollout`
+- **AND** `pending.threadId` equals `session_meta.payload.session_id`
+
+#### Scenario: Stale or other-cwd rollout is not codex
+
+- **GIVEN** the only rollout is older than 2h, or its `session_meta.payload.cwd` is a different directory
+- **AND** no Amp, Cursor, or Claude signal is present
+- **WHEN** `handoff --restore` runs
+- **THEN** `pending.platform` is null
+
+#### Scenario: AOK_PLATFORM codex beats a Cursor host env
+
+- **GIVEN** `CURSOR_AGENT=1` and `AOK_PLATFORM=codex`
+- **WHEN** persist runs without `--platform`
+- **THEN** `sessions[0].platform` is `codex`
+
+#### Scenario: CODEX_HOME alone is not a Codex session
+
+- **GIVEN** `CODEX_HOME` is set, no parent process is `codex`, and no rollout `session_meta.payload.cwd` matches the project
+- **AND** no Amp, Cursor, or Claude signal is present
+- **WHEN** `handoff --restore` runs
+- **THEN** `pending.platform` is null
 
 ### Requirement: Агрегати перераховуються на кожному записі
 
@@ -545,7 +599,7 @@ Leftover без `--collect` MUST бути scoped до `last.platform` і Amp lef
 
 ### Requirement: Команда metrics показує ролі, моделі, платформи окремо
 
-CLI SHALL надавати `npx agent-orchestrator-kit metrics [name] [--json]`. Без `--json` людський вивід MUST містити підсумок (`sessions`, work time, lead time, tokens, cost) і таблицю фаз з колонками `roles` (Closed role з `phases.*.agents`) і `models` (LLM id з `phases.*.models`). Колонка `models` MUST NOT друкувати Closed role замість моделей. Вивід MUST містити таблицю **by platform** (cursor / claude / amp з токенами, `costUsd`, `costUsdEstimated`, `ampCredits`, `source`) і таблицю **by model** (`model`, `platform`, токени, `costUsd`, `costUsdEstimated`, `ampCredits`). Вивід MUST показувати кількість сесій зі `spendSource: "unreported"`, а список сесій MUST показувати `spendSource` кожної сесії. MUST NOT друкувати єдиний «total $», що додає Amp credits до Claude/Cursor USD. Рядок підсумку `cost` SHALL рендеритись функцією `formatMetricsCostLine(spend)`: коли є і `costUsd`, і `costUsdEstimated` — `$X billed + ~$Y est.`; лише billed — `$X`; лише estimate — `~$Y est.`; обидва `null` — `—`. Amp `ampCredits` MUST NOT входити в цей рядок і MUST NOT друкуватись як долари. `--json` SHALL друкувати сирий об'єкт файлу в stdout. Команда SHALL знаходити файл активної зміни або найновіший `openspec/changes/archive/*-<name>/metrics.json`. Відсутній файл — non-zero з повідомленням `No metrics.json`.
+CLI SHALL надавати `npx agent-orchestrator-kit metrics [name] [--json]`. Без `--json` людський вивід MUST містити підсумок (`sessions`, work time, lead time, tokens, cost) і таблицю фаз з колонками `roles` (Closed role з `phases.*.agents`) і `models` (LLM id з `phases.*.models`). Колонка `models` MUST NOT друкувати Closed role замість моделей. Вивід MUST містити таблицю **by platform** (cursor / claude / amp / codex з токенами, `costUsd`, `costUsdEstimated`, `ampCredits`, `source`) і таблицю **by model** (`model`, `platform`, токени, `costUsd`, `costUsdEstimated`, `ampCredits`). Вивід MUST показувати кількість сесій зі `spendSource: "unreported"`, а список сесій MUST показувати `spendSource` кожної сесії. MUST NOT друкувати єдиний «total $», що додає Amp credits до Claude/Cursor USD. Рядок підсумку `cost` SHALL рендеритись функцією `formatMetricsCostLine(spend)`: коли є і `costUsd`, і `costUsdEstimated` — `$X billed + ~$Y est.`; лише billed — `$X`; лише estimate — `~$Y est.`; обидва `null` — `—`. Amp `ampCredits` MUST NOT входити в цей рядок і MUST NOT друкуватись як долари. `--json` SHALL друкувати сирий об'єкт файлу в stdout. Команда SHALL знаходити файл активної зміни або найновіший `openspec/changes/archive/*-<name>/metrics.json`. Відсутній файл — non-zero з повідомленням `No metrics.json`.
 
 Рендеринг людського виводу SHALL бути винесений у спільну функцію, яку перевикористовує stdout-зводка `archive`.
 
@@ -634,7 +688,7 @@ CLI SHALL надавати `npx agent-orchestrator-kit metrics [name] [--json]`.
 
 ### Requirement: Archive завжди фіналізує metrics.json після успішного move
 
-На **старті** `archive <name>`, якщо `pending` є `null`, команда SHALL записати `pending.startedAt = now` (старт сесії Archiver) у ще активний `metrics.json` і SHALL виконати leftover-backfill останньої не-Archiver сесії з `leftoverEnd = pending.startedAt`. Після успішного переміщення change команда MUST створити `metrics.json` у архівній папці, якщо файлу не було, виставити `archivedAt`, очистити `pending`, перерахувати агрегати і додати сесію `role: Archiver`, `phase: archive`, `startedAt` = записаний pending start, `endedAt` = зараз, `durationMs` = дельта (MUST NOT бути `null`, коли pending start існував). Клієнт Archiver SHALL резолвитись так само, як persist: `--platform` / `AOK_PLATFORM` → `resolveRestoreClient` / host env. Коли резолвлений клієнт є `amp` / `cursor` / `claude`, archive SHALL зібрати spend лише цього клієнта навіть без `--collect`, з вікном Archiver `[pending.startedAt − 120s, now]` (pre-restore grace, dedup за id) — MUST NOT з `[last.endedAt, now]`. `--collect` SHALL запускати всі три адаптери. Значення `model` — за «Модель сесії»; токени — за «Джерело spend». Секція `## Metrics` в архівованому `handoff.md` MUST ігноруватись повністю (вимога «Legacy `## Metrics` section in handoff.md is ignored»). Невалідний `--platform` MUST відхилятись до move. Якщо після finalize `spend.costUsd` є `null` — warning у stderr через `console.error`. Exit code MUST NOT змінюватись через відсутній файл, порожній spend або `null` модель.
+На **старті** `archive <name>`, якщо `pending` є `null`, команда SHALL записати `pending.startedAt = now` (старт сесії Archiver) у ще активний `metrics.json` і SHALL виконати leftover-backfill останньої не-Archiver сесії з `leftoverEnd = pending.startedAt`. Після успішного переміщення change команда MUST створити `metrics.json` у архівній папці, якщо файлу не було, виставити `archivedAt`, очистити `pending`, перерахувати агрегати і додати сесію `role: Archiver`, `phase: archive`, `startedAt` = записаний pending start, `endedAt` = зараз, `durationMs` = дельта (MUST NOT бути `null`, коли pending start існував). Клієнт Archiver SHALL резолвитись так само, як persist: `--platform` / `AOK_PLATFORM` → `resolveRestoreClient` / host env. Коли резолвлений клієнт є `amp` / `cursor` / `claude` / `codex`, archive SHALL зібрати spend лише цього клієнта навіть без `--collect`, з вікном Archiver `[pending.startedAt − 120s, now]` (pre-restore grace, dedup за id) — MUST NOT з `[last.endedAt, now]`. `--collect` SHALL запускати всі чотири адаптери. Значення `model` — за «Модель сесії»; токени — за «Джерело spend». Секція `## Metrics` в архівованому `handoff.md` MUST ігноруватись повністю (вимога «Legacy `## Metrics` section in handoff.md is ignored»). Невалідний `--platform` MUST відхилятись до move. Якщо після finalize `spend.costUsd` є `null` — warning у stderr через `console.error`. Exit code MUST NOT змінюватись через відсутній файл, порожній spend або `null` модель.
 
 Після move Cursor `sessionEnd` leftover MUST розглядати найсвіжіший `openspec/changes/archive/*-<name>/metrics.json` і MUST NOT скіпати каталог `archive/` наосліп.
 
@@ -699,6 +753,13 @@ CLI SHALL надавати `npx agent-orchestrator-kit metrics [name] [--json]`.
 - **WHEN** виконується `archive <name>` без `--collect`
 - **THEN** `sessions[last].sourceIds` містить цей id
 - **AND** `sessions[last].spendSource` дорівнює `adapter`
+#### Scenario: Archive with platform codex collects only Codex
+
+- **GIVEN** the archiver client resolves to `codex` and a rollout's last `token_count` `timestamp` is inside the archiver window `[pending.startedAt − 120s, now]`
+- **AND** a Claude JSONL fixture is also in that window
+- **WHEN** `archive <name>` runs without `--collect`
+- **THEN** the Archiver `sourceIds` contain that rollout id
+- **AND** the Claude message id is not in the Archiver `sourceIds`
 
 ### Requirement: Persist і archive не падають лише через відсутні model або spend
 
@@ -818,9 +879,9 @@ Each session record SHALL carry `spendSource`: `flag` (a number came from a spen
 
 ### Requirement: Прапорець `--collect` вмикає локальні адаптери
 
-`handoff <name>` і `archive` SHALL приймати опційний `--collect`, який вмикає повний прохід `collectSpend` (три адаптери, вікно, dedup) додатково до locked-клієнта. Без `--collect` і без резолвленого клієнта `amp`/`cursor`/`claude` адаптери MUST NOT запускатись; persisted v2-сесія MUST мати `sourceIds: []`, `sourceTotals: {}`, `byModel: []` і MUST NOT мати ключа `sources`. Коли клієнт резолвлений, archive і persist SHALL читати адаптер цього клієнта навіть без `--collect`. Адаптери MAY оперувати transient source records у пам'яті, але запис SHALL містити лише compact v2-поля, а session totals SHALL бути авторитетними.
+`handoff <name>` і `archive` SHALL приймати опційний `--collect`, який вмикає повний прохід `collectSpend` (чотири адаптери, вікно, dedup) додатково до locked-клієнта. Без `--collect` і без резолвленого клієнта `amp`/`cursor`/`claude`/`codex` адаптери MUST NOT запускатись; persisted v2-сесія MUST мати `sourceIds: []`, `sourceTotals: {}`, `byModel: []` і MUST NOT мати ключа `sources`. Коли клієнт резолвлений, archive і persist SHALL читати адаптер цього клієнта навіть без `--collect`. Адаптери MAY оперувати transient source records у пам'яті, але запис SHALL містити лише compact v2-поля, а session totals SHALL бути авторитетними.
 
-`--collect` на `archive` SHALL спочатку виконати leftover попередньої сесії з `leftoverEnd = pending.startedAt`, а потім зібрати всі три адаптери у вікні Archiver `[pending.startedAt − 120s, now]` з dedup за id проти `sourceIds` усіх сесій. MUST NOT ставити вікно Archiver `[last session.endedAt, now]`; подія до `pending.startedAt − 120s` MUST NOT входити в сесію Archiver. Подія в `[last.endedAt, pending.startedAt)`, яку вже додав leftover останньої не-Archiver сесії, MUST NOT входити в `sourceIds` Archiver через dedup.
+`--collect` на `archive` SHALL спочатку виконати leftover попередньої сесії з `leftoverEnd = pending.startedAt`, а потім зібрати всі чотири адаптери у вікні Archiver `[pending.startedAt − 120s, now]` з dedup за id проти `sourceIds` усіх сесій. MUST NOT ставити вікно Archiver `[last session.endedAt, now]`; подія до `pending.startedAt − 120s` MUST NOT входити в сесію Archiver. Подія в `[last.endedAt, pending.startedAt)`, яку вже додав leftover останньої не-Archiver сесії, MUST NOT входити в `sourceIds` Archiver через dedup.
 
 Прапорець `--no-collect` SHALL бути видалений. **BREAKING**: скрипти, що передавали `--no-collect`, MUST перейти на дефолтну поведінку без прапорця.
 
@@ -879,6 +940,11 @@ Each session record SHALL carry `spendSource`: `flag` (a number came from a spen
 - **WHEN** виконується persist з `--no-collect`
 - **THEN** CLI повідомляє про невідомий прапорець
 - **AND** документація і шаблони протоколу не згадують `--no-collect`
+#### Scenario: --collect reads a Codex rollout
+
+- **GIVEN** `HOME` is a temp directory whose nested `.codex/sessions` rollout matches the collect cwd and whose last `token_count` `timestamp` is inside the persist window
+- **WHEN** persist runs with `--collect`
+- **THEN** `spendByPlatform.codex.source` is `codex-rollout`
 
 ### Requirement: Archive друкує людську зводку по всьому change
 
@@ -1379,7 +1445,7 @@ Collect (`sessionEnd` і leftover після append) SHALL виконати left
 
 ### Requirement: Amp leftover scoped до last.platform і thread id
 
-Leftover-collect без `--collect` SHALL запускати лише адаптер `last.platform`, коли `last.platform` є `amp`, `cursor` або `claude`. Cursor leftover на сесії з `last.platform === amp` MUST NOT причіплювати hook-рядки. Якщо `last.platform` є `null`, leftover MUST NOT запускати всі три адаптери; Amp leftover тоді дозволений лише коли є `last.threadId` або однозначний thread-префікс, витягнутий з `sourceIds`: текст до першого `:`, якщо id починається з `T-` (`T-apply:8` → `T-apply`). Якщо `sourceIds` мають змішані thread-префікси, identity MUST NOT інферитись.
+Leftover-collect без `--collect` SHALL запускати лише адаптер `last.platform`, коли `last.platform` є `amp`, `cursor`, `claude` або `codex`. Cursor leftover на сесії з `last.platform === amp` MUST NOT причіплювати hook-рядки. Якщо `last.platform` є `null`, leftover MUST NOT запускати всі чотири адаптери; Amp leftover тоді дозволений лише коли є `last.threadId` або однозначний thread-префікс, витягнутий з `sourceIds`: текст до першого `:`, якщо id починається з `T-` (`T-apply:8` → `T-apply`). Якщо `sourceIds` мають змішані thread-префікси, identity MUST NOT інферитись.
 
 Amp leftover SHALL передавати `ampThreadId` = `last.threadId`, або — якщо `threadId` є `null` — той однозначний префікс. MUST NOT підставляти `AMP_CURRENT_THREAD` / `AMP_THREAD_ID` з env, якщо це відкриє інший thread. `collectAmpCli` MUST NOT викликати `listRecentAmpThreadIds`, коли leftover thread id уже відомий **або** коли leftover не має ні `threadId`, ні однозначного префікса з `sourceIds`.
 
@@ -1422,6 +1488,14 @@ Incoming Amp leftover id MUST входити лише якщо він почин
 - **WHEN** виконується leftover без `--collect`
 - **THEN** `collectAmpCli` не викликає `listRecentAmpThreadIds`
 - **AND** нові Amp ids не з’являються з «останніх» threads
+#### Scenario: Codex leftover does not attach Cursor hook rows
+
+- **GIVEN** the last closed session has `platform: codex`
+- **AND** `.agents/spend/cursor-usage.jsonl` has a row inside the leftover window
+- **AND** a matching rollout's last `token_count` `timestamp` is also inside that leftover window
+- **WHEN** leftover runs without `--collect`
+- **THEN** that Cursor id is absent from the session `sourceIds`
+- **AND** the rollout `session_id` is present in the session `sourceIds`
 
 ### Requirement: Leftover після amp-usage перераховує токени і лишає billed Cost
 
@@ -1673,3 +1747,78 @@ When `handoff <name> --restore` cannot resolve the session client, the client la
 - **WHEN** `handoff <name> --restore` runs
 - **THEN** stdout contains `unknown — pass --platform`
 - **AND** stdout does not contain `fill ## Metrics`
+
+### Requirement: Codex rollout spend is one cumulative record
+`collectCodex` SHALL read `rollout-*.jsonl` under `CODEX_HOME/sessions` when `CODEX_HOME` is set, otherwise under `HOME/.codex/sessions`. A file matches only when `session_meta.payload.cwd` equals the collect cwd. It SHALL emit one source per matching file: id `session_meta.payload.session_id`, model the latest `turn_context.payload.model`, tokens from the last `token_count` event's `payload.info.total_token_usage`. Repeat `last_token_usage` snapshots MUST NOT be summed.
+
+#### Scenario: Cumulative total is not the sum of snapshots
+- **GIVEN** one matching rollout whose last `token_count` event has `total_token_usage.input_tokens` 100 and an earlier event repeats a snapshot
+- **WHEN** collect runs
+- **THEN** `inputTokens` is 100
+- **AND** the repeated snapshot is not added a second time
+
+#### Scenario: A different cwd is ignored
+- **GIVEN** a rollout whose `session_meta.payload.cwd` is another directory
+- **WHEN** collect runs
+- **THEN** that `session_id` is not in `sourceIds`
+
+### Requirement: Codex token fields map into the spend record
+On that cumulative object, `cached_input_tokens` SHALL map to `cacheReadTokens` and `output_tokens` SHALL map to `outputTokens`. `reasoning_output_tokens` MUST NOT be added on top of `output_tokens`. `source` SHALL be `codex-rollout`. A missing directory SHALL yield no rows and a note, and the command SHALL exit 0. The adapter MUST be read-only and offline. Tests MUST NOT read the developer `~/.codex`.
+
+#### Scenario: Missing sessions yield no rows
+- **GIVEN** `HOME` is a temp directory with no `.codex/sessions`
+- **WHEN** Codex collect runs
+- **THEN** the codex bucket receives no adapter rows
+- **AND** the command exits 0
+
+#### Scenario: Reasoning tokens stay inside output
+- **GIVEN** the cumulative object has `cached_input_tokens` 40, `output_tokens` 10, and `reasoning_output_tokens` 3
+- **WHEN** collect runs
+- **THEN** `cacheReadTokens` is 40 and `outputTokens` is 10
+- **AND** `outputTokens` is not 13
+- **AND** `source` is `codex-rollout`
+
+### Requirement: Codex rollout window and cumulative upgrade
+A rollout enters the persist, archive, or leftover window only when the top-level `timestamp` of its last `token_count` event is inside that window. The kit MUST NOT add a third window. Source `at` SHALL be that timestamp. A missing timestamp excludes the file. A new `session_id` SHALL record the full cumulative total. An already stored id SHALL add nothing unless `totalTokens` grew, and then only that growth. Cursor, Claude, and Amp dedup MUST stay unchanged.
+
+#### Scenario: A token_count timestamp outside the window is excluded
+- **GIVEN** a rollout whose cwd matches and whose last `token_count` `timestamp` is before the persist window
+- **WHEN** collect runs for that window
+- **THEN** that `session_id` is not in `sourceIds`
+
+#### Scenario: A second persist adds only the growth
+- **GIVEN** an earlier session has `sourceIds` containing `S` and `sourceTotals` for `S` is 100
+- **AND** the same rollout now has cumulative `total_tokens` 140 and its last `token_count` `timestamp` is inside the new persist window
+- **WHEN** persist runs
+- **THEN** the new session records 40 tokens of growth for `S`, not 140
+- **AND** `sourceTotals` for `S` on the collecting session is 140
+- **AND** `S` appears once in that session's `sourceIds`
+
+#### Scenario: An unchanged cumulative total adds nothing
+- **GIVEN** `sourceTotals` for `S` is already 140
+- **AND** the rollout's last `token_count` total is still 140 and its timestamp is inside the window
+- **WHEN** persist runs
+- **THEN** the new session does not add tokens for `S`
+
+### Requirement: OpenAI token estimates are costUsdEstimated only
+`bin/openai-cost-estimate.js` SHALL map known model ids to static USD-per-million rates for input, cached input, and output, with no network lookup and no new npm dependency. The result SHALL be `costUsdEstimated` only, with `costSource` `api-estimate` or `api-estimate-fallback` for an unknown model. `costUsd` MUST stay null when the rollout has no billed amount. Cached input MUST use the cached rate, not the full input rate.
+
+#### Scenario: Cached input uses the cached rate
+- **GIVEN** a model id that is present in the static table
+- **WHEN** the estimate runs for 1000000 cached input tokens and, separately, for 1000000 uncached input tokens
+- **THEN** the cached estimate equals that row's cached per-million rate
+- **AND** the uncached estimate equals that row's input per-million rate
+- **AND** the estimator does not set `costUsd`
+
+#### Scenario: An unknown model uses the fallback source
+- **WHEN** the model id is not in the table
+- **THEN** `costSource` is `api-estimate-fallback`
+- **AND** `costUsdEstimated` is computed from the fallback rates
+
+#### Scenario: Combined input subtracts cached tokens before the input rate
+- **GIVEN** a model id that is present in the static table
+- **AND** `input_tokens` is 1000000 and `cached_input_tokens` is 400000
+- **WHEN** the estimate runs
+- **THEN** 600000 tokens are charged at that row's input per-million rate
+- **AND** 400000 tokens are charged at that row's cached per-million rate
+- **AND** the result is not 1000000 times the input per-million rate

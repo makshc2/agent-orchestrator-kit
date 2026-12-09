@@ -1225,6 +1225,11 @@ Phase bounds and non-goals: [`openspec/specs/agentic-factory-roadmap/spec.md`](o
 
 ## Changelog
 
+### 0.25.0
+- **Codex is a fourth client.** The kit detects a Codex parent or a fresh rollout, generates `$opsx-*` skills, and writes project agents to `.codex/agents`. Codex 0.145.0 or newer is required (`spawn_agent` selects an agent by `name`). The kit does not install `~/.codex/prompts`.
+- **Spend, hooks, and MCP.** Rollout tokens land in the `codex` bucket. `hooks enable --client codex` is opt-in. `sync` / `update` / `memory-setup` seed the memory launcher in `.codex/config.toml`; `mcp-setup` adds browser and the detected VCS server only.
+- Upgrade: `npx agent-orchestrator-kit@latest update`, then `sh scripts/sync-local-agent-skills.sh`. Cursor, Claude Code, and Amp stay as they were.
+
 ### 0.23.0
 - **Opt-in agent hook runtime.** `hooks enable --client cursor|claude|amp` delivers bound stack skills, a metrics-neutral recovery briefing, and a local audit. Off by default, and separate from the Git pre-commit gate. See [Agent hook runtime](#agent-hook-runtime-optional-off-by-default).
 - **Opt-in workflow commands.** `hooks verify` reuses fresh test evidence, `hooks complete --confirm-handoff` records a reviewed handoff, and `sync --owned` / `update --sync` copy managed IDE files without overwriting local edits. Policies stay disabled until enabled. No auto-approve, auto-commit, or fleet rollout.

@@ -60,7 +60,7 @@ lean-archive — requirements merged from change lean-pipeline-v2.
 
 Виняток — Gate 0 (вимога «Gate 0: archive відмовляє для вже заархівованої зміни»): archive MUST відмовити лише за **позитивного** свідчення, що АКТИВНИЙ каталог change-у вже заархівовано, — валідний JSON `metrics.json` із непорожнім `archivedAt` або `## Next command` = `none` у `handoff.md`. Відсутній, нечитабельний, невалідний чи порожній `metrics.json`, відсутній `handoff.md` і наявна чи відсутня секція `## Metrics` ніколи не є причиною відмови; Gate 0 читає `## Next command`, а не `## Metrics`, і не оцінює вміст чи заповненість метрик.
 
-Невалідне значення `--platform` (не `cursor` / `claude` / `amp`) MUST відхилятись **до** переміщення change: команда завершується non-zero і не рухає файли.
+Невалідне значення `--platform` (не `cursor` / `claude` / `amp` / `codex`) MUST відхилятись **до** переміщення change: команда завершується non-zero і не рухає файли.
 
 Семантика самої фіналізації `metrics.json` на archive — створення файлу, `archivedAt`, `pending: null`, сесія `Archiver` / `archive` з `startedAt` з pending start і `durationMs` = дельта (не штучний `null`), leftover попередньої сесії до вікна Archiver, ланцюжки резолву `model` / `platform` / spend, opt-in `--collect`, warning про `null` `spend.costUsd` і зводка в stdout — належить capability `change-metrics` (див. «Archive завжди фіналізує metrics.json після успішного move»). `lean-archive` MUST NOT дублювати ці правила.
 
@@ -98,6 +98,14 @@ lean-archive — requirements merged from change lean-pipeline-v2.
 - **WHEN** виконується `archive <name>`
 - **THEN** exit code ≠ 0 за Gate 0, а не за вмістом чи заповненістю метрик
 - **AND** change лишається в `openspec/changes/<name>/`
+
+#### Scenario: --platform codex is not an unknown platform
+
+- **GIVEN** the change fails an archive gate because tasks are still open
+- **WHEN** `archive <name> --platform codex` runs
+- **THEN** stderr names the open-tasks gate
+- **AND** stderr does not contain `invalid --platform`
+- **AND** the change stays in `openspec/changes/<name>/`
 
 ### Requirement: Gate 0: archive відмовляє для вже заархівованої зміни
 
