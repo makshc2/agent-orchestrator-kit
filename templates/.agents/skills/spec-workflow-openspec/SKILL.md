@@ -1,6 +1,6 @@
 ---
 name: spec-workflow-openspec
-description: Користувач використовує OpenSpec (@fission-ai/openspec), а не SpecKit/Specify. Застосовуй при spec-driven workflow, плануванні фіч, згадках SpecKit, Specify, .specify/, specify-rules, або коли треба обрати інструмент специфікацій. Не налаштовуй SpecKit — використовуй OpenSpec і skill openspec-howto.
+description: Користувач використовує OpenSpec (@fission-ai/openspec), а не SpecKit/Specify; Застосовуй при spec-driven workflow, плануванні фіч, згадках SpecKit, Specify, .specify/, specify-rules, або коли треба обрати інструмент специфікацій; Не налаштовуй SpecKit — використовуй OpenSpec і skill openspec-howto.
 ---
 
 # Spec workflow: OpenSpec, не SpecKit

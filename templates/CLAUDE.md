@@ -13,3 +13,5 @@ Lean delegation: explore/design/propose/review spawn a mandatory specialist; app
 Session Start/Exit are parent-driven (canonical: `.agents/rules/session-handoff.mdc`): restore with `npx agent-orchestrator-kit handoff --restore`; exit — write `handoff.md`, run `npx agent-orchestrator-kit handoff <name>` (exit 0; optional `--collect`), paste the CLI prompt (after a green apply: the single archive line, for a terminal). `session-handoff` subagent is a fallback only. Do not start the next phase in this chat.
 
 One active change. No `src/` in explore/design/review. After apply: build/lint. Skills: `.claude/skills/` (synced from `.agents/skills/`).
+
+Cursor, Claude Code, Amp, and Codex run this kit, and Codex sees `$opsx-*` skills and project agents in `.codex/agents`.

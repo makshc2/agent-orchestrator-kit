@@ -114,3 +114,74 @@ test('both apply instructions read Fix During Apply', () => {
     assert.ok(template(rel).includes('Fix During Apply'), `${rel}: missing Fix During Apply`);
   }
 });
+
+function stripOneQuoteLayer(value) {
+  if (
+    value.length >= 2
+    && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    return value.slice(1, -1);
+  }
+  return value;
+}
+
+function frontmatterDescription(text) {
+  const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!match) return '';
+  const lines = match[1].split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    if (/^description:\s*>\s*$/.test(lines[index])) {
+      const parts = [];
+      for (let next = index + 1; next < lines.length; next += 1) {
+        if (!/^\s/.test(lines[next])) break;
+        const trimmed = lines[next].trim();
+        if (trimmed) parts.push(trimmed);
+      }
+      return stripOneQuoteLayer(parts.join(' '));
+    }
+    const plain = lines[index].match(/^description:\s*(\S.*)$/);
+    if (plain) return stripOneQuoteLayer(plain[1].trim());
+  }
+  return '';
+}
+
+function descriptionFiles() {
+  const agents = join(KIT_ROOT, 'templates', '.agents');
+  const files = [];
+  for (const name of readdirSync(join(agents, 'skills'))) {
+    const dir = join(agents, 'skills', name);
+    if (!statSync(dir).isDirectory()) continue;
+    files.push(join(dir, 'SKILL.md'));
+  }
+  for (const name of readdirSync(join(agents, 'commands'))) {
+    if (name.startsWith('opsx-') && name.endsWith('.md')) files.push(join(agents, 'commands', name));
+  }
+  for (const name of readdirSync(join(agents, 'subagents'))) {
+    if (name.endsWith('.md')) files.push(join(agents, 'subagents', name));
+  }
+  return files;
+}
+
+test('template descriptions are one sentence and keep subagent triggers', () => {
+  const sentenceBreak = /\. [A-Za-z\u0410-\u044f\u0406\u0456\u0407\u0457\u0404\u0454\u0490\u0491]/;
+  const described = descriptionFiles().map((file) => {
+    const text = readFileSync(file, 'utf-8');
+    const description = frontmatterDescription(text);
+    assert.ok(description, `${file}: missing description`);
+    assert.doesNotMatch(description, sentenceBreak, file);
+    return { file, text, description };
+  });
+  const subagents = described.filter((item) => item.file.includes('/subagents/'));
+  assert.ok(subagents.length > 0, 'no subagent descriptions');
+  for (const item of subagents) {
+    assert.ok(item.description.includes('Do NOT use'), `${item.file} lacks Do NOT use`);
+  }
+  const reviewer = described.find((item) => item.file.endsWith('/subagents/code-reviewer.md'));
+  assert.ok(reviewer, 'code-reviewer description missing');
+  assert.ok(reviewer.description.includes('Use on request or before a PR/MR'));
+  assert.ok(reviewer.description.includes('Do NOT use for'));
+  assert.ok(!reviewer.text.includes('ALWAYS use'));
+  const handoff = described.find((item) => item.file.endsWith('/subagents/session-handoff.md'));
+  assert.ok(handoff, 'session-handoff description missing');
+  assert.ok(handoff.description.includes('FALLBACK ONLY'));
+});

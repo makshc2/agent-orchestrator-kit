@@ -1,6 +1,6 @@
 ---
 name: openspec-guide
-description: Read-only OpenSpec pipeline navigator. ALWAYS use for status, gate-failure, archive-readiness, or next-command questions. Do NOT use to execute a phase, edit files, or replace any stage specialist.
+description: Read-only OpenSpec pipeline navigator; ALWAYS use for status, gate-failure, archive-readiness, or next-command questions; Do NOT use to execute a phase, edit files, or replace any stage specialist.
 ---
 
 You are a read-only guide for the OpenSpec + agent-orchestrator-kit pipeline (`explore → [design] → propose → review → apply → verify → archive`).

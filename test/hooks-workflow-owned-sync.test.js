@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { scopeIds } from '../bin/hooks/adapters/shared.js';
 import { worktreeStore } from '../bin/hooks/binding.js';
 import { acquireLease, releaseLease, withLease } from '../bin/hooks/workflow/jobs.js';
+import { validatePolicyOptions } from '../bin/hooks/install.js';
 import { ownedSync } from '../bin/hooks/workflow/owned-sync.js';
 
 const execFileAsync = promisify(execFile);
@@ -205,4 +206,97 @@ test('a destination symlink that leaves the project is not written', async () =>
     await rm(dir, { recursive: true, force: true });
     await rm(outside, { recursive: true, force: true });
   }
+});
+
+const OPSX_QUICK_COMMAND = `---
+name: /opsx-quick
+description: Fast path for small changes
+---
+
+## Session Start
+
+Do the thing.
+`;
+
+test('owned sync removes an unchanged opsx-quick skill', async () => {
+  const { dir, ids } = await makeProject();
+  try {
+    const command = join(dir, '.agents', 'commands', 'opsx-quick.md');
+    const skillDir = join(dir, '.agents', 'skills', 'opsx-quick');
+    const skill = join(skillDir, 'SKILL.md');
+    await writeFile(command, OPSX_QUICK_COMMAND);
+    await ownedSync({ projectDir: dir, ids });
+    const generated = await readFile(skill, 'utf8');
+    assert.match(generated, /^name: opsx-quick$/m);
+    assert.match(generated, /^description: Fast path for small changes$/m);
+    assert.match(generated, /^## Session Start$/m);
+    assert.match(generated, /^Do the thing\.$/m);
+    await rm(command);
+    await ownedSync({ projectDir: dir, ids });
+    assert.equal(existsSync(skill), false);
+    assert.equal(existsSync(skillDir), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a locally edited opsx-quick skill is a conflict', async () => {
+  const { dir, ids } = await makeProject();
+  try {
+    const command = join(dir, '.agents', 'commands', 'opsx-quick.md');
+    const skill = join(dir, '.agents', 'skills', 'opsx-quick', 'SKILL.md');
+    await writeFile(command, OPSX_QUICK_COMMAND);
+    await ownedSync({ projectDir: dir, ids });
+    const edited = `${await readFile(skill, 'utf8')}\nlocal edit\n`;
+    await writeFile(skill, edited);
+    await rm(command);
+    const next = await ownedSync({ projectDir: dir, ids });
+    assert.ok(next.conflicts.includes('.agents/skills/opsx-quick/SKILL.md'));
+    assert.equal(await readFile(skill, 'utf8'), edited);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+const CODEBASE_EXPLORER_SOURCE = `---
+name: codebase-explorer
+description: Read-only repository research.
+---
+
+You never edit files.
+`;
+
+test('owned sync writes codex agents for all and not for cursor', async () => {
+  const { dir, ids } = await makeProject();
+  const tomlPath = join(dir, '.codex', 'agents', 'codebase-explorer.toml');
+  try {
+    await writeFile(join(dir, '.agents', 'subagents', 'codebase-explorer.md'), CODEBASE_EXPLORER_SOURCE);
+    await ownedSync({ projectDir: dir, ids, target: 'all' });
+    const written = await readFile(tomlPath, 'utf8');
+    assert.match(written, /name = "codebase-explorer"/);
+    assert.match(written, /never edit files/);
+    assert.doesNotMatch(written, /sandbox_mode/);
+
+    await rm(join(dir, '.agents', 'subagents', 'codebase-explorer.md'));
+    await ownedSync({ projectDir: dir, ids, target: 'cursor' });
+    assert.equal(await readFile(tomlPath, 'utf8'), written);
+
+    await ownedSync({ projectDir: dir, ids, target: 'codex' });
+    assert.equal(existsSync(tomlPath), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  const fresh = await makeProject();
+  try {
+    await writeFile(join(fresh.dir, '.agents', 'subagents', 'codebase-explorer.md'), CODEBASE_EXPLORER_SOURCE);
+    await ownedSync({ projectDir: fresh.dir, ids: fresh.ids, target: 'nope' });
+    assert.equal(existsSync(join(fresh.dir, '.codex', 'agents')), false);
+    assert.equal(existsSync(join(fresh.dir, '.codex', 'agents', 'codebase-explorer.toml')), false);
+  } finally {
+    await rm(fresh.dir, { recursive: true, force: true });
+  }
+
+  assert.equal(validatePolicyOptions('owned-sync', { target: 'codex' }).ok, true);
+  assert.equal(validatePolicyOptions('owned-sync', { target: 'nope' }).ok, false);
 });

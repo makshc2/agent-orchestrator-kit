@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import * as claude from '../bin/hooks/adapters/claude.js';
 import * as cursor from '../bin/hooks/adapters/cursor.js';
 import * as amp from '../bin/hooks/adapters/amp.js';
+import * as codex from '../bin/hooks/adapters/codex.js';
 import { createStore } from '../bin/hooks/store.js';
 import { scopeIds } from '../bin/hooks/adapters/shared.js';
 
@@ -272,4 +273,51 @@ test('adapter source metadata records exercised versions and doc sources', () =>
     assert.equal(adapter.SOURCE.recordedAt, '2026-11-16');
     assert.ok(adapter.SOURCE.testedVersions.length >= 1);
   }
+});
+
+test('codex fixtures normalize and SessionStart source.client is codex', async () => {
+  const { fixtures } = await readFixtures('codex');
+  const startup = fixtures.find((fixture) => fixture.input.hook_event_name === 'SessionStart' && fixture.input.source === 'startup');
+  assert.ok(startup, 'SessionStart startup fixture');
+  for (const fixture of fixtures) {
+    const event = codex.normalize({ payload: fixture.input, projectDir: PROJECT_DIR_PLACEHOLDER });
+    assert.equal(event?.kind ?? null, fixture.expected.kind, fixture.name);
+    if (!event) continue;
+    assert.equal(event.schemaVersion, 1, fixture.name);
+    assert.equal(event.source.client, 'codex', fixture.name);
+    assert.equal(event.scope.sessionId, fixture.expected.sessionId, fixture.name);
+    assert.equal(event.scope.agentId ?? null, fixture.expected.agentId ?? null, fixture.name);
+    if (fixture.expected.operation) assert.equal(event.data.tool.operation, fixture.expected.operation, fixture.name);
+    if (fixture.expected.files) assert.deepEqual(event.data.files, fixture.expected.files, fixture.name);
+    if (fixture.expected.toolId) assert.equal(event.data.tool.id, fixture.expected.toolId, fixture.name);
+    if (fixture.expected.outcome) assert.equal(event.data.outcome.status, fixture.expected.outcome, fixture.name);
+    assert.equal(event.data.stopReason ?? null, fixture.expected.stopReason ?? null, fixture.name);
+    assert.equal(event.source.nativeEvent.hook_event_name, fixture.input.hook_event_name, fixture.name);
+  }
+  const startupEvent = codex.normalize({ payload: startup.input, projectDir: PROJECT_DIR_PLACEHOLDER });
+  assert.equal(startupEvent.source.client, 'codex');
+  assert.equal(startupEvent.kind, 'session.start');
+  assert.equal(startupEvent.scope.sessionId, startup.expected.sessionId);
+});
+
+test('codex NotARealCodexEvent is unverified and serialize returns null', () => {
+  const payload = { hook_event_name: 'NotARealCodexEvent', session_id: 'sess-codex-unknown' };
+  assert.equal(codex.versionStatus(payload).verified, false);
+  assert.equal(codex.normalize({ payload, projectDir: PROJECT_DIR_PLACEHOLDER }), null);
+  const serialized = codex.serialize({
+    event: {
+      kind: 'tool.before',
+      scope: { sessionId: 'sess-codex-unknown' },
+      source: { client: 'codex', nativeEvent: { hook_event_name: 'NotARealCodexEvent' } },
+    },
+    result: { decision: { action: 'deny', reason: 'no' } },
+    capabilities: codex.capabilities(),
+  });
+  assert.equal(serialized, null);
+  const hasDecisionField = (value) => {
+    if (!value || typeof value !== 'object') return false;
+    if (Object.hasOwn(value, 'permissionDecision') || Object.hasOwn(value, 'decision')) return true;
+    return Object.values(value).some((child) => hasDecisionField(child));
+  };
+  assert.equal(hasDecisionField(serialized), false);
 });

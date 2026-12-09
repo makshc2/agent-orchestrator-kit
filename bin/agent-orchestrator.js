@@ -135,6 +135,8 @@ const CURSOR_SPEND_COLLECT_EVENTS = ['sessionEnd'];
 const CURSOR_USAGE_FILE_REL = join('.agents', 'spend', 'cursor-usage.jsonl');
 const MCP_EXAMPLE_REL = join('.agents', 'mcp.json.example');
 const AMP_EXAMPLE_REL = join('.agents', 'amp.settings.json.example');
+const CODEX_CONFIG_EXAMPLE_REL = join('.agents', 'codex.config.toml.example');
+const CODEX_CONFIG_REL = join('.codex', 'config.toml');
 const OPTIONAL_MCP_SEED_STRIP = ['github', 'gitlab', 'browser'];
 const HOOK_MARKER = '# agent-orchestrator-kit gate';
 const HOOK_LINE = 'sh scripts/pre-commit-gate-check.sh';
@@ -148,11 +150,13 @@ const FIGMA_MANAGED_PATHS = [
   FIGMA_LAUNCHER_REL,
   MCP_EXAMPLE_REL,
   AMP_EXAMPLE_REL,
+  CODEX_CONFIG_EXAMPLE_REL,
 ];
 const MEMORY_MANAGED_PATHS = [
   MEMORY_LAUNCHER_REL,
   MCP_EXAMPLE_REL,
   AMP_EXAMPLE_REL,
+  CODEX_CONFIG_EXAMPLE_REL,
 ];
 const OPTIONAL_MCP_MANAGED_PATHS = [
   GITHUB_ENV_EXAMPLE_REL,
@@ -163,6 +167,7 @@ const OPTIONAL_MCP_MANAGED_PATHS = [
   HOOK_SCRIPT_REL,
   MCP_EXAMPLE_REL,
   AMP_EXAMPLE_REL,
+  CODEX_CONFIG_EXAMPLE_REL,
 ];
 const MCP_SERVER_CONFIGS = {
   github: { command: 'node', args: [GITHUB_LAUNCHER_REL.replace(/\\/g, '/')] },
@@ -945,6 +950,9 @@ function runMcpSetup(projectDir, { vcs = '', browser = true } = {}) {
     writeMcpServerEntry(cursorPath, 'mcpServers', name, server, '.mcp.json');
     writeMcpServerEntry(ampPath, 'amp.mcpServers', name, server, '.amp/settings.json');
   }
+  for (const name of namesToAdd) {
+    upsertCodexMcpServer(projectDir, name, MCP_SERVER_CONFIGS[name]);
+  }
 
   if (!existsSync(cursorPath)) {
     log.warn('.mcp.json missing — copy from .agents/mcp.json.example then re-run mcp-setup');
@@ -959,6 +967,116 @@ function runMcpSetup(projectDir, { vcs = '', browser = true } = {}) {
 function writeJsonFile(filePath, value) {
   mkdirSync(dirname(filePath), { recursive: true });
   writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+function codexMcpHeaderAt(content, name) {
+  const ident = String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = new RegExp(
+    `^[ \\t]*\\[mcp_servers\\.(?:${ident}|"${ident}"|'${ident}')\\][ \\t]*(?:#.*)?\\r?$`,
+    'm',
+  ).exec(content);
+  if (!match) return null;
+  return { index: match.index, length: match[0].length };
+}
+
+function codexMcpTableSpan(content, name) {
+  const header = codexMcpHeaderAt(content, name);
+  if (!header) return null;
+  const start = header.index;
+  let cursor = start + header.length;
+  if (content.startsWith('\r\n', cursor)) cursor += 2;
+  else if (content[cursor] === '\n' || content[cursor] === '\r') cursor += 1;
+
+  while (cursor < content.length) {
+    const nextNl = content.indexOf('\n', cursor);
+    const lineEnd = nextNl === -1 ? content.length : nextNl;
+    const line = content.slice(cursor, lineEnd).replace(/\r$/, '');
+    if (/^[ \t]*\[/.test(line)) break;
+    cursor = nextNl === -1 ? content.length : nextNl + 1;
+  }
+
+  let contentEnd = cursor;
+  while (contentEnd > start && /\s/.test(content[contentEnd - 1])) contentEnd -= 1;
+  let end = contentEnd;
+  if (content.startsWith('\r\n', end)) end += 2;
+  else if (content[end] === '\n' || content[end] === '\r') end += 1;
+  return { start, end };
+}
+
+function codexMcpServerText(name, server) {
+  const args = (server?.args || []).map((arg) => tomlBasicString(String(arg).replace(/\\/g, '/')));
+  return `[mcp_servers.${name}]\ncommand = ${tomlBasicString(String(server?.command || 'node'))}\nargs = [${args.join(', ')}]\n`;
+}
+
+function codexMcpTableUsesLauncher(tableText, server) {
+  const commandOk = /^[ \t]*command[ \t]*=[ \t]*(?:"node"|'node')[ \t]*(?:#.*)?\r?$/m.test(tableText);
+  if (!commandOk) return false;
+  return (server?.args || []).some((arg) => {
+    const base = String(arg).replace(/\\/g, '/').split('/').pop();
+    return Boolean(base) && tableText.includes(base);
+  });
+}
+
+function codexMcpTextIsSafe(text) {
+  return !/MEMORY_FILE_PATH|ghp_|glpat-|figd_/.test(text);
+}
+
+function upsertCodexMcpServer(projectDir, name, server) {
+  if (!/^[A-Za-z0-9_-]+$/.test(name)) {
+    log.warn(`.codex/config.toml — skipped invalid server name ${name}`);
+    return false;
+  }
+  const filePath = join(projectDir, CODEX_CONFIG_REL);
+  const label = '.codex/config.toml';
+  let existing = '';
+  if (existsSync(filePath)) {
+    try {
+      existing = readFileSync(filePath, 'utf-8');
+    } catch {
+      log.warn(`${label} present but unreadable — merge ${name} server manually`);
+      return false;
+    }
+  }
+
+  const rendered = codexMcpServerText(name, server);
+  if (!codexMcpTextIsSafe(rendered)) {
+    log.warn(`${label} — refused to write ${name} server`);
+    return false;
+  }
+
+  const span = codexMcpTableSpan(existing, name);
+  const kept = name === 'memory'
+    ? `${label} already uses memory launcher`
+    : `${label} already has ${name} server`;
+  const wrote = name === 'memory'
+    ? `${label} ← memory launcher`
+    : span
+      ? `${label} ← updated ${name} server`
+      : `${label} ← added ${name} server`;
+
+  if (span) {
+    const current = existing.slice(span.start, span.end);
+    if (codexMcpTableUsesLauncher(current, server) || current === rendered) {
+      log.ok(kept);
+      return false;
+    }
+    mkdirSync(dirname(filePath), { recursive: true });
+    writeFileSync(filePath, existing.slice(0, span.start) + rendered + existing.slice(span.end));
+    log.ok(wrote);
+    return true;
+  }
+
+  let next = rendered;
+  if (existing) {
+    let prefix = existing;
+    if (!prefix.endsWith('\n')) prefix += '\n';
+    if (!prefix.endsWith('\n\n')) prefix += '\n';
+    next = prefix + rendered;
+  }
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, next);
+  log.ok(wrote);
+  return true;
 }
 
 function upsertMemoryServer(cfg, key, label) {
@@ -1007,6 +1125,8 @@ function ensureMemoryMcpEntry(projectDir) {
       log.warn('.amp/settings.json present but invalid JSON — merge memory launcher manually');
     }
   }
+
+  upsertCodexMcpServer(projectDir, 'memory', memoryServerConfig());
 }
 
 // `handoff.spawn_handoff_subagent` defaults to false (templates/orchestrator.yaml):
@@ -1134,7 +1254,7 @@ function applyRuntimeToFields(fields, opts, env) {
   return true;
 }
 
-const VALID_PLATFORMS = new Set(['cursor', 'claude', 'amp']);
+const VALID_PLATFORMS = new Set(['cursor', 'claude', 'amp', 'codex']);
 
 function firstNonNull(...values) {
   for (const value of values) {
@@ -1185,7 +1305,7 @@ function resolvePlatform(opts, env, pending) {
   if (flag) {
     const lower = flag.toLowerCase();
     if (!VALID_PLATFORMS.has(lower)) {
-      return { error: 'invalid --platform (use cursor, claude, or amp)' };
+      return { error: 'invalid --platform (use cursor, claude, amp, or codex)' };
     }
     return { value: lower };
   }
@@ -1193,7 +1313,7 @@ function resolvePlatform(opts, env, pending) {
   if (fromEnv) {
     const lower = fromEnv.toLowerCase();
     if (VALID_PLATFORMS.has(lower)) return { value: lower };
-    return { value: null, warn: 'invalid AOK_PLATFORM (use cursor, claude, or amp)' };
+    return { value: null, warn: 'invalid AOK_PLATFORM (use cursor, claude, amp, or codex)' };
   }
   const pendingPlatform = pending && pending.platform != null ? String(pending.platform).trim() : '';
   if (pendingPlatform && VALID_PLATFORMS.has(pendingPlatform)) {
@@ -1766,13 +1886,14 @@ function defaultSpendByPlatform() {
     cursor: emptyPlatformSpend(),
     claude: emptyPlatformSpend(),
     amp: emptyPlatformSpend(),
+    codex: emptyPlatformSpend(),
   };
 }
 
 function mergeSpendByPlatform(raw) {
   const base = defaultSpendByPlatform();
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return base;
-  for (const key of ['cursor', 'claude', 'amp']) {
+  for (const key of ['cursor', 'claude', 'amp', 'codex']) {
     const row = raw[key] && typeof raw[key] === 'object' && !Array.isArray(raw[key]) ? raw[key] : {};
     base[key] = { ...base[key], ...row };
   }
@@ -2236,11 +2357,17 @@ function mergeModelRows(current, incoming) {
   return [...merged.values()];
 }
 
-function compactCollectedDelta(session, sources) {
+function compactCollectedDelta(session, sources, priorTotals) {
   const adjusted = [];
+  const prior = priorTotals && typeof priorTotals === 'object' && !Array.isArray(priorTotals) ? priorTotals : null;
   for (const source of sources || []) {
     if (!source || source.id == null) continue;
-    const previous = numOrNull(session.sourceTotals && session.sourceTotals[source.id]);
+    const sessionPrevious = numOrNull(session.sourceTotals && session.sourceTotals[source.id]);
+    // A new persist session has empty sourceTotals. Codex ids are cumulative, so the
+    // previous total lives on an earlier session until this one stores the new total.
+    const previous = sessionPrevious == null && source.platform === 'codex'
+      ? numOrNull(prior && prior[source.id])
+      : sessionPrevious;
     const next = numOrNull(source.totalTokens);
     if (previous == null || next == null) {
       adjusted.push(source);
@@ -2254,9 +2381,49 @@ function compactCollectedDelta(session, sources) {
       const value = numOrNull(copy[field]);
       if (value != null) copy[field] = field.includes('Usd') ? roundUsd4(value * ratio) : Math.round(value * ratio);
     }
+    if (source.platform === 'codex') {
+      const cache = numOrNull(copy.cacheReadTokens);
+      if (cache != null) copy.cacheReadTokens = Math.round(cache * ratio);
+    }
     adjusted.push(copy);
   }
   return adjusted;
+}
+
+function sourcesForSessionSpend(session, incoming, delta) {
+  let hasCodex = false;
+  for (const source of incoming || []) {
+    if (source && source.platform === 'codex') {
+      hasCodex = true;
+      break;
+    }
+  }
+  if (!hasCodex) return incoming;
+  const scaledById = new Map();
+  for (const row of delta || []) {
+    if (row && row.platform === 'codex' && row.id != null) scaledById.set(String(row.id), row);
+  }
+  const totals = session && session.sourceTotals;
+  const out = [];
+  for (const source of incoming || []) {
+    if (!source || source.platform !== 'codex') {
+      out.push(source);
+      continue;
+    }
+    const id = String(source.id);
+    const had = Boolean(
+      totals
+      && typeof totals === 'object'
+      && (Object.hasOwn(totals, source.id) || Object.hasOwn(totals, id)),
+    );
+    if (had) {
+      out.push(source);
+      continue;
+    }
+    const scaled = scaledById.get(id);
+    if (scaled) out.push(scaled);
+  }
+  return out;
 }
 
 function rankSources(sources) {
@@ -2459,7 +2626,7 @@ function runCollectSpend(metrics, windowStart, windowEnd, extra = {}) {
 
 function leftoverCollectPlatforms(session, collectAll, ampThreadId) {
   if (collectAll) return undefined;
-  if (session.platform === 'amp' || session.platform === 'cursor' || session.platform === 'claude') {
+  if (session.platform === 'amp' || session.platform === 'cursor' || session.platform === 'claude' || session.platform === 'codex') {
     if (session.platform === 'amp' && !ampThreadId) return [];
     return [session.platform];
   }
@@ -2525,9 +2692,10 @@ function attachLeftoverSources(metrics, session, leftoverEnd, extra = {}) {
     });
   }
   if (!incoming.length) return 0;
+  const priorSourceTotals = existingSourceTotals(metrics);
   const beforeIds = new Set(session.sourceIds || []);
   if (sessionSpendIsFrozen(session)) {
-    const delta = compactCollectedDelta(session, incoming);
+    const delta = compactCollectedDelta(session, incoming, priorSourceTotals);
     session.sourceIds = [...new Set([...(session.sourceIds || []), ...incoming.map((source) => String(source.id))])];
     session.sourceTotals = { ...(session.sourceTotals || {}) };
     for (const source of incoming) session.sourceTotals[source.id] = Math.max(numOrNull(session.sourceTotals[source.id]) ?? 0, numOrNull(source.totalTokens) ?? 0);
@@ -2537,7 +2705,10 @@ function attachLeftoverSources(metrics, session, leftoverEnd, extra = {}) {
   } else {
     const priorCost = numOrNull(session.costUsd);
     const priorSource = session.spendSource;
-    applyCollectedSessionFields(session, incoming, session.model, {}, { ampThreads: Array.isArray(extra.ampThreads) ? extra.ampThreads : collected.ampThreads });
+    applyCollectedSessionFields(session, incoming, session.model, {}, {
+      ampThreads: Array.isArray(extra.ampThreads) ? extra.ampThreads : collected.ampThreads,
+      priorSourceTotals,
+    });
     resyncLeftoverSessionSpend(session, priorCost, priorSource);
   }
   return incoming.filter((source) => !beforeIds.has(String(source.id))).length;
@@ -2545,7 +2716,8 @@ function attachLeftoverSources(metrics, session, leftoverEnd, extra = {}) {
 
 function applyCollectedSessionFields(session, sources, resolvedModel, opts, extra = {}) {
   const incoming = sources || [];
-  const delta = compactCollectedDelta(session, incoming);
+  const delta = compactCollectedDelta(session, incoming, extra.priorSourceTotals);
+  const spendSources = sourcesForSessionSpend(session, incoming, delta);
   session.sourceIds = [...new Set([...(session.sourceIds || []), ...incoming.map((source) => String(source.id))])];
   session.sourceTotals = { ...(session.sourceTotals || {}) };
   for (const source of incoming) {
@@ -2567,7 +2739,7 @@ function applyCollectedSessionFields(session, sources, resolvedModel, opts, extr
       || null;
   }
   if (!session.platform) session.platform = primaryPlatformFromSources(incoming) || null;
-  const spend = resolveSessionSpend(opts, incoming, extra);
+  const spend = resolveSessionSpend(opts, spendSources, extra);
   session.inputTokens = spend.inputTokens;
   session.outputTokens = spend.outputTokens;
   session.totalTokens = spend.totalTokens;
@@ -2650,12 +2822,13 @@ function metricsBackfillFile(filePath, changeName) {
   });
   const incoming = collected.sources || [];
   if (!incoming.length) return { filePath, added: 0 };
+  const priorSourceTotals = existingSourceTotals(metrics);
   if (sessionSpendIsFrozen(last)) {
-    applyCollectedSessionFields(last, incoming, last.model, { inputTokens: last.inputTokens, outputTokens: last.outputTokens, totalTokens: last.totalTokens, costUsd: last.costUsd, ampCredits: last.ampCredits }, { ampThreads: collected.ampThreads });
+    applyCollectedSessionFields(last, incoming, last.model, { inputTokens: last.inputTokens, outputTokens: last.outputTokens, totalTokens: last.totalTokens, costUsd: last.costUsd, ampCredits: last.ampCredits }, { ampThreads: collected.ampThreads, priorSourceTotals });
   } else {
     const priorCost = numOrNull(last.costUsd);
     const priorSource = last.spendSource;
-    applyCollectedSessionFields(last, incoming, last.model, {}, { ampThreads: collected.ampThreads });
+    applyCollectedSessionFields(last, incoming, last.model, {}, { ampThreads: collected.ampThreads, priorSourceTotals });
     resyncLeftoverSessionSpend(last, priorCost, priorSource);
   }
   metrics.updatedAt = nowIso;
@@ -2668,6 +2841,7 @@ function adapterSourceName(platform, via) {
   if (platform === 'claude') return 'claude-jsonl';
   if (platform === 'amp') return via === 'amp-cli' ? 'amp-cli' : 'amp-thread';
   if (platform === 'cursor') return 'cursor-hook';
+  if (platform === 'codex') return 'codex-rollout';
   return null;
 }
 
@@ -2931,7 +3105,10 @@ function metricsRecordSessionEnd(projectDir, fields, opts = {}) {
     cacheCreationTokens: null,
     spendSource: 'unreported',
   };
-  applyCollectedSessionFields(session, collected.sources || [], resolvedModel, opts, collected);
+  applyCollectedSessionFields(session, collected.sources || [], resolvedModel, opts, {
+    ...collected,
+    priorSourceTotals: existingSourceTotals(metrics),
+  });
   annotateSessionInvariants(session, metrics);
   metrics.sessions.push(session);
   metrics.pending = null;
@@ -2999,7 +3176,10 @@ function metricsFinalizeArchive(targetDir, changeName, opts = {}) {
     cacheCreationTokens: null,
     spendSource: 'unreported',
   };
-  applyCollectedSessionFields(session, collected.sources || [], resolvedModel, opts, collected);
+  applyCollectedSessionFields(session, collected.sources || [], resolvedModel, opts, {
+    ...collected,
+    priorSourceTotals: existingSourceTotals(metrics),
+  });
   metrics.archivedAt = nowIso;
   annotateSessionInvariants(session, metrics, { print: false });
   metrics.sessions.push(session);
@@ -3131,7 +3311,7 @@ function renderMetricsSummary(metrics) {
   lines.push('');
   lines.push('by platform:');
   lines.push('platform   tokens    cost      credits   source');
-  for (const key of ['cursor', 'claude', 'amp']) {
+  for (const key of ['cursor', 'claude', 'amp', 'codex']) {
     const row = byPlatform[key] || emptyPlatformSpend();
     lines.push([
       key.padEnd(10),
@@ -4124,6 +4304,8 @@ function printNextSteps(profile, projectDir, ci = 'github', specVerify = false) 
 // zero local setup. Wrappers are regenerated on init/update/sync and stale ones
 // are removed when their source subagent is deleted.
 const AMP_SUBAGENT_SKILL_PREFIX = 'subagent-';
+const OPSX_SKILL_PREFIX = 'opsx-';
+const EXPLICIT_SKILL_POLICY = 'policy:\n  allow_implicit_invocation: false\n';
 
 function listAmpSubagentWrappers(projectDir) {
   const skillsDir = join(projectDir, '.agents', 'skills');
@@ -4157,6 +4339,97 @@ function buildAmpSubagentSkillContent(file, parsed) {
   ].join('\n');
 }
 
+function stripYamlQuotes(value) {
+  const text = String(value ?? '').trim();
+  if (text.length < 2) return text;
+  const open = text[0];
+  const close = text[text.length - 1];
+  if ((open === '"' && close === '"') || (open === "'" && close === "'")) return text.slice(1, -1);
+  return text;
+}
+
+function escapeTomlBasic(value, multiline) {
+  return String(value).replace(/\\|"|[\u0000-\u001F\u007F]/g, (ch) => {
+    switch (ch) {
+      case '\\': return '\\\\';
+      case '"': return '\\"';
+      case '\b': return '\\b';
+      case '\t': return multiline ? '\t' : '\\t';
+      case '\n': return multiline ? '\n' : '\\n';
+      case '\f': return '\\f';
+      case '\r': return '\\r';
+      default: return `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`;
+    }
+  });
+}
+
+function tomlBasicString(value) {
+  return `"${escapeTomlBasic(value, false)}"`;
+}
+
+function tomlMultilineBasicString(value) {
+  return `"""\n${escapeTomlBasic(value, true)}\n"""`;
+}
+
+function isShoutOnlyLine(line) {
+  let text = String(line).trim();
+  if (!text) return false;
+  text = text.replace(/^(?:>\s*)+/, '').trim();
+  text = text.replace(/^(?:[-*+]|\d+[.)])\s+/, '').trim();
+  text = text.replace(/^[*_`]+|[*_`]+$/g, '').trim();
+  return /^(?:CRITICAL|MUST NOT)[^A-Za-z0-9]*$/.test(text);
+}
+
+function codexInstructionBody(body) {
+  const lines = String(body || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  return lines.filter((line) => !isShoutOnlyLine(line)).join('\n').trim();
+}
+
+function codexAgentFileName(source) {
+  return `${stripYamlQuotes(source.name)}.toml`;
+}
+
+function buildCodexAgentToml(source) {
+  const frontmatter = source.parsed[1];
+  const effort = frontmatter.match(/^model_reasoning_effort:\s*(.+)$/m)?.[1]?.trim();
+  const lines = [
+    `name = ${tomlBasicString(stripYamlQuotes(source.name))}`,
+    `description = ${tomlBasicString(stripYamlQuotes(source.description))}`,
+    `developer_instructions = ${tomlMultilineBasicString(codexInstructionBody(source.parsed[2]))}`,
+  ];
+  if (effort) lines.push(`model_reasoning_effort = ${tomlBasicString(stripYamlQuotes(effort))}`);
+  return `${lines.join('\n')}\n`;
+}
+
+function generateCodexAgents(projectDir) {
+  const subagentsDir = join(projectDir, '.agents', 'subagents');
+  const agentsDir = join(projectDir, '.codex', 'agents');
+  const expected = new Set();
+
+  if (existsSync(subagentsDir)) {
+    for (const file of readdirSync(subagentsDir).filter((entry) => entry.endsWith('.md'))) {
+      const parsed = parseAmpSubagentSource(readFileSync(join(subagentsDir, file), 'utf-8'));
+      if (!parsed) {
+        log.warn(`skip Codex agent (missing name/description frontmatter): .agents/subagents/${file}`);
+        continue;
+      }
+      const fileName = codexAgentFileName(parsed);
+      expected.add(fileName);
+      mkdirSync(agentsDir, { recursive: true });
+      writeFileSync(join(agentsDir, fileName), buildCodexAgentToml(parsed));
+      log.ok(`.codex/agents/${fileName}`);
+    }
+  }
+
+  if (!existsSync(agentsDir)) return;
+  for (const file of readdirSync(agentsDir).filter((entry) => entry.endsWith('.toml'))) {
+    if (expected.has(file)) continue;
+    rmSync(join(agentsDir, file), { force: true });
+    log.warn(`removed stale Codex agent: .codex/agents/${file}`);
+  }
+  if (readdirSync(agentsDir).length === 0) rmSync(agentsDir, { recursive: true, force: true });
+}
+
 function skillHealthState(projectDir, name) {
   const source = join(projectDir, '.agents', 'skills', name, 'SKILL.md');
   if (!existsSync(source)) return 'missing';
@@ -4174,6 +4447,7 @@ function printSkillHealth(projectDir) {
   const names = [...inventory.kit, ...inventory.stack];
   console.log(pc.bold('\nSkill health'));
   for (const name of names) {
+    if (name.startsWith(OPSX_SKILL_PREFIX)) continue;
     const state = skillHealthState(projectDir, name);
     const isStack = inventory.stack.includes(name);
     let line = `  ${name.padEnd(28)} ${state}`;
@@ -4214,6 +4488,28 @@ function printSkillHealth(projectDir) {
   } else {
     console.log(`  subagent wrappers: ${issues.join(', ')} stale/missing (${ok}/${total} ok)`);
   }
+
+  const opsxIssues = [];
+  let opsxOk = 0;
+  let opsxTotal = 0;
+  const commandsDir = join(projectDir, '.agents', 'commands');
+  if (existsSync(commandsDir)) {
+    for (const file of readdirSync(commandsDir)) {
+      if (!file.startsWith(OPSX_SKILL_PREFIX) || !file.endsWith('.md')) continue;
+      if (!statSync(join(commandsDir, file)).isFile()) continue;
+      const parsedOpsx = parseOpsxCommandSource(readFileSync(join(commandsDir, file), 'utf-8'));
+      if (!parsedOpsx) continue;
+      opsxTotal += 1;
+      const stem = file.slice(0, -3);
+      const expected = Buffer.from(buildOpsxSkillContent(stem, parsedOpsx));
+      const skillPath = join(projectDir, '.agents', 'skills', stem, 'SKILL.md');
+      if (!existsSync(skillPath) || Buffer.compare(expected, readFileSync(skillPath)) !== 0) opsxIssues.push(stem);
+      else opsxOk += 1;
+    }
+  }
+  if (!opsxTotal) console.log('  opsx skills: ok (0/0)');
+  else if (!opsxIssues.length) console.log(`  opsx skills: ok (${opsxOk}/${opsxTotal})`);
+  else console.log(`  opsx skills: ${opsxIssues.join(', ')} stale/missing (${opsxOk}/${opsxTotal} ok)`);
   console.log('');
 }
 
@@ -4233,8 +4529,10 @@ function generateAmpSubagentSkills(projectDir) {
 
       const skillName = `${AMP_SUBAGENT_SKILL_PREFIX}${parsedWrap.name}`;
       expected.add(skillName);
-      mkdirSync(join(skillsDir, skillName), { recursive: true });
-      writeFileSync(join(skillsDir, skillName, 'SKILL.md'), buildAmpSubagentSkillContent(file, parsedWrap.parsed));
+      const skillDir = join(skillsDir, skillName);
+      mkdirSync(skillDir, { recursive: true });
+      writeFileSync(join(skillDir, 'SKILL.md'), buildAmpSubagentSkillContent(file, parsedWrap.parsed));
+      writeExplicitSkillPolicy(skillDir);
       log.ok(`.agents/skills/${skillName}/SKILL.md (Amp wrapper)`);
     }
   }
@@ -4243,6 +4541,68 @@ function generateAmpSubagentSkills(projectDir) {
     if (!expected.has(entry)) {
       rmSync(join(projectDir, '.agents', 'skills', entry), { recursive: true, force: true });
       log.warn(`removed stale Amp wrapper: .agents/skills/${entry}`);
+    }
+  }
+}
+
+function parseOpsxCommandSource(content) {
+  const parsed = String(content || '').match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
+  const description = parsed?.[1].match(/^description:\s*(.+)$/m)?.[1]?.trim();
+  if (!parsed || !description) return null;
+  return { description, body: parsed[2] };
+}
+
+function buildOpsxSkillContent(stem, parsed) {
+  return [
+    '---',
+    `name: ${stem}`,
+    `description: ${parsed.description}`,
+    '---',
+    '',
+    String(parsed.body || '').trim(),
+    '',
+  ].join('\n');
+}
+
+function listOpsxSkillDirs(projectDir) {
+  const skillsDir = join(projectDir, '.agents', 'skills');
+  if (!existsSync(skillsDir)) return [];
+  return readdirSync(skillsDir).filter((entry) => entry.startsWith(OPSX_SKILL_PREFIX));
+}
+
+function writeExplicitSkillPolicy(skillDir) {
+  mkdirSync(join(skillDir, 'agents'), { recursive: true });
+  writeFileSync(join(skillDir, 'agents', 'openai.yaml'), EXPLICIT_SKILL_POLICY);
+}
+
+function generateOpsxSkills(projectDir) {
+  const commandsDir = join(projectDir, '.agents', 'commands');
+  const skillsDir = join(projectDir, '.agents', 'skills');
+  const expected = new Set();
+
+  if (existsSync(commandsDir)) {
+    for (const file of readdirSync(commandsDir)) {
+      if (!file.startsWith(OPSX_SKILL_PREFIX) || !file.endsWith('.md')) continue;
+      if (!statSync(join(commandsDir, file)).isFile()) continue;
+      const parsed = parseOpsxCommandSource(readFileSync(join(commandsDir, file), 'utf-8'));
+      if (!parsed) {
+        log.warn(`skip opsx skill (missing description frontmatter): .agents/commands/${file}`);
+        continue;
+      }
+      const stem = file.slice(0, -3);
+      expected.add(stem);
+      const skillDir = join(skillsDir, stem);
+      mkdirSync(skillDir, { recursive: true });
+      writeFileSync(join(skillDir, 'SKILL.md'), buildOpsxSkillContent(stem, parsed));
+      writeExplicitSkillPolicy(skillDir);
+      log.ok(`.agents/skills/${stem}/SKILL.md (opsx skill)`);
+    }
+  }
+
+  for (const entry of listOpsxSkillDirs(projectDir)) {
+    if (!expected.has(entry)) {
+      rmSync(join(skillsDir, entry), { recursive: true, force: true });
+      log.warn(`removed stale opsx skill: .agents/skills/${entry}`);
     }
   }
 }
@@ -4273,7 +4633,7 @@ function syncAmp(projectDir) {
 
 program
   .name('agent-orchestrator')
-  .description('Universal AI agent orchestration kit for Cursor, Claude Code, and Amp Code')
+  .description('Universal AI agent orchestration kit for Cursor, Claude Code, Amp Code, and Codex')
   .version(KIT_VERSION);
 
 program
@@ -4311,6 +4671,8 @@ program
     }
     applyInstructionMirrors(projectDir);
     generateAmpSubagentSkills(projectDir);
+    generateOpsxSkills(projectDir);
+    generateCodexAgents(projectDir);
 
     log.title('Installing scripts/');
     copyDir(join(templateDir, 'scripts'), join(projectDir, 'scripts'), {
@@ -4394,7 +4756,7 @@ program
   .command('update')
   .description('Update kit files without overwriting project overlay (orchestrator.yaml, project-conventions)')
   .option('--sync', 'deliver owned IDE copies in this command and skip the shell sync hint')
-  .option('--target <target>', 'cursor | claude | amp | all', 'all')
+  .option('--target <target>', 'cursor | claude | amp | codex | all', 'all')
   .action(async (opts) => {
     const projectDir = process.cwd();
     const templateDir = join(KIT_ROOT, 'templates');
@@ -4416,6 +4778,8 @@ program
 
     applyInstructionMirrors(projectDir);
     generateAmpSubagentSkills(projectDir);
+    generateOpsxSkills(projectDir);
+    generateCodexAgents(projectDir);
 
     for (const rel of CI_WORKFLOW_PATHS) {
       const src = join(templateDir, rel);
@@ -4468,8 +4832,8 @@ program
 
 program
   .command('sync')
-  .description('Sync .agents/ to local IDE directories (Cursor, Claude Code, Amp)')
-  .option('--target <target>', 'cursor | claude | amp | all', 'all')
+  .description('Sync .agents/ to local IDE directories (Cursor, Claude Code, Amp, Codex)')
+  .option('--target <target>', 'cursor | claude | amp | codex | all', 'all')
   .option('--owned', 'update only owned IDE copies and preserve local edits')
   .action(async (opts) => {
     const projectDir = process.cwd();
@@ -4489,19 +4853,21 @@ program
     const syncCursor = ['cursor', 'all'].includes(opts.target);
     const syncClaude = ['claude', 'all'].includes(opts.target);
     const syncAmpTarget = ['amp', 'all'].includes(opts.target);
+    const syncCodex = ['codex', 'all'].includes(opts.target);
 
     applyInstructionMirrors(projectDir);
     generateAmpSubagentSkills(projectDir);
+    generateOpsxSkills(projectDir);
 
     // Amp skill wrappers are redundant in Cursor/Claude (they get native
     // subagents from .agents/subagents/), so exclude them from skill sync.
-    const ampWrappers = listAmpSubagentWrappers(projectDir);
+    const skippedSkills = [...listAmpSubagentWrappers(projectDir), ...listOpsxSkillDirs(projectDir)];
 
     if (syncCursor) {
       log.info('Syncing .agents/ → .cursor/');
-      copyDir(join(projectDir, '.agents', 'skills'), join(projectDir, '.cursor', 'skills'), { overwrite: true, delete: true, skip: ampWrappers });
-      for (const wrapper of ampWrappers) {
-        rmSync(join(projectDir, '.cursor', 'skills', wrapper), { recursive: true, force: true });
+      copyDir(join(projectDir, '.agents', 'skills'), join(projectDir, '.cursor', 'skills'), { overwrite: true, delete: true, skip: skippedSkills });
+      for (const name of skippedSkills) {
+        rmSync(join(projectDir, '.cursor', 'skills', name), { recursive: true, force: true });
       }
       copyDir(join(projectDir, '.agents', 'rules'), join(projectDir, '.cursor', 'rules'), { overwrite: true, delete: true });
       copyDir(join(projectDir, '.agents', 'subagents'), join(projectDir, '.cursor', 'agents'), { overwrite: true, delete: true });
@@ -4510,9 +4876,9 @@ program
 
     if (syncClaude) {
       log.info('Syncing .agents/ → .claude/');
-      copyDir(join(projectDir, '.agents', 'skills'), join(projectDir, '.claude', 'skills'), { overwrite: true, delete: true, skip: ampWrappers });
-      for (const wrapper of ampWrappers) {
-        rmSync(join(projectDir, '.claude', 'skills', wrapper), { recursive: true, force: true });
+      copyDir(join(projectDir, '.agents', 'skills'), join(projectDir, '.claude', 'skills'), { overwrite: true, delete: true, skip: skippedSkills });
+      for (const name of skippedSkills) {
+        rmSync(join(projectDir, '.claude', 'skills', name), { recursive: true, force: true });
       }
       copyDir(join(projectDir, '.agents', 'subagents'), join(projectDir, '.claude', 'agents'), { overwrite: true, delete: true });
       syncCommands(projectDir, '.claude', { namespaced: true });
@@ -4528,6 +4894,11 @@ program
 
     if (syncAmpTarget) {
       syncAmp(projectDir);
+    }
+
+    if (syncCodex) {
+      log.info('Writing .codex/agents/');
+      generateCodexAgents(projectDir);
     }
 
     log.title('Configuring Memory MCP');
@@ -4744,7 +5115,7 @@ program
   .option('--force', 'confirm archiving without merge when delta specs exist', false)
   .option('--if-ready', 'CI mode: print `skip: <reason>` and exit 0 (nothing changed) when archive_after_merge is false, the change already looks archived, or it is not ready; real failures still exit 1', false)
   .option('--model <name>', 'LLM product id recorded on the Archiver session')
-  .option('--platform <platform>', 'Session platform: cursor | claude | amp')
+  .option('--platform <platform>', 'Session platform: cursor | claude | amp | codex')
   .option('--input-tokens <n>', 'Input tokens spent in the Archiver session')
   .option('--output-tokens <n>', 'Output tokens spent in the Archiver session')
   .option('--total-tokens <n>', 'Total tokens spent in the Archiver session (default: input + output)')
@@ -5379,7 +5750,7 @@ program
   .option('--cloud-check', 'Verify change artifacts are committed and pushed', false)
   .option('--started-at <iso>', 'Session start timestamp (overrides the pending marker from --restore)')
   .option('--model <name>', 'LLM product id recorded in metrics.json')
-  .option('--platform <platform>', 'Session platform: cursor | claude | amp')
+  .option('--platform <platform>', 'Session platform: cursor | claude | amp | codex')
   .option('--input-tokens <n>', 'Input tokens spent in this session')
   .option('--output-tokens <n>', 'Output tokens spent in this session')
   .option('--total-tokens <n>', 'Total tokens spent in this session (default: input + output)')
@@ -5857,6 +6228,12 @@ export {
   artifactBudgetFindings,
   checkReviewMd,
   buildAmpSubagentSkillContent,
+  buildCodexAgentToml,
+  codexAgentFileName,
   parseAmpSubagentSource,
   AMP_SUBAGENT_SKILL_PREFIX,
+  buildOpsxSkillContent,
+  parseOpsxCommandSource,
+  OPSX_SKILL_PREFIX,
+  EXPLICIT_SKILL_POLICY,
 };

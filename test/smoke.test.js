@@ -1129,6 +1129,32 @@ test('sync copies subagents to .cursor/agents and .claude/agents', () => {
   }
 });
 
+test('sync writes codebase-explorer.toml without sandbox keys', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aok-codex-agents-'));
+  try {
+    runInit(dir, '--profile generic --name CodexAgents --lang en');
+    execSync(`node "${CLI}" sync`, { cwd: dir, stdio: 'pipe' });
+
+    const explorerPath = join(dir, '.codex/agents/codebase-explorer.toml');
+    assert.ok(existsSync(explorerPath), 'missing .codex/agents/codebase-explorer.toml');
+    const explorer = readFileSync(explorerPath, 'utf-8');
+    assert.match(explorer, /name = "codebase-explorer"/);
+    const instructions = explorer.match(/developer_instructions = """\n([\s\S]*?)\n"""/);
+    assert.ok(instructions, 'missing developer_instructions');
+    assert.match(instructions[1], /never edit files/);
+    assert.doesNotMatch(explorer, /sandbox_mode/);
+    assert.doesNotMatch(explorer, /approval_policy/);
+    assert.doesNotMatch(explorer, /mcp_servers/);
+
+    const architect = readFileSync(join(dir, '.codex/agents/spec-architect.toml'), 'utf-8');
+    assert.doesNotMatch(architect, /CRITICAL \(Amp/);
+    const skill = readFileSync(join(dir, '.agents/skills/subagent-spec-architect/SKILL.md'), 'utf-8');
+    assert.match(skill, /CRITICAL \(Amp/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('sync removes a subagent from .cursor/agents when deleted from .agents/subagents', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aok-subagents-delete-'));
   try {
@@ -3420,6 +3446,19 @@ function setOrigin(dir, url) {
   execSync(`git remote add origin ${url}`, { cwd: dir, stdio: 'pipe' });
 }
 
+function codexConfigText(dir) {
+  return readFileSync(join(dir, '.codex', 'config.toml'), 'utf-8');
+}
+
+function codexMcpSection(content, name) {
+  const header = `[mcp_servers.${name}]`;
+  const start = content.indexOf(header);
+  assert.notEqual(start, -1, `missing ${header}`);
+  const rest = content.slice(start + header.length);
+  const nextHeader = rest.search(/\n\[/);
+  return nextHeader === -1 ? content.slice(start) : content.slice(start, start + header.length + nextHeader);
+}
+
 test('init without --hooks installs the gate script but does not wire hooks', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aok-hooks-off-'));
   try {
@@ -3672,6 +3711,69 @@ test('mcp-setup --vcs overrides origin and --ci does not', () => {
     assert.ok(mcpServersOf(dir).github);
     assert.equal(mcpServersOf(dir).gitlab, undefined);
     assert.equal(mcpServersOf(dir).browser, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sync seeds codex config.toml memory launcher', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aok-codex-config-'));
+  try {
+    runInit(dir, '--profile generic --name CodexConfig --lang en');
+    const codexPath = join(dir, '.codex', 'config.toml');
+    mkdirSync(join(dir, '.codex'), { recursive: true });
+    writeFileSync(codexPath, [
+      '[agents]',
+      'keeper = "stay"',
+      '',
+      '[mcp_servers.memory]',
+      'command = "python"',
+      'args = ["not-the-launcher.py"]',
+      '',
+    ].join('\n'));
+
+    runCli(dir, 'sync');
+    const replaced = codexConfigText(dir);
+    const memory = codexMcpSection(replaced, 'memory');
+    assert.match(replaced, /keeper = "stay"/);
+    assert.match(memory, /command = "node"/);
+    assert.match(memory, /scripts\/memory-mcp-launcher\.cjs/);
+    assert.equal(replaced.includes('MEMORY_FILE_PATH'), false);
+
+    writeFileSync(codexPath, [
+      '[agents]',
+      'keeper = "stay"',
+      '',
+      '[mcp_servers.memory]',
+      'command = "node"',
+      'args = ["scripts/memory-mcp-launcher.cjs"]',
+      '# leave-launcher',
+      '',
+    ].join('\n'));
+    const before = readFileSync(codexPath);
+    runCli(dir, 'sync');
+    assert.deepEqual(readFileSync(codexPath), before);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('mcp-setup writes codex browser and the detected VCS only', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aok-codex-vcs-'));
+  try {
+    runInit(dir, '--profile generic --name CodexVcs --lang en');
+    initGit(dir);
+    setOrigin(dir, 'https://github.com/acme/app.git');
+    runCli(dir, 'mcp-setup');
+    const config = codexConfigText(dir);
+    const github = codexMcpSection(config, 'github');
+    const browser = codexMcpSection(config, 'browser');
+    assert.match(config, /\[mcp_servers\.github\]/);
+    assert.match(config, /\[mcp_servers\.browser\]/);
+    assert.doesNotMatch(config, /\[mcp_servers\.gitlab\]/);
+    assert.doesNotMatch(config, /gitlab-mcp-launcher/);
+    assert.match(github, /scripts\/github-mcp-launcher\.cjs/);
+    assert.match(browser, /scripts\/browser-mcp-launcher\.cjs/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -4732,6 +4834,7 @@ function defaultLikePlatforms() {
     cursor: { inputTokens: null, outputTokens: null, totalTokens: null, costUsd: null, ampCredits: null, source: 'none' },
     claude: { inputTokens: 1000, outputTokens: 0, totalTokens: 1000, costUsd: null, ampCredits: null, source: 'none' },
     amp: { inputTokens: null, outputTokens: null, totalTokens: null, costUsd: null, ampCredits: null, source: 'none' },
+    codex: { inputTokens: null, outputTokens: null, totalTokens: null, costUsd: null, ampCredits: null, source: 'none' },
   };
 }
 
@@ -4858,6 +4961,63 @@ test('sync installs /opsx:* commands for Cursor (flat) and Claude (namespaced)',
 
     const claudeCmd = readFileSync(join(dir, '.claude/commands/opsx/propose.md'), 'utf-8');
     assert.match(claudeCmd, /^description:/m);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sync generates opsx-quick skill and skips Cursor and Claude skill copies', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aok-opsx-quick-skill-'));
+  try {
+    runInit(dir, '--profile generic --name OpsxQuickSkill --lang en');
+    execSync(`node "${CLI}" sync`, { cwd: dir, stdio: 'pipe' });
+
+    const command = readFileSync(join(dir, '.agents/commands/opsx-quick.md'), 'utf-8');
+    const skillPath = join(dir, '.agents/skills/opsx-quick/SKILL.md');
+    const skill = readFileSync(skillPath, 'utf-8');
+    const commandBody = command.replace(/^---\n[\s\S]*?\n---\n?/, '').trim();
+    const skillBody = skill.replace(/^---\n[\s\S]*?\n---\n?/, '').trim();
+    assert.match(skill, /^name: opsx-quick$/m);
+    assert.match(commandBody, /^## Session Start$/m);
+    assert.equal(skillBody, commandBody);
+
+    assert.ok(existsSync(join(dir, '.cursor/commands/opsx-quick.md')));
+    assert.ok(existsSync(join(dir, '.claude/commands/opsx/quick.md')));
+    assert.equal(existsSync(join(dir, '.cursor/skills/opsx-quick')), false);
+    assert.equal(existsSync(join(dir, '.claude/skills/opsx-quick')), false);
+
+    const opsxPolicy = readFileSync(join(dir, '.agents/skills/opsx-quick/agents/openai.yaml'), 'utf-8');
+    const architectPolicy = readFileSync(join(dir, '.agents/skills/subagent-spec-architect/agents/openai.yaml'), 'utf-8');
+    assert.ok(opsxPolicy.includes('allow_implicit_invocation: false'));
+    assert.ok(architectPolicy.includes('allow_implicit_invocation: false'));
+
+    const howtoPolicyPath = join(dir, '.agents/skills/openspec-howto/agents/openai.yaml');
+    const howtoPolicy = existsSync(howtoPolicyPath) ? readFileSync(howtoPolicyPath, 'utf-8') : '';
+    assert.equal(howtoPolicy.includes('allow_implicit_invocation: false'), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('status names a drifted opsx-quick skill and still exits 0', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aok-opsx-quick-stale-'));
+  try {
+    runInit(dir, '--profile generic --name OpsxQuickStale --lang en');
+    execSync(`node "${CLI}" sync`, { cwd: dir, stdio: 'pipe' });
+    const skillPath = join(dir, '.agents/skills/opsx-quick/SKILL.md');
+    assert.ok(existsSync(skillPath), 'opsx-quick skill missing after sync');
+    writeFileSync(skillPath, `${readFileSync(skillPath, 'utf-8')}\n# drift\n`);
+
+    const res = spawnSync(process.execPath, [CLI, 'status'], {
+      cwd: dir,
+      encoding: 'utf-8',
+    });
+    const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
+    assert.equal(res.status, 0, res.error?.message || combined);
+    const line = combined.split('\n').find((row) => row.includes('opsx skills:'));
+    assert.ok(line, combined);
+    assert.match(line, /opsx-quick/);
+    assert.match(line, /stale/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -5013,5 +5173,239 @@ test('all task config examples carry behavioral Done-when quality rules and exam
     for (const phrase of ['new state is present', 'consistent with the code', 'volatile repo values', 'behavioral', 'exactly N', 'bad', 'good']) {
       assert.ok(content.includes(phrase), `${file}: missing ${phrase}`);
     }
+  }
+});
+
+function writeNestedCodexRollout(codexHome, { cwd, sessionId, at, usage, model = 'gpt-5.4', name = 'rollout-1.jsonl' }) {
+  const folder = join(codexHome, 'sessions', '2026', '12', '08');
+  mkdirSync(folder, { recursive: true });
+  const lines = [
+    { timestamp: at, type: 'session_meta', payload: { cwd, session_id: sessionId } },
+    { type: 'turn_context', payload: { model } },
+    {
+      timestamp: at,
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          last_token_usage: { output_tokens: 13 },
+          total_token_usage: usage,
+        },
+      },
+    },
+  ];
+  writeFileSync(join(folder, name), `${lines.map((row) => JSON.stringify(row)).join('\n')}\n`);
+}
+
+function writeCodexClaudeOmit(dir, at, messageId) {
+  writeClaudeJsonl(join(dir, '.aok-home'), dir, [
+    {
+      type: 'assistant',
+      cwd: dir,
+      timestamp: at,
+      message: {
+        id: messageId,
+        role: 'assistant',
+        model: 'claude-opus-4-7',
+        usage: { input_tokens: 9, output_tokens: 3 },
+      },
+    },
+  ]);
+}
+
+test('codex rollout resolved codex collects only the Codex adapter', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aok-codex-platform-'));
+  const codexHome = join(dir, '.aok-codex');
+  try {
+    runInit(dir, '--profile generic --name CodexPlatform --lang en');
+    const changeDir = join(dir, 'openspec/changes/add-thing');
+    mkdirSync(changeDir, { recursive: true });
+    writeFileSync(join(changeDir, 'handoff.md'), METRICS_HANDOFF);
+    const at = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+    const started = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    writeNestedCodexRollout(codexHome, {
+      cwd: dir,
+      sessionId: 'sess-codex-only',
+      at,
+      usage: {
+        input_tokens: 100,
+        output_tokens: 10,
+        reasoning_output_tokens: 3,
+        cached_input_tokens: 0,
+        total_tokens: 110,
+      },
+    });
+    writeCodexClaudeOmit(dir, at, 'msg-claude-omit');
+    cliExec(
+      dir,
+      `handoff add-thing --platform codex --started-at ${JSON.stringify(started)} --model gpt-5.4`,
+      { CODEX_HOME: codexHome },
+    );
+    const metrics = JSON.parse(readFileSync(join(changeDir, 'metrics.json'), 'utf-8'));
+    const ids = metrics.sessions.flatMap((session) => session.sourceIds || []);
+    assert.ok(ids.includes('sess-codex-only'));
+    assert.equal(ids.includes('msg-claude-omit'), false);
+    assert.equal(metrics.sessions[0].platform, 'codex');
+    assert.equal(metrics.spendByPlatform.codex.source, 'codex-rollout');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('codex rollout archive with platform codex', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aok-codex-archive-'));
+  const codexHome = join(dir, '.aok-codex');
+  try {
+    runInit(dir, '--profile generic --name CodexArchive --lang en');
+    const changeDir = makeArchiveFixture(dir, 'add-auth');
+    const pendingStarted = new Date(Date.now() - 60 * 1000).toISOString();
+    writeFileSync(join(changeDir, 'metrics.json'), `${JSON.stringify({
+      version: 2,
+      change: 'add-auth',
+      createdAt: pendingStarted,
+      sessions: [],
+      pending: {
+        startedAt: pendingStarted,
+        role: 'Archiver',
+        platform: 'codex',
+      },
+    }, null, 2)}\n`);
+    installOpenspecStub(dir);
+    const at = new Date().toISOString();
+    writeNestedCodexRollout(codexHome, {
+      cwd: dir,
+      sessionId: 'sess-codex-archive',
+      at,
+      name: 'rollout-archive.jsonl',
+      usage: { input_tokens: 100, output_tokens: 10, total_tokens: 110 },
+    });
+    writeCodexClaudeOmit(dir, at, 'msg-claude-omit');
+    const result = cliSpawn(dir, ['archive', 'add-auth', '--sync', '--platform', 'codex'], { CODEX_HOME: codexHome });
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    const archiveRoot = join(dir, 'openspec/changes/archive');
+    const entry = readdirSync(archiveRoot).find((name) => name.endsWith('-add-auth'));
+    const metrics = JSON.parse(readFileSync(join(archiveRoot, entry, 'metrics.json'), 'utf-8'));
+    const archiver = metrics.sessions.find((session) => session.role === 'Archiver');
+    assert.ok(archiver);
+    const ids = metrics.sessions.flatMap((session) => session.sourceIds || []);
+    assert.ok(ids.includes('sess-codex-archive'));
+    assert.equal(ids.includes('msg-claude-omit'), false);
+    assert.ok(archiver.sourceIds.includes('sess-codex-archive'));
+    assert.equal(archiver.sourceIds.includes('msg-claude-omit'), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('codex rollout --collect reads a Codex rollout', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aok-codex-collect-'));
+  const codexHome = join(dir, '.aok-codex');
+  try {
+    runInit(dir, '--profile generic --name CodexCollect --lang en');
+    const changeDir = join(dir, 'openspec/changes/add-thing');
+    mkdirSync(changeDir, { recursive: true });
+    writeFileSync(join(changeDir, 'handoff.md'), METRICS_HANDOFF);
+    const at = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+    const started = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    const rolloutPath = join(codexHome, 'sessions', '2026', '12', '08', 'rollout-collect.jsonl');
+    writeNestedCodexRollout(codexHome, {
+      cwd: dir,
+      sessionId: 'sess-codex-collect',
+      at,
+      name: 'rollout-collect.jsonl',
+      usage: { input_tokens: 100, output_tokens: 10, total_tokens: 110 },
+    });
+    assert.equal(existsSync(rolloutPath), true);
+    assert.equal(existsSync(join(codexHome, 'sessions', 'rollout-collect.jsonl')), false);
+    cliExec(
+      dir,
+      `handoff add-thing --started-at ${JSON.stringify(started)} --collect --model gpt-5.4`,
+      { CODEX_HOME: codexHome },
+    );
+    const metrics = JSON.parse(readFileSync(join(changeDir, 'metrics.json'), 'utf-8'));
+    assert.ok(metrics.sessions[0].sourceIds.includes('sess-codex-collect'));
+    assert.equal(metrics.spendByPlatform.codex.source, 'codex-rollout');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('codex rollout legacy three-key spendByPlatform gains codex', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aok-codex-legacy-'));
+  try {
+    runInit(dir, '--profile generic --name CodexLegacy --lang en');
+    const changeDir = join(dir, 'openspec/changes/add-thing');
+    mkdirSync(changeDir, { recursive: true });
+    const baseline = defaultLikePlatforms();
+    const legacyPlatforms = {
+      cursor: { ...baseline.cursor, totalTokens: 12 },
+      claude: { ...baseline.claude },
+      amp: { ...baseline.amp },
+    };
+    writeFileSync(join(changeDir, 'metrics.json'), `${JSON.stringify({
+      version: 1,
+      change: 'add-thing',
+      spendByPlatform: legacyPlatforms,
+      sessions: [],
+      pending: null,
+    }, null, 2)}\n`);
+    const loaded = JSON.parse(cliExec(dir, 'metrics add-thing --json'));
+    for (const key of ['inputTokens', 'outputTokens', 'costUsd', 'ampCredits', 'source']) {
+      assert.equal(loaded.spendByPlatform.cursor[key], baseline.cursor[key]);
+      assert.equal(loaded.spendByPlatform.claude[key], baseline.claude[key]);
+      assert.equal(loaded.spendByPlatform.amp[key], baseline.amp[key]);
+    }
+    assert.equal(loaded.spendByPlatform.cursor.totalTokens, 12);
+    assert.equal(loaded.spendByPlatform.claude.totalTokens, baseline.claude.totalTokens);
+    assert.equal(loaded.spendByPlatform.amp.totalTokens, baseline.amp.totalTokens);
+    assert.equal(Object.hasOwn(loaded.spendByPlatform, 'codex'), true);
+    assert.equal(loaded.spendByPlatform.codex.totalTokens, null);
+    assert.equal(loaded.spendByPlatform.codex.source, 'none');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('codex rollout second persist records growth and a flat reread adds no tokens', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aok-codex-growth-'));
+  const codexHome = join(dir, '.aok-codex');
+  const sessionId = 'sess-codex-growth';
+  try {
+    runInit(dir, '--profile generic --name CodexGrowth --lang en');
+    const changeDir = join(dir, 'openspec/changes/add-thing');
+    mkdirSync(changeDir, { recursive: true });
+    const at = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+    const started = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    const persist = (usage) => {
+      writeNestedCodexRollout(codexHome, {
+        cwd: dir,
+        sessionId,
+        at,
+        name: 'rollout-growth.jsonl',
+        usage,
+      });
+      writeFileSync(join(changeDir, 'handoff.md'), METRICS_HANDOFF);
+      cliExec(
+        dir,
+        `handoff add-thing --platform codex --started-at ${JSON.stringify(started)} --model gpt-5.4`,
+        { CODEX_HOME: codexHome },
+      );
+    };
+    persist({ input_tokens: 80, output_tokens: 20, total_tokens: 100 });
+    persist({ input_tokens: 100, output_tokens: 40, total_tokens: 140 });
+    persist({ input_tokens: 100, output_tokens: 40, total_tokens: 140 });
+    const metrics = JSON.parse(readFileSync(join(changeDir, 'metrics.json'), 'utf-8'));
+    assert.equal(metrics.sessions.length, 3);
+    assert.equal(metrics.sessions[0].totalTokens, 100);
+    assert.equal(metrics.sessions[0].sourceTotals[sessionId], 100);
+    assert.ok(metrics.sessions[1].sourceIds.includes(sessionId));
+    assert.equal(metrics.sessions[1].totalTokens, 40);
+    assert.equal(metrics.sessions[1].sourceTotals[sessionId], 140);
+    assert.equal(metrics.sessions[2].totalTokens, null);
+    assert.equal((metrics.sessions[2].sourceIds || []).includes(sessionId), false);
+    assert.equal(metrics.sessions[2].sourceTotals[sessionId], undefined);
+    assert.equal(metrics.spend.totalTokens, 140);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

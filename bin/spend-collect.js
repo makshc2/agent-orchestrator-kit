@@ -6,9 +6,10 @@ import { listRecentAmpThreadIds } from './session-client.js';
 import { formatUtcIso, parseFlexibleIso } from './metrics-time.js';
 import { describeCursorCostEstimate } from './cursor-cost-estimate.js';
 import { describeClaudeCostEstimate } from './claude-cost-estimate.js';
+import { describeOpenAiCostEstimate } from './openai-cost-estimate.js';
 import { ampAgentMode, matchAmpUsageModel, parseAmpUsageDetails } from './amp-usage.js';
 
-const PLATFORMS = ['cursor', 'claude', 'amp'];
+const PLATFORMS = ['cursor', 'claude', 'amp', 'codex'];
 
 function numOrNull(value) {
   if (value == null || value === '') return null;
@@ -85,6 +86,7 @@ function emptyByPlatform() {
     cursor: emptyPlatform(),
     claude: emptyPlatform(),
     amp: emptyPlatform(),
+    codex: emptyPlatform(),
   };
 }
 
@@ -806,6 +808,124 @@ function collectCursor({ cwd, windowStart, windowEnd, existing, existingSources,
   return [...bestByFingerprint.values()].map(stripCursorCollectMeta);
 }
 
+function codexSessionsDir(env, homedir) {
+  const root = env && String(env.CODEX_HOME || '').trim();
+  if (root) return join(root, 'sessions');
+  const home = homedir || (env && env.HOME) || osHomedir();
+  return join(home, '.codex', 'sessions');
+}
+
+function listRolloutFiles(dir) {
+  const found = [];
+  const walk = (current, isRoot) => {
+    let entries;
+    try {
+      entries = readdirSync(current, { withFileTypes: true });
+    } catch (error) {
+      if (isRoot) throw error;
+      return;
+    }
+    for (const entry of entries) {
+      const full = join(current, entry.name);
+      if (entry.isDirectory()) walk(full, false);
+      else if (entry.isFile() && entry.name.startsWith('rollout-') && entry.name.endsWith('.jsonl')) found.push(full);
+    }
+  };
+  walk(dir, true);
+  return found;
+}
+
+function readJsonlObjects(filePath) {
+  let text;
+  try {
+    text = readFileSync(filePath, 'utf-8');
+  } catch {
+    return null;
+  }
+  const rows = [];
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const row = JSON.parse(line);
+      if (row && typeof row === 'object') rows.push(row);
+    } catch {
+      continue;
+    }
+  }
+  return rows;
+}
+
+function codexSourceFromRollout(filePath, cwd, windowStart, windowEnd) {
+  const rows = readJsonlObjects(filePath);
+  if (!rows) return null;
+  let meta = null;
+  let model = null;
+  let tokenEvent = null;
+  for (const row of rows) {
+    if (row.type === 'session_meta' && row.payload && typeof row.payload === 'object') {
+      if (!meta) meta = row.payload;
+    } else if (row.type === 'turn_context' && row.payload && typeof row.payload === 'object') {
+      if (row.payload.model != null && row.payload.model !== '') model = String(row.payload.model);
+    } else if (row.type === 'event_msg' && row.payload && row.payload.type === 'token_count') {
+      tokenEvent = row;
+    }
+  }
+  if (!meta || !pathsEqual(meta.cwd, cwd)) return null;
+  const id = meta.session_id;
+  if (id == null || id === '') return null;
+  if (!tokenEvent || !inWindow(tokenEvent.timestamp, windowStart, windowEnd)) return null;
+  const info = tokenEvent.payload.info;
+  const usage = info && typeof info === 'object' && info.total_token_usage && typeof info.total_token_usage === 'object'
+    ? info.total_token_usage
+    : {};
+  const inputTokens = numOrNull(usage.input_tokens);
+  const outputTokens = numOrNull(usage.output_tokens);
+  const cacheReadTokens = numOrNull(usage.cached_input_tokens);
+  const explicitTotal = numOrNull(usage.total_tokens);
+  const described = describeOpenAiCostEstimate({
+    model,
+    inputTokens,
+    cacheReadTokens,
+    outputTokens,
+  });
+  const record = sourceRecord({
+    id,
+    platform: 'codex',
+    model,
+    inputTokens,
+    outputTokens,
+    costUsd: null,
+    ampCredits: null,
+    at: tokenEvent.timestamp,
+    cacheReadTokens,
+    costUsdEstimated: described ? described.usd : null,
+    costSource: described ? described.costSource : null,
+  });
+  if (explicitTotal != null) record.totalTokens = explicitTotal;
+  return record;
+}
+
+function collectCodex({ cwd, windowStart, windowEnd, env, homedir, notes }) {
+  const sessionsDir = codexSessionsDir(env, homedir);
+  if (!existsSync(sessionsDir)) {
+    notes.push('codex: sessions folder missing');
+    return [];
+  }
+  let files;
+  try {
+    files = listRolloutFiles(sessionsDir);
+  } catch {
+    notes.push('codex: cannot read sessions folder');
+    return [];
+  }
+  const sources = [];
+  for (const filePath of files) {
+    const record = codexSourceFromRollout(filePath, cwd, windowStart, windowEnd);
+    if (record) sources.push(record);
+  }
+  return sources;
+}
+
 function aggregate(sources) {
   const byPlatform = emptyByPlatform();
   const byModel = new Map();
@@ -821,6 +941,7 @@ function aggregate(sources) {
       bucket.costUsdEstimated = addNullable(bucket.costUsdEstimated, src.costUsdEstimated);
       if (platform === 'claude') bucket.source = 'claude-jsonl';
       else if (platform === 'amp') bucket.source = src.via === 'amp-cli' ? 'amp-cli' : 'amp-thread';
+      else if (platform === 'codex') bucket.source = 'codex-rollout';
       else bucket.source = 'cursor-hook';
     }
     const model = src.model;
@@ -922,6 +1043,13 @@ export function collectSpend(options = {}) {
       sources = sources.concat(collectCursor(ctx));
     } catch {
       notes.push('cursor: adapter failed');
+    }
+  }
+  if (run('codex')) {
+    try {
+      sources = sources.concat(collectCodex(ctx));
+    } catch {
+      notes.push('codex: adapter failed');
     }
   }
   sources = sources.filter((source) => {

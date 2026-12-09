@@ -1,9 +1,9 @@
 ---
 name: agent-orchestration
 description: >
-  Spec-driven AI agent pipeline orchestration built on OpenSpec. Load when deciding which
+  Spec-driven AI agent pipeline orchestration built on OpenSpec; Load when deciding which
   role/command to use, how to handoff between phases, which model to pick, or when a session
-  should stop and a new one start. Commands: /opsx:explore, /opsx:design, /opsx:propose, /opsx:review,
+  should stop and a new one start; Commands: /opsx:explore, /opsx:design, /opsx:propose, /opsx:review,
   /opsx:apply, /opsx:archive, /opsx:quick.
 disable-model-invocation: false
 allowed-tools: Bash, Read

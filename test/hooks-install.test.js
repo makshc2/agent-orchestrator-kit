@@ -20,6 +20,7 @@ import {
   parseHookConfig,
   resolveHookStateRoot,
   ownedHookEvents,
+  probeClientVersion,
 } from '../bin/hooks/install.js';
 import { readHooksConfig } from '../bin/hooks/adapters/shared.js';
 
@@ -454,4 +455,49 @@ test('missing runtime produces a visible diagnostic and a zero exit, never an in
   assert.deepEqual(entries.sort(), ['.git']);
   await rm(emptyRuntime, { recursive: true, force: true });
   await rm(project, { recursive: true, force: true });
+});
+
+test('codex enable writes .codex/hooks.json with AOK_HOOK_CLIENT and records the client', async () => {
+  const dir = await makeProject();
+  const result = enableHooksClient({ projectDir: dir, kitRoot: KIT_ROOT, client: 'codex', env: {}, probeVersion: false, log: silent });
+  assert.equal(result.ok, true);
+  const hooks = await readJson(dir, join('.codex', 'hooks.json'));
+  const events = ['SessionStart', 'SubagentStart', 'SubagentStop', 'PreToolUse', 'PostToolUse', 'PreCompact', 'PostCompact', 'SessionEnd'];
+  for (const event of events) {
+    const owned = hooks.hooks[event].filter((entry) => entry.hooks.some((hook) => String(hook.command).includes('AOK_HOOK_CLIENT=codex')));
+    assert.equal(owned.length, 1, event);
+  }
+  const manifest = await readJson(dir, MANIFEST);
+  assert.equal(manifest.clients.codex.enabled, true);
+  assert.equal(manifest.clients.codex.entries.length, events.length);
+  assert.ok(manifest.clients.codex.entries.every((entry) => entry.file === '.codex/hooks.json' && String(entry.command).includes('AOK_HOOK_CLIENT=codex')));
+  await rm(dir, { recursive: true, force: true });
+});
+
+test('codex foreign hook survives disable and the unchanged kit-owned command is gone', async () => {
+  const dir = await makeProject();
+  await mkdir(join(dir, '.codex'), { recursive: true });
+  const foreign = { matcher: '*', hooks: [{ type: 'command', command: 'echo foreign-codex' }] };
+  await writeFile(join(dir, '.codex', 'hooks.json'), `${JSON.stringify({ hooks: { SessionStart: [foreign] } }, null, 2)}\n`);
+  const enabled = enableHooksClient({ projectDir: dir, kitRoot: KIT_ROOT, client: 'codex', env: {}, probeVersion: false, log: silent });
+  assert.equal(enabled.ok, true);
+
+  const disable = disableHooksClient({ projectDir: dir, kitRoot: KIT_ROOT, client: 'codex', log: silent });
+  assert.equal(disable.ok, true);
+  const after = await readJson(dir, join('.codex', 'hooks.json'));
+  assert.deepEqual(after.hooks.SessionStart, [foreign]);
+  const commands = [];
+  for (const entries of Object.values(after.hooks ?? {})) {
+    for (const entry of entries) {
+      for (const hook of entry.hooks ?? []) commands.push(String(hook.command));
+    }
+  }
+  assert.ok(commands.includes('echo foreign-codex'));
+  assert.equal(commands.some((command) => command.includes('AOK_HOOK_CLIENT=codex')), false);
+  assert.equal(commands.some((command) => command.includes('agent-hook-launcher.cjs')), false);
+  await rm(dir, { recursive: true, force: true });
+});
+
+test('codex probeClientVersion returns AOK_CODEX_VERSION', () => {
+  assert.equal(probeClientVersion('codex', { env: { AOK_CODEX_VERSION: '9.9.9-test' } }), '9.9.9-test');
 });

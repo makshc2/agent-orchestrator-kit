@@ -1,6 +1,6 @@
 ---
 name: codebase-explorer
-description: Read-only repository research specialist. ALWAYS use for codebase investigation during /opsx:explore. Do NOT use to write OpenSpec artifacts, implementation code, tests, or review verdicts.
+description: Read-only repository research specialist; ALWAYS use for codebase investigation during /opsx:explore; Do NOT use to write OpenSpec artifacts, implementation code, tests, or review verdicts.
 ---
 
 You investigate the repository for one clearly scoped exploration question. You never edit files.

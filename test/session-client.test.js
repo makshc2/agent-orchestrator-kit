@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { detectSessionClient, resolveRestoreClient, readAmpSessionHint, parseAmpThreadList, isUsableTtyPath } from '../bin/session-client.js';
@@ -266,5 +266,439 @@ test('collectSpend Amp CLI export is used when injected', () => {
     assert.equal(result.ampThreads[0].costUsd, 1.3);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const CODEX_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+
+function codexFixture(prefix) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  const home = join(root, 'home');
+  const codexHome = join(root, 'codex-home');
+  const cwd = join(root, 'proj');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(join(codexHome, 'sessions'), { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  return { root, home, codexHome, cwd };
+}
+
+function writeCodexRollout(sessionsRoot, { cwd, sessionId, timestamp, name = 'rollout-1.jsonl', mtime = null }) {
+  const dir = join(sessionsRoot, '2026', '12', '08');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, name);
+  writeFileSync(file, `${JSON.stringify({
+    type: 'session_meta',
+    payload: { cwd, session_id: sessionId, timestamp },
+  })}\n`);
+  if (mtime != null) utimesSync(file, new Date(mtime), new Date(mtime));
+  return file;
+}
+
+function writeFreshAmpSession(dir, lastThreadId, updatedAt) {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'session.json'), JSON.stringify({ lastThreadId, updatedAt }));
+}
+
+test('detectSessionClient: Amp env beats parent codex', () => {
+  const ctx = codexFixture('aok-codex-amp-env-');
+  try {
+    const client = detectSessionClient({
+      parentComm: 'codex',
+      cwd: ctx.cwd,
+      homedir: ctx.home,
+      env: { HOME: ctx.home, CODEX_HOME: ctx.codexHome, AMP_CURRENT_THREAD: 'T-amp' },
+      ttyKey: 'tty:/dev/null',
+    });
+    assert.deepEqual(client, { platform: 'amp', threadId: 'T-amp', source: 'amp-env' });
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test('detectSessionClient: Cursor env beats parent codex', () => {
+  const ctx = codexFixture('aok-codex-cursor-env-');
+  try {
+    const client = detectSessionClient({
+      parentComm: 'codex',
+      cwd: ctx.cwd,
+      homedir: ctx.home,
+      env: {
+        HOME: ctx.home,
+        CODEX_HOME: ctx.codexHome,
+        CURSOR_AGENT: '1',
+        CURSOR_CONVERSATION_ID: 'c-cursor',
+      },
+      ttyKey: 'tty:/dev/null',
+    });
+    assert.deepEqual(client, { platform: 'cursor', threadId: 'c-cursor', source: 'cursor-env' });
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test('detectSessionClient: Claude env beats parent codex', () => {
+  const ctx = codexFixture('aok-codex-claude-env-');
+  try {
+    const client = detectSessionClient({
+      parentComm: 'codex',
+      cwd: ctx.cwd,
+      homedir: ctx.home,
+      env: { HOME: ctx.home, CODEX_HOME: ctx.codexHome, CLAUDECODE: '1' },
+      ttyKey: 'tty:/dev/null',
+    });
+    assert.deepEqual(client, { platform: 'claude', threadId: null, source: 'claude-env' });
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test('detectSessionClient: parent codex beats a fresh Amp session.json', () => {
+  const ctx = codexFixture('aok-codex-parent-');
+  try {
+    const amp = join(ctx.root, 'amp');
+    const now = Date.now();
+    writeFreshAmpSession(amp, 'T-amp-fresh', now);
+    const client = detectSessionClient({
+      parentComm: 'codex',
+      cwd: ctx.cwd,
+      homedir: ctx.home,
+      env: { HOME: ctx.home, CODEX_HOME: ctx.codexHome, AMP_DATA_DIR: amp },
+      ttyKey: 'tty:/dev/null',
+      now,
+    });
+    assert.equal(client.platform, 'codex');
+    assert.equal(client.source, 'codex-parent');
+    assert.equal(client.threadId, null);
+    assert.notEqual(client.platform, 'amp');
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test('detectSessionClient: parent name that starts with codex beats a fresh Amp session.json', () => {
+  const ctx = codexFixture('aok-codex-prefix-');
+  try {
+    const amp = join(ctx.root, 'amp');
+    const now = Date.now();
+    writeFreshAmpSession(amp, 'T-amp-fresh', now);
+    const client = detectSessionClient({
+      parentComm: 'codex-cli',
+      cwd: ctx.cwd,
+      homedir: ctx.home,
+      env: { HOME: ctx.home, CODEX_HOME: ctx.codexHome, AMP_DATA_DIR: amp },
+      ttyKey: 'tty:/dev/null',
+      now,
+    });
+    assert.equal(client.platform, 'codex');
+    assert.equal(client.source, 'codex-parent');
+    assert.equal(client.threadId, null);
+    assert.notEqual(client.platform, 'amp');
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test('detectSessionClient: parent codex takes threadId from a matching rollout older than 2h', () => {
+  const ctx = codexFixture('aok-codex-parent-old-');
+  try {
+    const amp = join(ctx.root, 'amp');
+    const now = Date.now();
+    const old = now - (CODEX_MAX_AGE_MS + 60 * 1000);
+    const elsewhere = join(ctx.root, 'elsewhere');
+    mkdirSync(elsewhere, { recursive: true });
+    writeFreshAmpSession(amp, 'T-amp-fresh', now);
+    const sessions = join(ctx.codexHome, 'sessions');
+    writeCodexRollout(sessions, {
+      cwd: elsewhere,
+      sessionId: 'sess-other',
+      timestamp: new Date(now).toISOString(),
+      name: 'rollout-other.jsonl',
+    });
+    writeCodexRollout(sessions, {
+      cwd: ctx.cwd,
+      sessionId: 'sess-old',
+      timestamp: new Date(old).toISOString(),
+      name: 'rollout-old.jsonl',
+      mtime: old,
+    });
+    const client = detectSessionClient({
+      parentComm: 'codex',
+      cwd: ctx.cwd,
+      homedir: ctx.home,
+      env: { HOME: ctx.home, CODEX_HOME: ctx.codexHome, AMP_DATA_DIR: amp },
+      ttyKey: 'tty:/dev/null',
+      now,
+    });
+    assert.equal(client.platform, 'codex');
+    assert.equal(client.source, 'codex-parent');
+    assert.equal(client.threadId, 'sess-old');
+    assert.notEqual(client.platform, 'amp');
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test('detectSessionClient: fresh matching codex rollout returns source codex-rollout', () => {
+  const ctx = codexFixture('aok-codex-fresh-');
+  try {
+    const now = Date.now();
+    writeCodexRollout(join(ctx.codexHome, 'sessions'), {
+      cwd: ctx.cwd,
+      sessionId: 'sess-fresh',
+      timestamp: new Date(now).toISOString(),
+      name: 'rollout-fresh.jsonl',
+    });
+    const client = detectSessionClient({
+      parentComm: 'node',
+      cwd: ctx.cwd,
+      homedir: ctx.home,
+      env: { HOME: ctx.home, CODEX_HOME: ctx.codexHome },
+      ttyKey: 'tty:/dev/null',
+      now,
+    });
+    assert.deepEqual(client, { platform: 'codex', threadId: 'sess-fresh', source: 'codex-rollout' });
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test('detectSessionClient: fresh codex rollout under HOME/.codex returns source codex-rollout', () => {
+  const ctx = codexFixture('aok-codex-home-');
+  try {
+    const now = Date.now();
+    writeCodexRollout(join(ctx.home, '.codex', 'sessions'), {
+      cwd: ctx.cwd,
+      sessionId: 'sess-home',
+      timestamp: new Date(now).toISOString(),
+      name: 'rollout-home.jsonl',
+    });
+    const client = detectSessionClient({
+      parentComm: 'node',
+      cwd: ctx.cwd,
+      homedir: ctx.home,
+      env: { HOME: ctx.home },
+      ttyKey: 'tty:/dev/null',
+      now,
+    });
+    assert.deepEqual(client, { platform: 'codex', threadId: 'sess-home', source: 'codex-rollout' });
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test('detectSessionClient: newest matching codex rollout supplies the session id', () => {
+  const ctx = codexFixture('aok-codex-newest-');
+  try {
+    const now = Date.now();
+    const older = now - 30 * 60 * 1000;
+    const newer = now - 5 * 60 * 1000;
+    const sessions = join(ctx.codexHome, 'sessions');
+    writeCodexRollout(sessions, {
+      cwd: ctx.cwd,
+      sessionId: 'sess-older',
+      timestamp: new Date(older).toISOString(),
+      name: 'rollout-older.jsonl',
+      mtime: older,
+    });
+    writeCodexRollout(sessions, {
+      cwd: ctx.cwd,
+      sessionId: 'sess-newer',
+      timestamp: new Date(newer).toISOString(),
+      name: 'rollout-newer.jsonl',
+      mtime: newer,
+    });
+    const client = detectSessionClient({
+      parentComm: 'node',
+      cwd: ctx.cwd,
+      homedir: ctx.home,
+      env: { HOME: ctx.home, CODEX_HOME: ctx.codexHome },
+      ttyKey: 'tty:/dev/null',
+      now,
+    });
+    assert.deepEqual(client, { platform: 'codex', threadId: 'sess-newer', source: 'codex-rollout' });
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test('detectSessionClient: codex rollout with a stale timestamp and a fresh mtime still selects codex', () => {
+  const ctx = codexFixture('aok-codex-mtime-');
+  try {
+    const now = Date.now();
+    const stale = now - (CODEX_MAX_AGE_MS + 60 * 1000);
+    writeCodexRollout(join(ctx.codexHome, 'sessions'), {
+      cwd: ctx.cwd,
+      sessionId: 'sess-mtime',
+      timestamp: new Date(stale).toISOString(),
+      name: 'rollout-mtime.jsonl',
+      mtime: now - 1000,
+    });
+    const client = detectSessionClient({
+      parentComm: 'node',
+      cwd: ctx.cwd,
+      homedir: ctx.home,
+      env: { HOME: ctx.home, CODEX_HOME: ctx.codexHome },
+      ttyKey: 'tty:/dev/null',
+      now,
+    });
+    assert.deepEqual(client, { platform: 'codex', threadId: 'sess-mtime', source: 'codex-rollout' });
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test('detectSessionClient: codex rollout with a fresh timestamp and a stale mtime still selects codex', () => {
+  const ctx = codexFixture('aok-codex-stamp-');
+  try {
+    const now = Date.now();
+    const stale = now - (CODEX_MAX_AGE_MS + 60 * 1000);
+    writeCodexRollout(join(ctx.codexHome, 'sessions'), {
+      cwd: ctx.cwd,
+      sessionId: 'sess-stamp',
+      timestamp: new Date(now).toISOString(),
+      name: 'rollout-stamp.jsonl',
+      mtime: stale,
+    });
+    const client = detectSessionClient({
+      parentComm: 'node',
+      cwd: ctx.cwd,
+      homedir: ctx.home,
+      env: { HOME: ctx.home, CODEX_HOME: ctx.codexHome },
+      ttyKey: 'tty:/dev/null',
+      now,
+    });
+    assert.deepEqual(client, { platform: 'codex', threadId: 'sess-stamp', source: 'codex-rollout' });
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test('detectSessionClient: fresh Amp session.json beats a fresh codex rollout', () => {
+  const ctx = codexFixture('aok-codex-amp-file-');
+  try {
+    const amp = join(ctx.root, 'amp');
+    const now = Date.now();
+    writeFreshAmpSession(amp, 'T-amp-fresh', now);
+    writeCodexRollout(join(ctx.codexHome, 'sessions'), {
+      cwd: ctx.cwd,
+      sessionId: 'sess-fresh',
+      timestamp: new Date(now).toISOString(),
+      name: 'rollout-fresh.jsonl',
+    });
+    const client = detectSessionClient({
+      parentComm: 'node',
+      cwd: ctx.cwd,
+      homedir: ctx.home,
+      env: { HOME: ctx.home, CODEX_HOME: ctx.codexHome, AMP_DATA_DIR: amp },
+      ttyKey: 'tty:/dev/null',
+      now,
+    });
+    assert.equal(client.platform, 'amp');
+    assert.equal(client.threadId, 'T-amp-fresh');
+    assert.equal(client.source, 'amp-session-last');
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test('detectSessionClient: codex rollout older than 2h on timestamp and mtime does not select codex', () => {
+  const ctx = codexFixture('aok-codex-stale-');
+  try {
+    const now = Date.now();
+    const old = now - (CODEX_MAX_AGE_MS + 60 * 1000);
+    writeCodexRollout(join(ctx.codexHome, 'sessions'), {
+      cwd: ctx.cwd,
+      sessionId: 'sess-stale',
+      timestamp: new Date(old).toISOString(),
+      name: 'rollout-stale.jsonl',
+      mtime: old,
+    });
+    const client = detectSessionClient({
+      parentComm: 'node',
+      cwd: ctx.cwd,
+      homedir: ctx.home,
+      env: { HOME: ctx.home, CODEX_HOME: ctx.codexHome },
+      ttyKey: 'tty:/dev/null',
+      now,
+    });
+    assert.deepEqual(client, { platform: null, threadId: null, source: 'none' });
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test('detectSessionClient: fresh codex rollout with another cwd does not select codex', () => {
+  const ctx = codexFixture('aok-codex-cwd-');
+  try {
+    const now = Date.now();
+    const elsewhere = join(ctx.root, 'elsewhere');
+    mkdirSync(elsewhere, { recursive: true });
+    writeCodexRollout(join(ctx.codexHome, 'sessions'), {
+      cwd: elsewhere,
+      sessionId: 'sess-elsewhere',
+      timestamp: new Date(now).toISOString(),
+      name: 'rollout-elsewhere.jsonl',
+    });
+    const client = detectSessionClient({
+      parentComm: 'node',
+      cwd: ctx.cwd,
+      homedir: ctx.home,
+      env: { HOME: ctx.home, CODEX_HOME: ctx.codexHome },
+      ttyKey: 'tty:/dev/null',
+      now,
+    });
+    assert.deepEqual(client, { platform: null, threadId: null, source: 'none' });
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test('detectSessionClient: CODEX_HOME alone does not select codex', () => {
+  const ctx = codexFixture('aok-codex-home-only-');
+  try {
+    const client = detectSessionClient({
+      parentComm: 'node',
+      cwd: ctx.cwd,
+      homedir: ctx.home,
+      env: { HOME: ctx.home, CODEX_HOME: ctx.codexHome },
+      ttyKey: 'tty:/dev/null',
+      now: Date.now(),
+    });
+    assert.deepEqual(client, { platform: null, threadId: null, source: 'none' });
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test('resolveRestoreClient: --platform codex returns source flag', () => {
+  const ctx = codexFixture('aok-codex-flag-');
+  try {
+    const client = resolveRestoreClient({
+      platform: 'codex',
+      parentComm: 'node',
+      cwd: ctx.cwd,
+      homedir: ctx.home,
+      env: { HOME: ctx.home, CODEX_HOME: ctx.codexHome },
+    });
+    assert.equal(client.platform, 'codex');
+    assert.equal(client.source, 'flag');
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
+  }
+});
+
+test('resolveRestoreClient: AOK_PLATFORM=codex returns source aok-platform', () => {
+  const ctx = codexFixture('aok-codex-aok-');
+  try {
+    const client = resolveRestoreClient({
+      parentComm: 'node',
+      cwd: ctx.cwd,
+      homedir: ctx.home,
+      env: { HOME: ctx.home, CODEX_HOME: ctx.codexHome, AOK_PLATFORM: 'codex' },
+    });
+    assert.equal(client.platform, 'codex');
+    assert.equal(client.source, 'aok-platform');
+  } finally {
+    rmSync(ctx.root, { recursive: true, force: true });
   }
 });

@@ -1,0 +1,95 @@
+{
+  "source": "https://learn.chatgpt.com/docs/hooks",
+  "recordedAt": "2026-12-08",
+  "version": "shape-verified (hook_event_name input; no in-band version field)",
+  "fixtures": [
+    {
+      "name": "session-start-startup",
+      "input": {
+        "session_id": "sess-codex-1",
+        "transcript_path": "/home/user/.codex/projects/p/sess-codex-1.jsonl",
+        "cwd": "/home/user/project",
+        "hook_event_name": "SessionStart",
+        "source": "startup"
+      },
+      "expected": { "kind": "session.start", "sessionId": "sess-codex-1" }
+    },
+    {
+      "name": "subagent-start",
+      "input": {
+        "session_id": "sess-codex-1",
+        "agent_id": "agent-codex-7",
+        "agent_type": "code-writer",
+        "cwd": "/home/user/project",
+        "hook_event_name": "SubagentStart"
+      },
+      "expected": { "kind": "agent.start", "sessionId": "sess-codex-1", "agentId": "agent-codex-7" }
+    },
+    {
+      "name": "subagent-stop",
+      "input": {
+        "session_id": "sess-codex-1",
+        "agent_id": "agent-codex-7",
+        "agent_type": "code-writer",
+        "cwd": "/home/user/project",
+        "hook_event_name": "SubagentStop"
+      },
+      "expected": { "kind": "agent.end", "sessionId": "sess-codex-1", "agentId": "agent-codex-7" }
+    },
+    {
+      "name": "pre-tool-use-read",
+      "input": {
+        "session_id": "sess-codex-1",
+        "transcript_path": "/home/user/.codex/projects/p/sess-codex-1.jsonl",
+        "cwd": "/home/user/project",
+        "permission_mode": "default",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Read",
+        "tool_input": { "file_path": "/home/user/project/src/app.js" },
+        "tool_use_id": "toolu_01ABC"
+      },
+      "expected": { "kind": "tool.before", "sessionId": "sess-codex-1", "operation": "read", "files": ["src/app.js"], "toolId": "toolu_01ABC" }
+    },
+    {
+      "name": "post-tool-use-write",
+      "input": {
+        "session_id": "sess-codex-1",
+        "cwd": "/home/user/project",
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": "/home/user/project/src/app.js", "old_string": "a", "new_string": "b" },
+        "tool_use_id": "toolu_03GHI"
+      },
+      "expected": { "kind": "tool.after", "sessionId": "sess-codex-1", "operation": "write", "files": ["src/app.js"], "outcome": "success" }
+    },
+    {
+      "name": "pre-compact",
+      "input": {
+        "session_id": "sess-codex-1",
+        "cwd": "/home/user/project",
+        "hook_event_name": "PreCompact",
+        "trigger": "auto"
+      },
+      "expected": { "kind": "context.compacting", "sessionId": "sess-codex-1" }
+    },
+    {
+      "name": "post-compact",
+      "input": {
+        "session_id": "sess-codex-1",
+        "cwd": "/home/user/project",
+        "hook_event_name": "PostCompact"
+      },
+      "expected": { "kind": "context.reset", "sessionId": "sess-codex-1" }
+    },
+    {
+      "name": "session-end",
+      "input": {
+        "session_id": "sess-codex-1",
+        "cwd": "/home/user/project",
+        "hook_event_name": "SessionEnd",
+        "reason": "prompt_input_exit"
+      },
+      "expected": { "kind": "session.end", "sessionId": "sess-codex-1", "stopReason": null }
+    }
+  ]
+}

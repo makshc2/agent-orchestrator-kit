@@ -12,13 +12,14 @@ import {
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-export const HOOK_CLIENTS = ['claude', 'cursor', 'amp'];
+export const HOOK_CLIENTS = ['claude', 'cursor', 'amp', 'codex'];
 export const OWNERSHIP_MANIFEST_REL = join('.agents', 'hooks', 'ownership.json');
 export const HOOK_LAUNCHER_REL = join('scripts', 'agent-hook-launcher.cjs');
 export const AMP_PLUGIN_REL = join('.amp', 'plugins', 'agent-orchestrator.ts');
 export const HOOK_STATE_FALLBACK_REL = join('.agents', '.hook-state');
 export const HOOK_SCOPES_REL = join('.agents', 'hook-skill-scopes.json');
 export const LAUNCHER_COMMAND = 'node scripts/agent-hook-launcher.cjs';
+const CODEX_HOOK_COMMAND = 'AOK_HOOK_CLIENT=codex node scripts/agent-hook-launcher.cjs';
 const LAUNCHER_NEEDLE = 'agent-hook-launcher.cjs';
 const PROBE_TIMEOUT_MS = 2000;
 
@@ -37,11 +38,26 @@ const CLIENT_SPECS = {
     ownsEntry: (entry) => String(entry?.command || '').includes(LAUNCHER_NEEDLE),
   },
   amp: { configRel: AMP_PLUGIN_REL, events: [], entry: null, ownsEntry: null },
+  codex: {
+    configRel: join('.codex', 'hooks.json'),
+    events: ['SessionStart', 'SubagentStart', 'SubagentStop', 'PreToolUse', 'PostToolUse', 'PreCompact', 'PostCompact', 'SessionEnd'],
+    entry: () => ({ matcher: '*', hooks: [{ type: 'command', command: CODEX_HOOK_COMMAND }] }),
+    ownsEntry: (entry) => Array.isArray(entry?.hooks)
+      && entry.hooks.some((hook) => String(hook?.command || '').includes(LAUNCHER_NEEDLE)),
+  },
 };
 
 const sha256 = (text) => createHash('sha256').update(text, 'utf8').digest('hex');
 const canonicalJson = (value) => JSON.stringify(value);
 const entryDigest = (entry) => sha256(canonicalJson(entry));
+
+function ownedEntryCommand(spec) {
+  const entry = spec.entry();
+  if (typeof entry?.command === 'string' && entry.command !== '') return entry.command;
+  const nested = Array.isArray(entry?.hooks) ? entry.hooks : [];
+  const hook = nested.find((item) => typeof item?.command === 'string' && item.command !== '');
+  return hook?.command ?? LAUNCHER_COMMAND;
+}
 
 function writeAtomicSync(filePath, content) {
   mkdirSync(dirname(filePath), { recursive: true });
@@ -273,7 +289,7 @@ export function enableHooksClient({ projectDir, kitRoot, client, env = process.e
       id: `${client}:${event}`,
       file: spec.configRel.replace(/\\/g, '/'),
       event,
-      command: LAUNCHER_COMMAND,
+      command: ownedEntryCommand(spec),
       digest: entryDigest(spec.entry()),
     }))
     : []);
@@ -345,7 +361,7 @@ export function disableHooksClient({ projectDir, kitRoot, client, log }) {
 export function probeClientVersion(client, { env = process.env } = {}) {
   const override = env[`AOK_${client.toUpperCase()}_VERSION`];
   if (override && override.trim()) return override.trim();
-  const bins = { claude: 'claude', cursor: 'cursor', amp: 'amp' };
+  const bins = { claude: 'claude', cursor: 'cursor', amp: 'amp', codex: 'codex' };
   const bin = bins[client];
   if (!bin) return null;
   try {
@@ -474,7 +490,7 @@ const POLICY_OPTION_KEYS = {
 const TIMEOUT_RANGE = { min: 1, max: 300000 };
 const DEBOUNCE_RANGE = { min: 0, max: 5000 };
 const DEDUP_RANGE = { min: 1, max: 300000 };
-const SYNC_TARGETS = new Set(['all', 'cursor', 'claude', 'amp']);
+const SYNC_TARGETS = new Set(['all', 'cursor', 'claude', 'amp', 'codex']);
 
 function readYamlScalar(raw) {
   const value = String(raw || '').trim();
@@ -564,7 +580,7 @@ export function validatePolicyOptions(id, options) {
     }
   } else if (id === 'owned-sync') {
     if (options.target !== undefined && !SYNC_TARGETS.has(options.target)) {
-      return { ok: false, message: 'owned-sync target must be all, cursor, claude or amp' };
+      return { ok: false, message: 'owned-sync target must be all, cursor, claude, amp or codex' };
     }
     if (options.debounceMs !== undefined && !integerIn(options.debounceMs, DEBOUNCE_RANGE)) {
       return { ok: false, message: 'owned-sync debounceMs must be an integer from 0 to 5000' };

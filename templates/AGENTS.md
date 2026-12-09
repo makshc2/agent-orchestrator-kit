@@ -12,6 +12,8 @@ explore → [design] → propose → review → apply → verify → archive
 
 Routing table, HARD STOP, and CLI forms: `.agents/rules/` (`agent-orchestration`, `session-handoff`, `cli-via-npm`). Config: `.agents/orchestrator.yaml`.
 
+Cursor, Claude Code, Amp, and Codex run this kit, and Codex sees `$opsx-*` skills and project agents in `.codex/agents`.
+
 ## Commands
 | Role | Command |
 |------|---------|

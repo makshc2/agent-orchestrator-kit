@@ -848,13 +848,14 @@ test('same files give the same briefing for every platform', () => {
   const ctx = makeBase();
   try {
     assert.equal(checkpoint(ctx, ['--done', 'a']).status, 0);
-    const briefings = ['cursor', 'claude', 'amp'].map((platform) => {
+    const briefings = ['cursor', 'claude', 'amp', 'codex'].map((platform) => {
       const res = run(ctx, ['handoff', 'x', '--restore', '--no-metrics', '--platform', platform]);
       assert.equal(res.status, 0, res.out);
       return briefing(res.out).join('\n');
     });
     assert.equal(briefings[0], briefings[1]);
     assert.equal(briefings[1], briefings[2]);
+    assert.equal(briefings[2], briefings[3]);
   } finally {
     cleanup(ctx);
   }

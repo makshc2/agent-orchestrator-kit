@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "change": "add-codex-client",
+  "seq": 6,
+  "savedAt": "2026-12-09T08:17:15.082Z",
+  "role": "Implementer",
+  "done": "Codex config.toml memory and VCS seeding is covered by two passing smoke tests.",
+  "blocked": "",
+  "next": "Task 5.2: document Codex as the fourth client and version floor 0.145.0.",
+  "task": "5.1",
+  "decisions": [],
+  "snapshot": {
+    "tasks": {
+      "total": 8,
+      "done": 6
+    },
+    "review": "APPROVE",
+    "head": "0f5212d273a34714fb8f30563787d863f19b2f10",
+    "handoffSha256": "cf6b786b9fa97a1de935396a53c7a22c46fec3ece7449c5f88283eaf891158d1"
+  },
+  "contentDigest": "dcb322111837855aa31649c5e0e4d53f4ed67962ca3f5fa9045575e09f5c91d7",
+  "digest": "84880e4440b03b680408b214708c5a7dfabd50c1742e3ec9680151ae6a87cc78"
+}

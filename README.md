@@ -1,6 +1,6 @@
 # agent-orchestrator-kit
 
-Universal AI agent orchestration kit for **Cursor**, **Claude Code**, and **Amp Code** — spec-driven OpenSpec pipeline with **cross-IDE custom subagents**.
+Universal AI agent orchestration kit for **Cursor**, **Claude Code**, **Amp Code**, and **Codex** — spec-driven OpenSpec pipeline with **cross-IDE custom subagents**.
 
 [![npm version](https://img.shields.io/npm/v/agent-orchestrator-kit)](https://www.npmjs.com/package/agent-orchestrator-kit)
 [![license](https://img.shields.io/npm/l/agent-orchestrator-kit)](LICENSE)
@@ -17,7 +17,7 @@ Each role runs in a **separate agent session**. The parent `/opsx:*` session is 
 
 **Figma PAT setup** — local `.agents/figma.local.env` + MCP launcher (token never in chat / committed MCP JSON). See [Figma token](#figma-token-optional).
 
-**Custom subagents** ship with the kit and work in all three IDEs:
+**Custom subagents** ship with the kit and work in Cursor, Claude Code, Amp, and Codex:
 
 | Subagent | Role |
 |----------|------|
@@ -50,11 +50,13 @@ Delegation is **differentiated per phase** (lean model): thinking-heavy phases s
 - **Cursor** → `.cursor/agents/` (native subagents)
 - **Claude Code** → `.claude/agents/` (native subagents)
 - **Amp Code** → auto-generated `subagent-*` skill wrappers in `.agents/skills/`; each wrapper requires the parent to spawn an isolated subagent, never execute it in the main thread
+- **Codex** → project agents in `.codex/agents`
 
 Works with:
 - [Cursor](https://cursor.sh) — via `.cursor/rules/` + `.cursor/skills/` + `.cursor/agents/`
 - [Claude Code](https://code.claude.com) — via `CLAUDE.md` + `.claude/skills/` + `.claude/agents/`
 - [Amp Code](https://ampcode.com) — via `AGENTS.md` + `.agents/skills/` (native, including `subagent-*` wrappers)
+- [Codex](https://github.com/openai/codex) — sees `$opsx-*` skills and project agents in `.codex/agents`. Codex 0.145.0 is the first release after 0.144.5 that contains PR 33572, where `spawn_agent` selects a project agent by `name` (issue 15250). The kit does not install `~/.codex/prompts` and has no fallback for older releases.
 
 ## Why
 
@@ -632,7 +634,7 @@ Then put tokens **only** in the gitignored files (never in chat):
 | `.agents/*.local.env.example` | committed |
 | `scripts/*-mcp-launcher.cjs` | committed |
 
-Cursor, Claude Code, and Amp all spawn the same launchers. Committed examples list all five servers (`memory`, `figma`, `github`, `gitlab`, `browser`); live `.mcp.json` / `.amp/settings.json` receive only the detected VCS plus browser.
+Cursor, Claude Code, Amp, and Codex all spawn the same launchers. Committed examples list all five servers (`memory`, `figma`, `github`, `gitlab`, `browser`); live `.mcp.json` / `.amp/settings.json` receive only the detected VCS plus browser. Live `.codex/config.toml` receives the detected VCS server plus browser, same as the other live configs receive only the detected VCS plus browser.
 
 `npx agent-orchestrator-kit status` prints MCP health (`ok` / `not configured` / `skipped`) without token values.
 
@@ -949,13 +951,13 @@ Schema v2 stores compact `sourceIds`, `sourceTotals`, and `byModel` per session 
 - **`session.model`** — source product id wins when any collected source has a model; `--model` / `AOK_MODEL` apply only when sources have no model. Never a Closed role.
 - **Session start** — `handoff --restore` writes a `pending` marker (`startedAt`, expected role).
 - **Session end** — `handoff <name>` closes the pending session. Its collect lower bound is `--started-at` or `pending.startedAt` minus 120 seconds; without either it is the previous `endedAt`, or `createdAt` for the first session, with no open-ended scan. Amp usage totals and fresh Cost are authoritative; Claude JSONL is deduplicated by `message.id`, includes subagents, and accepts cwd descendants. Claude uses a versioned Anthropic list-price estimate with cache split; Amp without Cost uses the same model table or the $3/$15 fallback. Estimates never enter billed `costUsd`.
-- **Archive** — successful `archive <name>` always creates or finalizes `metrics.json`, sets `archivedAt`, appends an Archiver session, collects the locked client (Cursor hook / Amp export+usage / Claude JSONL) in `[pending.startedAt, now]` plus leftover of the previous session, and prints the same human summary as `metrics <name>`. `--collect` still runs all three adapters. A legacy `## Metrics` section in `handoff.md` is ignored.
+- **Archive** — successful `archive <name>` always creates or finalizes `metrics.json`, sets `archivedAt`, appends an Archiver session, collects the locked client (Cursor hook / Amp export+usage / Claude JSONL / Codex rollout) in `[pending.startedAt, now]` plus leftover of the previous session, and prints the same human summary as `metrics <name>`. `--collect` still runs all four adapters, including the Codex rollout. A legacy `## Metrics` section in `handoff.md` is ignored.
 - **`sessionEnd` leftover** — `scripts/cursor-spend-collect.cjs` also reads the newest `openspec/changes/archive/*-<name>/metrics.json` when the active change folder is gone, so a late hook after archive still attaches. `stop` / `afterAgentResponse` run the same leftover after a successful jsonl append. When `last.threadId` is non-empty, leftover keeps only rows whose `conversationId` matches that id (empty/`null` threadId stays time-only). In a multi-root window leftover walks every candidate that has `openspec/changes`, reading that root’s jsonl. Aggregates write `costUsdEstimated` with 4 decimal places. Each `phases.<phase>` stores `startedAt` / `endedAt` / `leadTimeMs` from that phase’s sessions; `durationMs` stays the work-time sum and does not clone `totals.leadTimeMs`.
 - **Leftover without `--collect`** — Scopes to `last.platform` and Amp thread identity from `threadId` or `sourceIds`. Sessions without a thread id are capped at `endedAt + 120s`; identified sessions may continue to the next pending boundary. Fresh Amp usage totals, Models, and Cost replace cached values.
 - **Cursor `conversationId`** — restore writes `CURSOR_CONVERSATION_ID` into `pending.threadId`; Cursor collect and sessionEnd leftover skip rows whose `conversationId` does not match when a filter id is present (`last.threadId` on leftover).
 - **Canonical role** — `session.role` and `pending.role` store the first known token (`Explorer`, `Architect`, `Spec Reviewer`, `Implementer`, `Archiver`, `Design Intake`); Closed role in `handoff.md` MAY keep a sentence after `—`.
 - **Platform** — `--platform` → `AOK_PLATFORM` → **pending client from `--restore`** → host env (Amp / Cursor / Claude Code) → collected sources (`cursor|claude|amp` only). Invalid `--platform` fails before persist/move.
-- **Locked client** — `--restore` records `pending.platform` and Amp `pending.threadId` before phase work. Persist follows that client’s flow even if persist runs in another shell (no `AMP_*` / `CURSOR_*`). Amp: `amp threads export` plus `amp threads usage --details` (`AOK_AMP_BIN`) and local `threads/*.json`. Export supplies `model` / tokens / `agentMode`; usage supplies billed `$`. If Amp runs tools over a pipe (`/dev/null`), thread id comes from `amp threads list`, not stale `session.json` `lastThreadId`. When env and Amp parent do not win, restore locks a fresh `session.json` `lastThreadId` as `amp-session-last`. Cursor: spend hook file. Claude: `~/.claude/projects`. `--collect` still runs all three adapters.
+- **Locked client** — `--restore` records `pending.platform` and Amp `pending.threadId` before phase work. Persist follows that client’s flow even if persist runs in another shell (no `AMP_*` / `CURSOR_*`). Amp: `amp threads export` plus `amp threads usage --details` (`AOK_AMP_BIN`) and local `threads/*.json`. Export supplies `model` / tokens / `agentMode`; usage supplies billed `$`. If Amp runs tools over a pipe (`/dev/null`), thread id comes from `amp threads list`, not stale `session.json` `lastThreadId`. When env and Amp parent do not win, restore locks a fresh `session.json` `lastThreadId` as `amp-session-last`. Cursor: spend hook file. Claude: `~/.claude/projects`. Codex: rollout. `--collect` still runs all four adapters, including the Codex rollout.
 - **Cursor spend hook (optional)** — Cursor never writes token usage to disk, so the kit can install `scripts/cursor-spend-hook.cjs` plus `.cursor/hooks.json` entries (`stop` / `subagentStop` / `afterAgentResponse`) in `init` / `update` / `sync` / `mcp-setup`: the hook appends each turn's tokens to gitignored `.agents/spend/cursor-usage.jsonl`. After a successful `stop` / `afterAgentResponse` append the hook runs leftover (fail-open, no stdout). Hook and collect resolve the consumer in a multi-root window (not the first cwd with `.agents` or `openspec`). Persist auto-reads that file when the locked client is Cursor. Persist and restore do not self-heal the hook. `sessionEnd` still runs `scripts/cursor-spend-collect.cjs`. Restart Cursor once after the first install. `status` shows a `Spend capture` section. Claude JSONL remains a fallback. Amp web/CLI spend is taken from `amp threads export` (tokens, model, `agentMode`) and `amp threads usage` (billed USD).
 
 Aggregates are recomputed on every write: per-phase totals (`startedAt`, `endedAt`, `leadTimeMs` from that phase’s sessions, `durationMs` = sum of session work time — not `totals.leadTimeMs` and not `endedAt − startedAt`, tokens, `costUsd`, `costUsdEstimated`, `costUsdTotal` to 4 decimals, `sessions`, `roles`, `models`) plus overall `totals` (`sessions`, `cloudSessions`, `durationMs` = sum of session work time, `leadTimeMs` = wall clock from first session start to last session end), `spend` (USD only), and separate **by platform** / **by model** tables. Numbers are null-honest: a metric nobody reported stays `null`, never a fake `0`. No single total that adds Amp credits to USD. `costUsdTotal` is the one USD figure per change, phase, platform, model, and session: each session contributes its billed `costUsd` when present, otherwise its `costUsdEstimated`, so a change that ran on Amp (billed) plus Cursor and Claude (estimated) sums all three platforms instead of showing only the billed part. Amp credits never enter it. The human `cost:` line prints it as `$21.08 ($14.48 billed + ~$6.60 est.)`.
@@ -1051,7 +1053,7 @@ npx agent-orchestrator-kit update
   Updates kit-managed files, preserves project overlay
 
 npx agent-orchestrator-kit sync [options]
-  --target <ide>     cursor | claude | amp | all (default: all)
+  --target <ide>     cursor | claude | amp | codex | all (default: all)
   Copies .agents/ to local IDE directories, removing skills/rules no longer
   present in .agents/. Also seeds local files it never overwrites: creates an
   empty .cursor/memory.json, seeds .mcp.json / .amp/settings.json from the
@@ -1103,7 +1105,7 @@ npx agent-orchestrator-kit memory-setup
 
 npx agent-orchestrator-kit archive <name> [--sync | --no-sync --force] [options]
   --model <name>     LLM product id recorded on the Archiver session
-  --platform <id>    cursor | claude | amp
+  --platform <id>    cursor | claude | amp | codex
   --input-tokens <n> / --output-tokens <n> / --total-tokens <n>
                      Token spend for the Archiver session (total defaults to in+out)
   --cost-usd <usd>   Cost of the Archiver session in USD
@@ -1153,7 +1155,7 @@ npx agent-orchestrator-kit handoff [change-name] [options]
                      (cloud: non-zero on failure; local: warning, exit 0)
   --started-at <iso> Session start override when --restore was not run
   --model <name>     LLM product id (metrics.json); never a Closed role
-  --platform <id>    cursor | claude | amp
+  --platform <id>    cursor | claude | amp | codex
   --input-tokens <n> / --output-tokens <n> / --total-tokens <n>
                      Token spend for this session (total defaults to in+out)
   --cost-usd <usd>   Session cost in USD
@@ -1180,7 +1182,7 @@ npx agent-orchestrator-kit metrics [change-name] [options]
   commands/              # /opsx:* command definitions
   rules/                 # Auto-applied rules for Cursor
   subagents/             # Custom subagents (source of truth, all IDEs)
-  skills/                # Skills for Cursor, Claude Code, Amp
+  skills/                # Skills for Cursor, Claude Code, Amp, and Codex
                          #   subagent-*/ — auto-generated Amp wrappers (do not edit)
   orchestrator.yaml      # Project pipeline config
 
@@ -1199,6 +1201,10 @@ npx agent-orchestrator-kit metrics [change-name] [options]
 
 .amp/                    # Local only — Amp config
   settings.json          # MCP servers (manual or via amp mcp add)
+
+.codex/                  # Local only — Codex project agents and live MCP
+  agents/                # Project agents selected by name
+  config.toml            # Live MCP: detected VCS server plus browser
 
 AGENTS.md                # Committed — read natively by Amp; CLAUDE.md is the Claude Code entry point
 CLAUDE.md                # Committed — synced to .claude/CLAUDE.md

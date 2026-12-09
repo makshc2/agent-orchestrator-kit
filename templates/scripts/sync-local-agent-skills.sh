@@ -17,6 +17,11 @@ ok()   { printf "${GREEN}  ✓${RESET} %s\n" "$1"; }
 info() { printf "${CYAN}  →${RESET} %s\n" "$1"; }
 warn() { printf "${YELLOW}  !${RESET} %s\n" "$1"; }
 
+write_explicit_policy() {
+  mkdir -p "$1/agents"
+  printf '%s\n' 'policy:' '  allow_implicit_invocation: false' > "$1/agents/openai.yaml"
+}
+
 if [ "${1:-}" = "--owned" ]; then
   if [ -x "$ROOT/node_modules/.bin/agent-orchestrator-kit" ]; then
     exec "$ROOT/node_modules/.bin/agent-orchestrator-kit" sync --owned
@@ -65,8 +70,191 @@ if [ -d .agents/subagents ]; then
       echo ""
       awk '/^---$/{c++; next} c>=2{print}' "$sub"
     } > "$DIR/SKILL.md"
+    write_explicit_policy "$DIR"
     ok "$DIR/SKILL.md"
   done
+fi
+
+# ── Opsx command skills ────────────────────────────────────────────────
+echo ""
+info "Generating opsx skills from .agents/commands/"
+for old in .agents/skills/opsx-*; do
+  [ -d "$old" ] && rm -rf "$old"
+done
+if [ -d .agents/commands ]; then
+  for cmd in .agents/commands/opsx-*.md; do
+    [ -f "$cmd" ] || continue
+    BASE="$(basename "$cmd" .md)"
+    DESC="$(awk '
+      /^---$/ { c++; next }
+      c == 1 && /^description:/ {
+        sub(/^description:[ \t]*/, "")
+        sub(/[ \t]+$/, "")
+        print
+        exit
+      }
+    ' "$cmd")"
+    if [ -z "$DESC" ]; then
+      warn "skip (no description): $cmd"
+      continue
+    fi
+    DIR=".agents/skills/${BASE}"
+    mkdir -p "$DIR"
+    {
+      printf '%s\n' '---' "name: ${BASE}" "description: ${DESC}" '---' ''
+      awk '
+        /^---$/ && c < 2 { c++; next }
+        c < 2 { next }
+        { lines[++n] = $0 }
+        END {
+          start = 1
+          end = n
+          while (start <= end && lines[start] ~ /^[[:space:]]*$/) start++
+          while (end >= start && lines[end] ~ /^[[:space:]]*$/) end--
+          for (i = start; i <= end; i++) print lines[i]
+        }
+      ' "$cmd"
+    } > "$DIR/SKILL.md"
+    write_explicit_policy "$DIR"
+    ok "$DIR/SKILL.md"
+  done
+fi
+
+# ── Codex agents ───────────────────────────────────────────────────────
+if [ -d .agents/subagents ]; then
+  echo ""
+  info "Generating Codex agents from .agents/subagents/"
+  mkdir -p .codex/agents
+  expected=""
+  for sub in .agents/subagents/*.md; do
+    [ -f "$sub" ] || continue
+    if ! name=$(awk -v outdir=".codex/agents" -v sq="'" '
+      function strip_quotes(s,    n, a, b) {
+        gsub(/^[ \t]+|[ \t]+$/, "", s)
+        n = length(s)
+        if (n < 2) return s
+        a = substr(s, 1, 1)
+        b = substr(s, n, 1)
+        if ((a == "\"" && b == "\"") || (a == sq && b == sq)) return substr(s, 2, n - 2)
+        return s
+      }
+      function escape_basic(s,    i, n, c, out) {
+        out = ""
+        n = length(s)
+        for (i = 1; i <= n; i++) {
+          c = substr(s, i, 1)
+          if (c == "\\") out = out "\\\\"
+          else if (c == "\"") out = out "\\\""
+          else if (c == "\b") out = out "\\b"
+          else if (c == "\f") out = out "\\f"
+          else if (c == "\r") out = out "\\r"
+          else if (c == "\t") out = out "\\t"
+          else out = out c
+        }
+        return out
+      }
+      function escape_line(s,    i, n, c, out) {
+        out = ""
+        n = length(s)
+        for (i = 1; i <= n; i++) {
+          c = substr(s, i, 1)
+          if (c == "\\") out = out "\\\\"
+          else if (c == "\"") out = out "\\\""
+          else if (c == "\b") out = out "\\b"
+          else if (c == "\f") out = out "\\f"
+          else if (c == "\r") out = out "\\r"
+          else out = out c
+        }
+        return out
+      }
+      function is_shout(line,    t) {
+        t = line
+        gsub(/^[ \t]+|[ \t]+$/, "", t)
+        if (t == "") return 0
+        while (substr(t, 1, 1) == ">") {
+          t = substr(t, 2)
+          sub(/^[ \t]+/, "", t)
+        }
+        if (t ~ /^[-*+][ \t]/) sub(/^[-*+][ \t]+/, "", t)
+        else if (t ~ /^[0-9]+[.)][ \t]/) sub(/^[0-9]+[.)][ \t]+/, "", t)
+        gsub(/^[ \t]+|[ \t]+$/, "", t)
+        sub(/^[*_`]+/, "", t)
+        sub(/[*_`]+$/, "", t)
+        gsub(/^[ \t]+|[ \t]+$/, "", t)
+        if (t ~ /^CRITICAL[^A-Za-z0-9]*$/) return 1
+        if (t ~ /^MUST NOT[^A-Za-z0-9]*$/) return 1
+        return 0
+      }
+      BEGIN { c = 0; name = ""; desc = ""; effort = ""; has_effort = 0; n = 0 }
+      {
+        line = $0
+        sub(/\r$/, "", line)
+        if (line == "---" && c < 2) { c++; next }
+        if (c == 1) {
+          if (line ~ /^name:[ \t]*/) {
+            name = line
+            sub(/^name:[ \t]*/, "", name)
+            gsub(/^[ \t]+|[ \t]+$/, "", name)
+          } else if (line ~ /^description:[ \t]*/) {
+            desc = line
+            sub(/^description:[ \t]*/, "", desc)
+            gsub(/^[ \t]+|[ \t]+$/, "", desc)
+          } else if (line ~ /^model_reasoning_effort:[ \t]*/) {
+            effort = line
+            sub(/^model_reasoning_effort:[ \t]*/, "", effort)
+            gsub(/^[ \t]+|[ \t]+$/, "", effort)
+            if (effort != "") has_effort = 1
+          }
+          next
+        }
+        if (c >= 2) {
+          if (is_shout(line)) next
+          n++
+          lines[n] = line
+        }
+      }
+      END {
+        if (name == "" || desc == "") exit 2
+        name = strip_quotes(name)
+        desc = strip_quotes(desc)
+        start = 1
+        end = n
+        while (start <= end && lines[start] ~ /^[ \t]*$/) start++
+        while (end >= start && lines[end] ~ /^[ \t]*$/) end--
+        if (start <= end) {
+          sub(/^[ \t]+/, "", lines[start])
+          sub(/[ \t]+$/, "", lines[end])
+        }
+        path = outdir "/" name ".toml"
+        print "name = \"" escape_basic(name) "\"" > path
+        print "description = \"" escape_basic(desc) "\"" > path
+        print "developer_instructions = \"\"\"" > path
+        if (start > end) print "" > path
+        for (i = start; i <= end; i++) print escape_line(lines[i]) > path
+        print "\"\"\"" > path
+        if (has_effort) print "model_reasoning_effort = \"" escape_basic(strip_quotes(effort)) "\"" > path
+        close(path)
+        print name
+      }
+    ' "$sub"); then
+      warn "skip (no name/description): $sub"
+      continue
+    fi
+    [ -n "$name" ] || continue
+    expected="${expected}${name}
+"
+    ok ".codex/agents/${name}.toml"
+  done
+  for old in .codex/agents/*.toml; do
+    [ -f "$old" ] || continue
+    base=$(basename "$old" .toml)
+    if printf '%s\n' "$expected" | grep -Fxq -- "$base"; then
+      continue
+    fi
+    rm -f "$old"
+    warn "removed stale Codex agent: $old"
+  done
+  rmdir .codex/agents 2>/dev/null || true
 fi
 
 # ── Cursor ─────────────────────────────────────────────────────────────
@@ -74,8 +262,8 @@ echo ""
 info "Syncing → .cursor/ (Cursor)"
 mkdir -p .cursor/skills .cursor/rules .cursor/agents
 
-rsync -a --delete --exclude 'subagent-*' .agents/skills/ .cursor/skills/
-rm -rf .cursor/skills/subagent-*
+rsync -a --delete --exclude 'subagent-*' --exclude 'opsx-*' .agents/skills/ .cursor/skills/
+rm -rf .cursor/skills/subagent-* .cursor/skills/opsx-*
 ok ".cursor/skills/"
 
 for rule in .agents/rules/*.mdc; do
@@ -106,8 +294,8 @@ echo ""
 info "Syncing → .claude/ (Claude Code)"
 mkdir -p .claude/skills .claude/agents
 
-rsync -a --delete --exclude 'subagent-*' .agents/skills/ .claude/skills/
-rm -rf .claude/skills/subagent-*
+rsync -a --delete --exclude 'subagent-*' --exclude 'opsx-*' .agents/skills/ .claude/skills/
+rm -rf .claude/skills/subagent-* .claude/skills/opsx-*
 ok ".claude/skills/"
 
 if [ -d .agents/subagents ]; then

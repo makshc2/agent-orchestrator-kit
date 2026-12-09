@@ -1,9 +1,9 @@
-import { existsSync, readFileSync, readlinkSync, statSync } from 'fs';
+import { closeSync, existsSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, statSync } from 'fs';
 import { join } from 'path';
 import { homedir as osHomedir } from 'os';
 import { execFileSync } from 'child_process';
 
-const VALID_PLATFORMS = new Set(['cursor', 'claude', 'amp']);
+const VALID_PLATFORMS = new Set(['cursor', 'claude', 'amp', 'codex']);
 const AMP_TTY_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 
 function trim(value) {
@@ -107,9 +107,19 @@ function looksLikeAmpProcess(comm) {
   return name === 'amp' || name.startsWith('amp');
 }
 
-function isFreshTimestamp(value, now, maxAgeMs) {
-  if (value == null || value === '') return false;
+function looksLikeCodexProcess(comm) {
+  const name = String(comm || '').toLowerCase();
+  return name === 'codex' || name.startsWith('codex');
+}
+
+function timestampMs(value) {
+  if (value == null || value === '') return NaN;
   const n = typeof value === 'number' ? (value < 1e12 ? value * 1000 : value) : Date.parse(String(value));
+  return Number.isFinite(n) ? n : NaN;
+}
+
+function isFreshTimestamp(value, now, maxAgeMs) {
+  const n = timestampMs(value);
   if (!Number.isFinite(n)) return false;
   return now - n >= 0 && now - n <= maxAgeMs;
 }
@@ -178,6 +188,113 @@ export function readAmpSessionHint(options = {}) {
   };
 }
 
+function codexSessionsDir(env, homedir) {
+  const root = trim(env.CODEX_HOME);
+  if (root) return join(root, 'sessions');
+  return join(homedir || env.HOME || osHomedir(), '.codex', 'sessions');
+}
+
+function listRolloutFiles(dir, found = []) {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return found;
+  }
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) listRolloutFiles(full, found);
+    else if (entry.isFile() && entry.name.startsWith('rollout-') && entry.name.endsWith('.jsonl')) found.push(full);
+  }
+  return found;
+}
+
+function sessionMetaFromLine(line) {
+  const text = line.toString('utf8').trim();
+  if (!text) return null;
+  let row;
+  try {
+    row = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!row || row.type !== 'session_meta' || !row.payload || typeof row.payload !== 'object') return null;
+  return row.payload;
+}
+
+function readRolloutSessionMeta(filePath) {
+  let fd;
+  try {
+    fd = openSync(filePath, 'r');
+    let pending = Buffer.alloc(0);
+    const buf = Buffer.alloc(64 * 1024);
+    let offset = 0;
+    const max = 16 * 1024 * 1024;
+    while (offset < max) {
+      const n = readSync(fd, buf, 0, Math.min(buf.length, max - offset), offset);
+      if (n <= 0) break;
+      offset += n;
+      pending = Buffer.concat([pending, Buffer.from(buf.subarray(0, n))]);
+      let nl = pending.indexOf(10);
+      while (nl >= 0) {
+        const payload = sessionMetaFromLine(pending.subarray(0, nl));
+        if (payload) return payload;
+        pending = pending.subarray(nl + 1);
+        nl = pending.indexOf(10);
+      }
+    }
+    if (pending.length) {
+      const payload = sessionMetaFromLine(pending);
+      if (payload) return payload;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd != null) {
+      try { closeSync(fd); } catch { fd = null; }
+    }
+  }
+}
+
+function fileMtimeMs(filePath) {
+  try {
+    return statSync(filePath).mtimeMs;
+  } catch {
+    return NaN;
+  }
+}
+
+function newestCodexRollout(options, requireFresh) {
+  const env = options.env || {};
+  const now = options.now != null ? Number(options.now) : Date.now();
+  const maxAgeMs = options.maxAgeMs != null ? Number(options.maxAgeMs) : AMP_TTY_MAX_AGE_MS;
+  const project = trim(options.cwd);
+  if (!project) return null;
+  let best = null;
+  for (const filePath of listRolloutFiles(codexSessionsDir(env, options.homedir))) {
+    const payload = readRolloutSessionMeta(filePath);
+    if (!payload || trim(payload.cwd) !== project) continue;
+    const sessionId = trim(payload.session_id);
+    if (!sessionId) continue;
+    const stamp = timestampMs(payload.timestamp);
+    const mtime = fileMtimeMs(filePath);
+    let recency = NaN;
+    if (requireFresh) {
+      if (isFreshTimestamp(stamp, now, maxAgeMs)) recency = stamp;
+      if (isFreshTimestamp(mtime, now, maxAgeMs) && (!Number.isFinite(recency) || mtime >= recency)) recency = mtime;
+      if (!Number.isFinite(recency)) continue;
+    } else {
+      recency = Number.isFinite(stamp) ? stamp : -Infinity;
+      if (Number.isFinite(mtime) && mtime >= recency) recency = mtime;
+    }
+    if (!best || recency > best.recency || (recency === best.recency && filePath > best.filePath)) {
+      best = { sessionId, recency, filePath };
+    }
+  }
+  return best;
+}
+
 export function detectSessionClient(options = {}) {
   const env = options.env || {};
   const ampId = ampThreadIdFromEnv(env);
@@ -193,6 +310,15 @@ export function detectSessionClient(options = {}) {
   }
 
   const comm = options.parentComm != null ? options.parentComm : parentProcessComm();
+  if (looksLikeCodexProcess(comm)) {
+    const rollout = newestCodexRollout(options, false);
+    return {
+      platform: 'codex',
+      threadId: rollout ? rollout.sessionId : null,
+      source: 'codex-parent',
+    };
+  }
+
   const hint = readAmpSessionHint(options);
   if (looksLikeAmpProcess(comm)) {
     if (hint.threadId) {
@@ -216,6 +342,11 @@ export function detectSessionClient(options = {}) {
     if (listed[0]) {
       return { platform: 'amp', threadId: listed[0], source: 'amp-session-list' };
     }
+  }
+
+  const rollout = newestCodexRollout(options, true);
+  if (rollout) {
+    return { platform: 'codex', threadId: rollout.sessionId, source: 'codex-rollout' };
   }
 
   return { platform: null, threadId: null, source: 'none' };

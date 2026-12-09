@@ -4,13 +4,23 @@ import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 
-import { AMP_SUBAGENT_SKILL_PREFIX, buildAmpSubagentSkillContent, parseAmpSubagentSource } from '../../agent-orchestrator.js';
+import {
+  AMP_SUBAGENT_SKILL_PREFIX,
+  EXPLICIT_SKILL_POLICY,
+  OPSX_SKILL_PREFIX,
+  buildAmpSubagentSkillContent,
+  buildCodexAgentToml,
+  buildOpsxSkillContent,
+  codexAgentFileName,
+  parseAmpSubagentSource,
+  parseOpsxCommandSource,
+} from '../../agent-orchestrator.js';
 import { MIRROR_TARGET, renderInstructionMirrors } from '../../instruction-mirrors.js';
 import { worktreeStore } from '../binding.js';
 import { withLease } from './jobs.js';
 import { recordOutcome } from './outcomes.js';
 
-const TARGETS = new Set(['all', 'cursor', 'claude', 'amp']);
+const TARGETS = new Set(['all', 'cursor', 'claude', 'amp', 'codex']);
 
 function sha256(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
@@ -22,7 +32,7 @@ function posix(value) {
 
 function selected(target) {
   if (target !== 'all' && !TARGETS.has(target)) return new Set(['cursor', 'claude', 'amp']);
-  if (target === 'all') return new Set(['cursor', 'claude', 'amp']);
+  if (target === 'all') return new Set(['cursor', 'claude', 'amp', 'codex']);
   return new Set([target]);
 }
 
@@ -97,6 +107,19 @@ async function stageDesired(projectDir, active) {
   };
   const mirrors = renderInstructionMirrors(projectDir);
   if (mirrors.text != null) await put(MIRROR_TARGET, Buffer.from(mirrors.text, 'utf8'), MIRROR_TARGET);
+  const commandDir = join(projectDir, '.agents', 'commands');
+  if (exists(commandDir)) {
+    for (const file of readdirSync(commandDir)) {
+      if (!file.startsWith(OPSX_SKILL_PREFIX) || !file.endsWith('.md')) continue;
+      if (!statSync(join(commandDir, file)).isFile()) continue;
+      const parsed = parseOpsxCommandSource(readFileSync(join(commandDir, file), 'utf8'));
+      if (!parsed) continue;
+      const stem = file.slice(0, -3);
+      const source = `.agents/commands/${file}`;
+      await put(`.agents/skills/${stem}/SKILL.md`, Buffer.from(buildOpsxSkillContent(stem, parsed), 'utf8'), source);
+      await put(`.agents/skills/${stem}/agents/openai.yaml`, Buffer.from(EXPLICIT_SKILL_POLICY, 'utf8'), source);
+    }
+  }
   if (active.has('amp')) {
     const subagents = join(projectDir, '.agents', 'subagents');
     if (exists(subagents)) {
@@ -104,13 +127,31 @@ async function stageDesired(projectDir, active) {
         const parsed = parseAmpSubagentSource(readFileSync(join(subagents, file), 'utf8'));
         if (!parsed) continue;
         const rel = `.agents/skills/${AMP_SUBAGENT_SKILL_PREFIX}${parsed.name}/SKILL.md`;
-        await put(rel, Buffer.from(buildAmpSubagentSkillContent(file, parsed.parsed), 'utf8'), `.agents/subagents/${file}`);
+        const source = `.agents/subagents/${file}`;
+        await put(rel, Buffer.from(buildAmpSubagentSkillContent(file, parsed.parsed), 'utf8'), source);
+        await put(
+          `.agents/skills/${AMP_SUBAGENT_SKILL_PREFIX}${parsed.name}/agents/openai.yaml`,
+          Buffer.from(EXPLICIT_SKILL_POLICY, 'utf8'),
+          source,
+        );
+      }
+    }
+  }
+  if (active.has('codex')) {
+    const subagents = join(projectDir, '.agents', 'subagents');
+    if (exists(subagents)) {
+      for (const file of readdirSync(subagents).filter((entry) => entry.endsWith('.md'))) {
+        const parsed = parseAmpSubagentSource(readFileSync(join(subagents, file), 'utf8'));
+        if (!parsed) continue;
+        const source = `.agents/subagents/${file}`;
+        await put(`.codex/agents/${codexAgentFileName(parsed)}`, Buffer.from(buildCodexAgentToml(parsed), 'utf8'), source);
       }
     }
   }
   if (active.has('cursor') || active.has('claude')) {
     for (const rel of walk(join(projectDir, '.agents', 'skills'))) {
-      if (rel.split('/')[0].startsWith(AMP_SUBAGENT_SKILL_PREFIX)) continue;
+      const skillName = rel.split('/')[0];
+      if (skillName.startsWith(AMP_SUBAGENT_SKILL_PREFIX) || skillName.startsWith(OPSX_SKILL_PREFIX)) continue;
       const staged = rel === 'agent-orchestration/SKILL.md' ? desired.get(MIRROR_TARGET) : null;
       const bytes = staged?.bytes ?? readBytes(join(projectDir, '.agents', 'skills', rel));
       if (!bytes) continue;
@@ -179,11 +220,34 @@ async function atomicWrite(abs, bytes) {
 }
 
 function wrapperHasExtras(projectDir, destination) {
-  if (!destination.startsWith('.agents/skills/subagent-')) return false;
+  if (!destination.startsWith(`.agents/skills/${AMP_SUBAGENT_SKILL_PREFIX}`)) return false;
   const dirRel = posix(dirname(destination));
   const abs = resolveInside(projectDir, dirRel);
   if (!abs || !exists(abs)) return false;
-  return walk(abs).some((rel) => posix(`${dirRel}/${rel}`) !== destination);
+  const ignored = new Set([destination, `${dirRel}/agents/openai.yaml`]);
+  return walk(abs).some((rel) => !ignored.has(posix(`${dirRel}/${rel}`)));
+}
+
+function opsxSkillRoot(destination) {
+  const prefix = `.agents/skills/${OPSX_SKILL_PREFIX}`;
+  if (!destination.startsWith(prefix)) return null;
+  const slash = destination.indexOf('/', prefix.length);
+  if (slash <= prefix.length) return null;
+  return destination.slice(0, slash);
+}
+
+function removeDeliveredFile(projectDir, abs) {
+  rmSync(abs, { force: true });
+  let parent = dirname(abs);
+  const skillsRoot = resolveInside(projectDir, '.agents/skills');
+  if (skillsRoot && parent.startsWith(`${skillsRoot}${sep}`)) {
+    while (parent !== skillsRoot && exists(parent) && readdirSync(parent).length === 0) {
+      rmSync(parent, { recursive: true, force: true });
+      parent = dirname(parent);
+    }
+    return;
+  }
+  if (exists(parent) && readdirSync(parent).length === 0) rmSync(parent, { recursive: true, force: true });
 }
 
 function remember(manifest, item) {
@@ -252,10 +316,44 @@ export async function ownedSync({ projectDir, ids, target = 'all', log = null, o
         if (plannedSet.has(entry.destination)) return false;
         if (entry.destination.startsWith('.cursor/')) return active.has('cursor');
         if (entry.destination.startsWith('.claude/')) return active.has('claude');
-        if (entry.destination.startsWith('.agents/skills/subagent-')) return active.has('amp');
+        if (/^\.codex\/agents\/[^/]+\.toml$/.test(entry.destination)) return active.has('codex');
+        if (entry.destination.startsWith(`.agents/skills/${AMP_SUBAGENT_SKILL_PREFIX}`)) return active.has('amp');
+        if (entry.destination.startsWith(`.agents/skills/${OPSX_SKILL_PREFIX}`)) return true;
         return false;
       });
+      const removedOpsx = new Set();
+      const keptOpsx = new Set();
       for (const entry of removable) {
+        const opsxRoot = opsxSkillRoot(entry.destination);
+        if (opsxRoot) {
+          if (removedOpsx.has(opsxRoot) || keptOpsx.has(opsxRoot)) continue;
+          const skillDest = `${opsxRoot}/SKILL.md`;
+          const skillEntry = manifest.entries.find((item) => item.destination === skillDest);
+          if (!skillEntry) {
+            keptOpsx.add(opsxRoot);
+            continue;
+          }
+          const skillAbs = resolveInside(projectDir, skillDest);
+          const skillBytes = skillAbs ? readBytes(skillAbs) : null;
+          const unchanged = Boolean(skillBytes && sha256(skillBytes) === skillEntry.deliveredDigest);
+          if (!unchanged) {
+            result.conflicts.push(skillDest);
+            keptOpsx.add(opsxRoot);
+            continue;
+          }
+          const dirAbs = resolveInside(projectDir, opsxRoot);
+          if (!dirAbs) {
+            result.conflicts.push(skillDest);
+            keptOpsx.add(opsxRoot);
+            continue;
+          }
+          rmSync(dirAbs, { recursive: true, force: true });
+          const removedEntries = manifest.entries.filter((item) => item.destination.startsWith(`${opsxRoot}/`));
+          manifest = { entries: manifest.entries.filter((item) => !item.destination.startsWith(`${opsxRoot}/`)) };
+          for (const item of removedEntries) result.deleted.push(item.destination);
+          removedOpsx.add(opsxRoot);
+          continue;
+        }
         const abs = resolveInside(projectDir, entry.destination);
         const current = abs ? readBytes(abs) : null;
         const unchanged = current && sha256(current) === entry.deliveredDigest;
@@ -263,9 +361,7 @@ export async function ownedSync({ projectDir, ids, target = 'all', log = null, o
           result.conflicts.push(entry.destination);
           continue;
         }
-        rmSync(abs, { force: true });
-        const parent = dirname(abs);
-        if (exists(parent) && readdirSync(parent).length === 0) rmSync(parent, { recursive: true, force: true });
+        removeDeliveredFile(projectDir, abs);
         manifest = { entries: manifest.entries.filter((item) => item.destination !== entry.destination) };
         result.deleted.push(entry.destination);
       }

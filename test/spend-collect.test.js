@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, utimesSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { collectSpend, attachCursorEstimates, enrichMetricsCursorEstimates } from '../bin/spend-collect.js';
 import { attachLeftoverSources, recomputeMetricsAggregates } from '../bin/agent-orchestrator.js';
+import { ratesForModel } from '../bin/openai-cost-estimate.js';
 
 function encodeClaudeProject(cwd) {
   return String(cwd).replace(/[/.]/g, '-');
@@ -1086,6 +1087,316 @@ test('session estimate keeps the adapter cache-split value instead of the coarse
     assert.equal(session.costUsdEstimated, 1.2);
     assert.equal(session.byModel[0].costUsdEstimated, 1.2);
     assert.equal(session.byModel[0].costSource, 'api-estimate');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function writeCodexRollout(codexHome, { cwd, sessionId, model = 'gpt-5.4', events, name = 'rollout-1.jsonl', mtime = null }) {
+  const folder = join(codexHome, 'sessions', '2026', '12', '08');
+  mkdirSync(folder, { recursive: true });
+  const file = join(folder, name);
+  const lines = [
+    {
+      timestamp: '2026-08-29T11:30:00.000Z',
+      type: 'session_meta',
+      payload: { cwd, session_id: sessionId },
+    },
+    { type: 'turn_context', payload: { model } },
+    ...events,
+  ];
+  writeFileSync(file, `${lines.map((row) => JSON.stringify(row)).join('\n')}\n`);
+  if (mtime != null) utimesSync(file, new Date(mtime), new Date(mtime));
+  return file;
+}
+
+function codexTokenCount(timestamp, usage, lastOutput = 13) {
+  return {
+    timestamp,
+    type: 'event_msg',
+    payload: {
+      type: 'token_count',
+      info: {
+        last_token_usage: { output_tokens: lastOutput },
+        total_token_usage: usage,
+      },
+    },
+  };
+}
+
+function collectCodexFixture(root, cwd, codexHome) {
+  const home = join(root, 'home');
+  return collectSpend({
+    cwd,
+    homedir: home,
+    env: {
+      HOME: home,
+      CODEX_HOME: codexHome,
+      AMP_DATA_DIR: join(root, 'amp'),
+      XDG_CONFIG_HOME: join(root, 'xdg'),
+    },
+    platforms: ['codex'],
+    windowStart: '2026-08-29T11:00:00.000Z',
+    windowEnd: '2026-08-29T13:00:00.000Z',
+  });
+}
+
+test('codex rollout cumulative total uses the last token_count', () => {
+  const root = mkdtempSync(join(tmpdir(), 'aok-codex-total-'));
+  try {
+    const cwd = join(root, 'proj');
+    const home = join(root, 'home');
+    const codexHome = join(root, 'codex-home');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    const at = '2026-08-29T12:00:00.000Z';
+    const mtime = '2026-08-29T12:30:00.000Z';
+    writeCodexRollout(codexHome, {
+      cwd,
+      sessionId: 'sess-1',
+      mtime,
+      events: [
+        codexTokenCount('2026-08-29T11:40:00.000Z', {
+          input_tokens: 40,
+          output_tokens: 13,
+          total_tokens: 53,
+        }),
+        codexTokenCount(at, {
+          input_tokens: 100,
+          output_tokens: 10,
+          reasoning_output_tokens: 3,
+          cached_input_tokens: 0,
+          total_tokens: 110,
+        }),
+      ],
+    });
+    const result = collectCodexFixture(root, cwd, codexHome);
+    assert.equal(result.sources.length, 1);
+    const source = result.sources[0];
+    assert.equal(source.id, 'sess-1');
+    assert.equal(source.platform, 'codex');
+    assert.equal(source.model, 'gpt-5.4');
+    assert.equal(source.inputTokens, 100);
+    assert.equal(source.outputTokens, 10);
+    assert.equal(source.totalTokens, 110);
+    assert.equal(source.costUsd, null);
+    assert.equal(source.costSource, 'api-estimate');
+    assert.equal(source.at, at);
+    assert.notEqual(source.at, mtime);
+    assert.equal(result.byPlatform.codex.source, 'codex-rollout');
+    assert.equal(result.byPlatform.codex.inputTokens, 100);
+    assert.equal(result.byPlatform.codex.outputTokens, 10);
+    assert.equal(result.byPlatform.codex.totalTokens, 110);
+    assert.equal(result.byPlatform.codex.costUsd, null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('codex rollout other cwd produces no source', () => {
+  const root = mkdtempSync(join(tmpdir(), 'aok-codex-cwd-'));
+  try {
+    const cwd = join(root, 'proj');
+    const elsewhere = join(root, 'elsewhere');
+    const home = join(root, 'home');
+    const codexHome = join(root, 'codex-home');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(elsewhere, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    writeCodexRollout(codexHome, {
+      cwd: elsewhere,
+      sessionId: 'sess-elsewhere',
+      events: [
+        codexTokenCount('2026-08-29T12:00:00.000Z', {
+          input_tokens: 100,
+          output_tokens: 10,
+          total_tokens: 110,
+        }),
+      ],
+    });
+    const result = collectCodexFixture(root, cwd, codexHome);
+    assert.equal(result.sources.length, 0);
+    assert.equal(result.sources.some((source) => source.id === 'sess-elsewhere'), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('codex rollout missing sessions directory yields no rows', () => {
+  const root = mkdtempSync(join(tmpdir(), 'aok-codex-missing-'));
+  try {
+    const cwd = join(root, 'proj');
+    const home = join(root, 'home');
+    const codexHome = join(root, 'codex-home');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    mkdirSync(codexHome, { recursive: true });
+    assert.equal(existsSync(join(codexHome, 'sessions')), false);
+    const result = collectCodexFixture(root, cwd, codexHome);
+    assert.equal(result.sources.length, 0);
+    assert.deepEqual(result.ids, []);
+    assert.ok(result.notes.includes('codex: sessions folder missing'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('codex rollout cached-only million tokens uses the cache rate', () => {
+  const root = mkdtempSync(join(tmpdir(), 'aok-codex-cache-only-'));
+  try {
+    const cwd = join(root, 'proj');
+    const home = join(root, 'home');
+    const codexHome = join(root, 'codex-home');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    writeCodexRollout(codexHome, {
+      cwd,
+      sessionId: 'sess-cache-only',
+      events: [
+        codexTokenCount('2026-08-29T12:00:00.000Z', {
+          input_tokens: 1000000,
+          cached_input_tokens: 1000000,
+          output_tokens: 0,
+        }),
+      ],
+    });
+    const result = collectCodexFixture(root, cwd, codexHome);
+    const rates = ratesForModel('gpt-5.4');
+    assert.equal(result.sources.length, 1);
+    const source = result.sources[0];
+    assert.equal(source.model, 'gpt-5.4');
+    assert.equal(source.costUsd, null);
+    assert.equal(source.costSource, 'api-estimate');
+    assert.equal(source.costUsdEstimated, rates.cacheRead);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('codex rollout combined charge prices uncached input and cached input separately', () => {
+  const root = mkdtempSync(join(tmpdir(), 'aok-codex-cache-mix-'));
+  try {
+    const cwd = join(root, 'proj');
+    const home = join(root, 'home');
+    const codexHome = join(root, 'codex-home');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    writeCodexRollout(codexHome, {
+      cwd,
+      sessionId: 'sess-cache-mix',
+      events: [
+        codexTokenCount('2026-08-29T12:00:00.000Z', {
+          input_tokens: 1000000,
+          cached_input_tokens: 400000,
+          output_tokens: 0,
+        }),
+      ],
+    });
+    const result = collectCodexFixture(root, cwd, codexHome);
+    const rates = ratesForModel('gpt-5.4');
+    const expected = (600000 * rates.input + 400000 * rates.cacheRead) / 1e6;
+    assert.equal(result.sources.length, 1);
+    const source = result.sources[0];
+    assert.equal(source.model, 'gpt-5.4');
+    assert.equal(source.costUsd, null);
+    assert.equal(source.costSource, 'api-estimate');
+    assert.equal(source.costUsdEstimated, expected);
+    assert.notEqual(source.costUsdEstimated, (1000000 * rates.input) / 1e6);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('codex rollout token_count timestamp before the window excludes the file even when mtime is inside', () => {
+  const root = mkdtempSync(join(tmpdir(), 'aok-codex-window-'));
+  try {
+    const cwd = join(root, 'proj');
+    const home = join(root, 'home');
+    const codexHome = join(root, 'codex-home');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    const mtime = '2026-08-29T12:00:00.000Z';
+    const file = writeCodexRollout(codexHome, {
+      cwd,
+      sessionId: 'sess-old',
+      mtime,
+      events: [
+        codexTokenCount('2026-08-29T08:00:00.000Z', {
+          input_tokens: 100,
+          output_tokens: 10,
+          total_tokens: 110,
+        }),
+      ],
+    });
+    const mtimeMs = statSync(file).mtimeMs;
+    assert.ok(mtimeMs >= Date.parse('2026-08-29T11:00:00.000Z'));
+    assert.ok(mtimeMs <= Date.parse('2026-08-29T13:00:00.000Z'));
+    const result = collectCodexFixture(root, cwd, codexHome);
+    assert.equal(result.sources.length, 0);
+    assert.equal(result.sources.some((source) => source.id === 'sess-old'), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('codex rollout leftover does not attach Cursor hook rows', () => {
+  const root = mkdtempSync(join(tmpdir(), 'aok-codex-leftover-'));
+  try {
+    const cwd = join(root, 'proj');
+    const home = join(root, 'home');
+    const codexHome = join(root, 'codex-home');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    const at = '2026-09-07T12:00:30.000Z';
+    writeCodexRollout(codexHome, {
+      cwd,
+      sessionId: 'sess-codex-leftover',
+      events: [
+        codexTokenCount(at, {
+          input_tokens: 100,
+          output_tokens: 10,
+          total_tokens: 110,
+        }),
+      ],
+    });
+    mkdirSync(join(cwd, '.agents/spend'), { recursive: true });
+    writeFileSync(join(cwd, '.agents/spend/cursor-usage.jsonl'), `${JSON.stringify({
+      id: 'cursor-hook-omit',
+      event: 'stop',
+      model: 'cursor-grok-4.6',
+      inputTokens: 50,
+      outputTokens: 5,
+      at,
+    })}\n`);
+    const session = {
+      role: 'Implementer',
+      phase: 'apply',
+      platform: 'codex',
+      threadId: null,
+      startedAt: '2026-09-07T11:50:00.000Z',
+      endedAt: '2026-09-07T12:00:00.000Z',
+      inputTokens: null,
+      outputTokens: null,
+      totalTokens: null,
+      costUsd: null,
+      costUsdEstimated: null,
+      spendSource: 'unreported',
+      sourceIds: [],
+      sourceTotals: {},
+      byModel: [],
+    };
+    const added = attachLeftoverSources({ sessions: [session] }, session, '2026-09-07T12:01:00.000Z', {
+      cwd,
+      homedir: home,
+      env: {
+        HOME: home,
+        CODEX_HOME: codexHome,
+        AMP_DATA_DIR: join(root, 'amp'),
+      },
+    });
+    assert.equal(added, 1);
+    assert.ok(session.sourceIds.includes('sess-codex-leftover'));
+    assert.equal(session.sourceIds.includes('cursor-hook-omit'), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
