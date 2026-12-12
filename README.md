@@ -82,7 +82,7 @@ npx agent-orchestrator-kit@latest init --profile generic --ci gitlab --spec-veri
 
 See [Installation](#installation) for profile/CI options.
 
-**🔄 Already have the kit installed? Upgrade to latest (v0.22.0: skill Session Start/Exit and routing are generated from the rules on `init`/`update`/`sync`; `handoff.md` drops `## Metrics`; specialists own their build steps):**
+**🔄 Already have the kit installed? Upgrade to latest (v0.26.0: read-only `hooks report` PR evidence export; one `quality:` line in apply/quick Done):**
 
 ```bash
 npx agent-orchestrator-kit@latest update
@@ -1236,6 +1236,11 @@ Phase bounds and non-goals: [`openspec/specs/agentic-factory-roadmap/spec.md`](o
 
 ### 0.25.0
 - **Codex is a fourth client.** The kit detects a Codex parent or a fresh rollout, generates `$opsx-*` skills, and writes project agents to `.codex/agents`. Codex 0.145.0 or newer is required (`spawn_agent` selects an agent by `name`). The kit does not install `~/.codex/prompts`.
+### 0.26.0
+- **Read-only PR evidence report.** `hooks report --change <name> [--input <file>] [--json]` exports the current checks of an active change as Markdown or v1 JSON: `PASS`, `FAIL`, `TIMEOUT`, `STALE`, `SKIPPED` or `UNAVAILABLE`, with optional reviewer links and findings. No checks run, no state is written. See [PR evidence report](docs/agent-hooks.md#pr-evidence-report-read-only).
+- **`quality:` line.** `/opsx:apply` and `/opsx:quick` add one summary line to Done from results already observed; the report shows it apart from current checks.
+- Upgrade: `npx agent-orchestrator-kit@latest update`, then `sh scripts/sync-local-agent-skills.sh`. `update` refreshes the apply and quick templates.
+
 - **Spend, hooks, and MCP.** Rollout tokens land in the `codex` bucket. `hooks enable --client codex` is opt-in. `sync` / `update` / `memory-setup` seed the memory launcher in `.codex/config.toml`; `mcp-setup` adds browser and the detected VCS server only.
 - Upgrade: `npx agent-orchestrator-kit@latest update`, then `sh scripts/sync-local-agent-skills.sh`. Cursor, Claude Code, and Amp stay as they were.
 

@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-12
+
+### Added
+- **Read-only PR evidence report.** `hooks report --change <name> [--input <file>] [--json]` renders one deterministic snapshot of an active change as Markdown or version 1 JSON. It never runs checks, writes state, contacts a provider or changes a gate. Each verification key of the worktree and change gets `PASS` (full or narrowed, never merged), `FAIL` (accepted pre-existing failures disclosed), `TIMEOUT`, `STALE` (uncommitted edits at the same HEAD, command drift, or a concurrent edit, even on `not-run`), `SKIPPED` (no `test_command`) or `UNAVAILABLE` (missing or unreadable record, or `not-run` without drift). The original outcome and scope stay visible. Optional reviewer-authored v1 JSON adds requirement/task/check links and findings; unknown references, duplicates and malformed fields fail with no partial report. Metrics: checks by status, open findings by severity, linked-pass coverage of ADDED/MODIFIED requirements. Raw commands, logs, environment values and absolute paths are excluded (`openspec/changes/add-pr-evidence-report`).
+- **`quality:` line in Done.** `/opsx:apply` and `/opsx:quick` add one line such as `quality: quick review=APPROVE build=PASS lint=PASS tests=PASS scope=narrowed` from results already observed, at no extra agent, test run or export. The report shows it as a historical session summary, apart from current checks; handoffs without it stay `unknown`. Quick now names its escalation explicitly: an API contract change, a broad refactor, or a review still blocked after its retry moves the same change to `/opsx:propose` (`openspec/changes/add-pr-evidence-report`).
+
+### Changed
+- Upgrade: `npx agent-orchestrator-kit@latest update`, then `sh scripts/sync-local-agent-skills.sh`. `update` refreshes the apply and quick templates; `hooks report` needs no config and reads existing `hooks verify` records.
+
 ## [0.25.0] - 2026-12-09
 
 ### Added
