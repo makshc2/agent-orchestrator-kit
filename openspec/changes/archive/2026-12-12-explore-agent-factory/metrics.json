@@ -97,7 +97,7 @@
       "startedAt": "2026-12-12T08:13:31.869Z",
       "endedAt": "2026-12-12T08:13:31.869Z",
       "durationMs": 0,
-      "role": "codebase-explorer",
+      "role": "Explorer",
       "phase": "explore",
       "runtime": "local",
       "agentId": "none",

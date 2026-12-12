@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "change": "add-factory-agent-orchestration",
+  "seq": 3,
+  "savedAt": "2026-12-12T15:01:38.758Z",
+  "role": null,
+  "done": "Independent approval. 843 diagnostic tests passed. Strict full PASS on retry.",
+  "blocked": "",
+  "next": "Human PR review",
+  "task": "2.1",
+  "decisions": [],
+  "snapshot": {
+    "tasks": {
+      "total": 3,
+      "done": 3
+    },
+    "review": "APPROVE",
+    "head": "fb57eb276ba4dbb6a9d60d356a98447d8a66b3c6",
+    "handoffSha256": null
+  },
+  "contentDigest": "15e1d485ef36802ff6f784e37a9f05a1e6b942359a1bbcd4083e632072a170ed",
+  "digest": "4b7887a7bcfec6029ce560cd9bea692b93bbe5fc13611b53511999351c50834a"
+}
