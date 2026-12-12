@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closed, readKnowledge, readProjectJson, safeText, slug, validKnowledgePath } from './project-knowledge.js';
+import { CANONICAL_ROLE_TOKENS, closed, readKnowledge, readProjectJson, safeText, slug, validKnowledgePath } from './project-knowledge.js';
 
 const BASE = ['source', 'ref', 'kind', 'topic', 'role', 'path', 'rule', 'example', 'reason', 'benefit'];
 const CHECK = [...BASE, 'fingerprint', 'check'];
@@ -104,6 +104,23 @@ export function buildDrafts(incidents) {
     drafts.push(draft);
   }
   return drafts.sort((a, b) => compare(a.key, b.key));
+}
+
+// Rebuild from the snapshot alone. A matching hash cannot establish scope, key or reference validity.
+export function validDraft(draft, digest) {
+  if (!closed(draft, ['key', 'topic', 'role', 'path', ...TEXT, 'scope', 'references', 'digest'])) return false;
+  const { digest: stored, ...body } = draft;
+  if (stored !== digest || sha256(body) !== digest) return false;
+  const { topic, role, path, rule, example, reason, benefit, references } = body;
+  if (!Array.isArray(references) || references.length < 2) return false;
+  const incidents = [];
+  for (const ref of references) {
+    if (!closed(ref, ref?.kind === 'check' ? ['source', 'ref', 'kind', 'fingerprint', 'check'] : ['source', 'ref', 'kind'])) return false;
+    const incident = { ...ref, topic, role, path, rule, example, reason, benefit };
+    if (incidentError(incident, incidents.length, CANONICAL_ROLE_TOKENS)) return false;
+    incidents.push(incident);
+  }
+  return buildDrafts(incidents)[0]?.digest === digest;
 }
 
 function overlaps(a, b) {

@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import * as realFs from 'node:fs';
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -86,6 +87,53 @@ test('rejects unsafe slugs, platforms, accounts, ownership and permissions', (t)
   mkdirSync(join(linked.tmp, 'elsewhere'), { mode: 0o700 });
   symlinkSync(join(linked.tmp, 'elsewhere'), linked.dir);
   assert.match(listLedger('demo', linked.ledger).error, /not a directory/);
+});
+
+test('a private ancestor owned by a non-root account blocks reads and writes', (t) => {
+  const overrides = {};
+  const f = fixture(t, { overrides });
+  overrides[f.tmp] = { uid: UID, mode: 0o40700 };
+  f.inputs(pair());
+  const [draft] = buildDrafts(pair());
+  assert.match(listLedger('demo', f.ledger).error, /not owned by root/);
+  assert.match(f.run('approve', draft.digest).error, /not owned by root/);
+  assert.deepEqual(f.files(), []);
+});
+
+test('rehashing malformed snapshots cannot make them valid history', (t) => {
+  const f = fixture(t);
+  const incidents = pair({ kind: 'check', fingerprint: 'a'.repeat(64), check: 'read-only' });
+  f.inputs(incidents);
+  const [draft] = buildDrafts(incidents);
+  const { event } = f.run('approve', draft.digest);
+  assert.deepEqual(protectedState('demo', f.ledger).active, [draft]);
+  const invalid = [
+    ...['scope', 'references', 'example', 'reason', 'benefit'].map(field => body => { delete body[field]; }),
+    body => { body.key = '0'.repeat(64); },
+    body => { body.scope.path = 'bin'; },
+    body => { body.extra = true; },
+    body => { body.example = ''; },
+    body => { body.references.pop(); },
+    body => { body.references.push(body.references[0]); },
+    body => { body.references.reverse(); },
+    body => { body.references[0].fingerprint = 'invalid'; },
+    body => { body.references[0].extra = true; },
+    body => { Object.assign(body, buildDrafts(pair({ role: 'Unknown' }))[0]); },
+    body => { Object.assign(body, buildDrafts(pair({ path: '../bin' }))[0]); },
+  ];
+  for (const mutate of invalid) {
+    const body = structuredClone(draft);
+    mutate(body);
+    delete body.digest;
+    const digest = createHash('sha256').update(JSON.stringify(body)).digest('hex');
+    const file = join(f.dir, '000001.json');
+    const raw = JSON.stringify({ ...event, digest, draft: { ...body, digest } });
+    writeFileSync(file, raw);
+    assert.match(protectedState('demo', f.ledger).error, /event 1 is malformed/);
+    assert.match(f.run('disable', digest).error, /event 1 is malformed/);
+    assert.equal(readFileSync(file, 'utf8'), raw);
+    assert.deepEqual(f.files(), ['000001.json']);
+  }
 });
 
 test('forged workspace ledgers and HOME overrides confer no authority', (t) => {

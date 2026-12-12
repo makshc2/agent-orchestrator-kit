@@ -10,7 +10,7 @@ import { describeClaudeCostEstimate } from './claude-cost-estimate.js';
 import { resolveRestoreClient, ampThreadIdFromEnv } from './session-client.js';
 import { validateProjectedSpecs } from './spec-preflight.js';
 import { collectRecoverySources } from './recovery-sources.js';
-import { readKnowledge, renderKnowledge, slug, validKnowledgePath } from './project-knowledge.js';
+import { CANONICAL_ROLE_TOKENS, readKnowledge, renderKnowledge, slug, validKnowledgePath } from './project-knowledge.js';
 import { buildRecoveryBriefing } from './session-recovery.js';
 import { syncInstructionMirrors } from './instruction-mirrors.js';
 import {
@@ -2050,8 +2050,6 @@ function addNullable(a, b) {
   if (a == null && b == null) return null;
   return (a ?? 0) + (b ?? 0);
 }
-
-const CANONICAL_ROLE_TOKENS = ['Explorer', 'Architect', 'Spec Reviewer', 'Implementer', 'Archiver', 'Design Intake'];
 
 function isCanonicalRole(role) {
   return CANONICAL_ROLE_TOKENS.includes(String(role || '').trim());

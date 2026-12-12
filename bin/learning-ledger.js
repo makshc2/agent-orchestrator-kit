@@ -1,7 +1,6 @@
 import * as nodeFs from 'node:fs';
-import { createHash } from 'node:crypto';
 import { dirname, join, resolve, sep } from 'node:path';
-import { loadLearningInputs, scanLearning } from './learning.js';
+import { loadLearningInputs, scanLearning, validDraft } from './learning.js';
 import { closed, safeText, slug } from './project-knowledge.js';
 
 // Fixed on purpose: environment variables and HOME never select the ledger. Tests inject `root` as a parameter.
@@ -30,7 +29,7 @@ function stat(fs, path) {
   }
 }
 
-// Every component from / to the root must be a real directory without group/other write; the root itself must be root-owned.
+// Every component from / to the root must be a real directory owned by root without group/other write access.
 function checkRoot(fs, root) {
   const parts = [];
   for (let path = root; ; path = dirname(path)) {
@@ -41,9 +40,9 @@ function checkRoot(fs, root) {
     const info = stat(fs, path);
     if (!info) fail('learning ledger is not provisioned');
     if (info.isSymbolicLink() || !info.isDirectory()) fail('learning ledger path contains a symlink or non-directory');
+    if (info.uid !== 0) fail('learning ledger path is not owned by root');
     if (info.mode & 0o022) fail('learning ledger path is writable by group or others');
   }
-  if (stat(fs, root).uid !== 0) fail('learning ledger root is not owned by root');
 }
 
 // Resolves and verifies the project ledger directory. The slug is validated before any path is built.
@@ -62,18 +61,6 @@ function authorize(project, opts) {
   if (info.uid !== uid) fail('learning project ledger is not owned by this account');
   if ((info.mode & 0o777) !== 0o700) fail('learning project ledger must have mode 0700');
   return dir;
-}
-
-function sha256(value) {
-  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
-}
-
-function validDraft(draft, digest) {
-  if (!draft || typeof draft !== 'object' || Array.isArray(draft) || draft.digest !== digest) return false;
-  if (typeof draft.key !== 'string' || !HEX.test(draft.key)) return false;
-  for (const field of ['topic', 'role', 'path', 'rule']) if (typeof draft[field] !== 'string') return false;
-  const { digest: _, ...body } = draft;
-  return sha256(body) === digest;
 }
 
 function validEvent(event, seq) {

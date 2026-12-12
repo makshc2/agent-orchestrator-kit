@@ -1,6 +1,7 @@
 import { closeSync, constants, lstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 
+export const CANONICAL_ROLE_TOKENS = ['Explorer', 'Architect', 'Spec Reviewer', 'Implementer', 'Archiver', 'Design Intake'];
 export const LIMIT = 64 * 1024;
 const UNSAFE = [
   /[\p{Cc}\p{Zl}\p{Zp}]/u,
