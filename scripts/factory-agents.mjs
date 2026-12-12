@@ -35,8 +35,9 @@ function save(file, state) {
 
 function loadRun(file, binding, limits) {
   const run = read(file);
-  const phases = ['uncertain', 'review', 'Implementer', 'Reviewer', 'budget', 'blocked', 'verify'];
+  const phases = ['uncertain', 'review', 'Implementer', 'Reviewer', 'budget', 'blocked', 'planning-blocked', 'verify'];
   if (!phases.includes(run?.phase) || !count(run.repairs) || run.repairs > limits.repairs
+      || (run.planningRepairs !== undefined && (!count(run.planningRepairs) || run.planningRepairs > 2))
       || !run.usage || Object.keys(run.usage).length !== 2
       || meters.some(key => run.usage[key] !== null && !count(run.usage[key]))) {
     throw Error('Invalid checkpoint');
@@ -47,7 +48,7 @@ function loadRun(file, binding, limits) {
     return run;
   }
   if (run.reserved !== undefined || !text(run.previous, 4096)) throw Error('Invalid checkpoint');
-  if (run.phase === 'review') {
+  if (run.phase === 'review' || run.phase === 'planning-blocked') {
     if (run.plan || run.repairs || run.implementer) throw Error('Invalid planning checkpoint');
   } else if (run.phase !== 'budget' && (!text(run.plan?.digest, 128)
       || !count(run.plan.startedAt) || !text(run.implementer, 128))) {
@@ -94,10 +95,44 @@ function account(usage, reply) {
   return totals;
 }
 
+function checkTier1(cwd, name) {
+  return spawnSync(process.execPath, [
+    join(root, 'bin/agent-orchestrator.js'), 'gate-check', '--review', name, '--json',
+  ], {
+    cwd, shell: false, timeout: 90000, killSignal: 'SIGKILL', maxBuffer: 65536,
+    // Tier 1 reads the first validation line. Keep npm notices from masking it.
+    env: { ...process.env, npm_config_offline: 'true', npm_config_loglevel: 'error',
+      OPENSPEC_TELEMETRY: '0', DO_NOT_TRACK: '1' },
+  });
+}
+
+// Empty feedback means green. Null means the complete report cannot be trusted.
+function planningFeedback(checkPlan, cwd, name) {
+  try {
+    const { status, error, signal, stdout, stderr = '' } = checkPlan(cwd, name);
+    if (error || signal || Buffer.byteLength(stdout) > 65536 || Buffer.byteLength(stderr) > 65536) return null;
+    const { pass, errors } = JSON.parse(typeof stdout === 'string' ? stdout : new TextDecoder('utf8', { fatal: true }).decode(stdout));
+    if (!Array.isArray(errors)) return null;
+    if (status === 0 && pass === true && !errors.length) return '';
+    if (status !== 1 || pass !== false || !errors.length) return null;
+    const findings = [];
+    for (const item of errors) {
+      if (typeof item !== 'string') return null;
+      const finding = item.replace(/\x1b\[[0-9;]*m/g, '').replace(/\r\n/g, '\n').replace(/\t/g, ' ');
+      if (/[\x00-\x09\x0b-\x1f\x7f-\x9f\p{Cf}\p{Cs}]/u.test(finding) || !finding.trim()) return null;
+      const detail = finding.trim();
+      if (/^projected main specs: (could not validate|OpenSpec (validation did not return|exited unsuccessfully))/i.test(detail)
+          || (/^openspec validate/i.test(detail) && detail !== "openspec validate --strict failed: Change '" + name + "' has issues")) return null;
+      findings.push(detail);
+    }
+    const feedback = findings.join('\n');
+    return text(feedback, 4096) ? feedback : null;
+  } catch {
+    return null;
+  }
+}
+
 function advance(run, role, reply, limits) {
-  run.usage = account(run.usage, reply);
-  run.previous = reply.summary;
-  if (role === 'Architect') return 'review';
   if (role === 'Implementer') {
     run.implementer = reply.agent.trim();
     return 'Reviewer';
@@ -115,13 +150,14 @@ function handoff(run, name, tier) {
     review: '/opsx:review ' + name,
     verify: 'node scripts/factory-workflow.mjs verify ' + name + (tier === 'Strict' ? ' --reviewed' : ''),
     uncertain: 'Inspect reserved launch without replay',
+    'planning-blocked': 'Inspect local Tier 1 validation and planning attempts',
     blocked: 'Inspect reviewer identity or exhausted repair allowance',
     budget: 'Inspect usage limits before further work',
   };
   return result(run.phase, run.usage, next[run.phase]);
 }
 
-export function runAgents(argv, { cwd = root, timeout = 300000, start = workflow } = {}) {
+export function runAgents(argv, { cwd = root, timeout = 300000, start = workflow, checkPlan = checkTier1 } = {}) {
   const [command, name, adapter, config] = argv;
   if (argv.length !== 4 || command !== 'run' || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name)
       || name.length > 100 || name === 'archive' || !isAbsolute(adapter) || !adapter.endsWith('.mjs')) {
@@ -141,10 +177,11 @@ export function runAgents(argv, { cwd = root, timeout = 300000, start = workflow
   const state = existsSync(file) ? loadRun(file, binding, limits) : null;
   if (!state && phase !== 'proposal') throw Error('Expected proposal intake');
   const run = state ?? {
-    binding, phase: 'Architect', usage: { tokens: 0, costMicros: 0 }, previous: null, repairs: 0,
+    binding, phase: 'Architect', usage: { tokens: 0, costMicros: 0 }, previous: null, repairs: 0, planningRepairs: 0,
   };
   mkdirSync(join(dir, 'agents'), { recursive: true, mode: 0o700 });
 
+  let feedback;
   while (['Architect', 'review', 'Implementer', 'Reviewer'].includes(run.phase)) {
     const role = run.phase === 'review' ? 'Implementer' : run.phase;
     const remaining = allowance(limits, run);
@@ -171,15 +208,31 @@ export function runAgents(argv, { cwd = root, timeout = 300000, start = workflow
     }
     if (fingerprint() !== binding) throw Error('Binding changed');
     // Only a durable, validated reply can clear this reservation.
+    if (feedback) run.planningRepairs++;
     run.phase = 'uncertain';
     run.reserved = role;
     save(file, run);
     try {
       const reply = dispatch(cwd, adapter, {
         name, identity, tier, role, changeDir: join(cwd, 'openspec/changes', name),
-        previous: run.previous, remaining,
+        previous: feedback ?? run.previous, remaining,
       }, timeout);
-      run.phase = advance(run, role, reply, limits);
+      run.usage = account(run.usage, reply);
+      if (role === 'Architect') {
+        save(file, run);
+        feedback = planningFeedback(checkPlan, cwd, name);
+        run.previous = feedback === '' ? reply.summary : 'Planning check failed';
+        if (feedback && run.planningRepairs < 2) {
+          // Keep the durable reservation until the next launch or budget stop.
+          delete run.reserved;
+          run.phase = 'Architect';
+          continue;
+        }
+        run.phase = feedback === '' ? 'review' : 'planning-blocked';
+      } else {
+        run.previous = reply.summary;
+        run.phase = advance(run, role, reply, limits);
+      }
       delete run.reserved;
       save(file, run);
     } catch {

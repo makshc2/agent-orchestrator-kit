@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { runAgents } from '../scripts/factory-agents.mjs';
@@ -25,7 +25,7 @@ function fixture(t, { quick = false, strict = false, limits = { repairs: 1 }, be
     ${behavior}
     console.log(JSON.stringify(reply));
   `);
-  const invoke = (opts = {}) => runAgents(['run', 'demo', adapter, config], { cwd, ...opts });
+  const invoke = (opts = {}) => runAgents(['run', 'demo', adapter, config], { cwd, checkPlan: green, ...opts });
   const calls = () => readFileSync(join(cwd, 'calls'), 'utf8').trim().split('\n').map(s => JSON.parse(s));
   return { cwd, adapter, config, file, calls, invoke, ticket };
 }
@@ -182,4 +182,113 @@ test('failed review command preserves usage and resumes only at implementation',
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
   assert.equal(f.run().phase, 'verify');
   assert.equal(f.calls().length, 5);
+});
+
+const report = (...errors) => ({
+  status: errors.length ? 1 : 0,
+  stdout: JSON.stringify({ pass: !errors.length, errors, warnings: ['PRIVATE warning'] }),
+  stderr: 'PRIVATE log',
+});
+const green = () => report();
+
+test('real offline Tier 1 returns both missing headings and checks the corrected plan', t => {
+  const f = fixture(t, { behavior: `
+    fs.mkdirSync(req.changeDir + '/specs/demo', { recursive: true });
+    process.chdir(req.changeDir);
+    fs.writeFileSync('proposal.md', \`## Why
+Users need greetings.
+## What Changes
+Add greetings.
+## Capabilities
+New greetings.
+## Impact
+CLI.
+\`);
+    fs.writeFileSync('tasks.md', \`## 1. Greetings
+- [ ] 1.1 Add greeting
+  Files: hello.js
+  Do: Print hello.
+  Done-when: Output is hello.
+\`);
+    fs.writeFileSync('specs/demo/spec.md', !req.previous ? '## ADDED Requirements' : \`## ADDED Requirements
+### Requirement: Greeting
+The CLI SHALL print hello.
+#### Scenario: Default
+- **WHEN** invoked
+- **THEN** hello appears
+\`);
+    if (req.previous?.includes('Non-goals') && req.previous.includes('Acceptance criteria'))
+      fs.appendFileSync('proposal.md', '## Non-goals\\nNo flags.\\n## Acceptance criteria\\nPrint hello.');
+  ` });
+  symlinkSync(new URL('../node_modules', import.meta.url), join(f.cwd, 'node_modules'), 'junction');
+  writeFileSync(join(f.cwd, 'package.json'), '{"name":"pilot","version":"1.0.0"}');
+  const result = f.invoke({ checkPlan: undefined });
+  assert.deepEqual(f.calls().map(c => c.role), ['Architect', 'Architect']);
+  assert.match(f.calls()[1].previous, /Non-goals.*\n.*Acceptance criteria/);
+  assert.match(f.calls()[1].previous, /no non-empty ADDED/);
+  assert.doesNotMatch(f.calls()[1].previous, /npm notice/);
+  assert.equal(result.phase, 'review');
+});
+
+test('planning replaces findings, reserves usage before checking and preserves code repairs', t => {
+  for (const pass of [true, false]) {
+    const f = fixture(t, { strict: true });
+    const reports = [report('tasks.md:1', 'proposal.md:2'), report('artifact budget: large'), pass ? green() : report('third')];
+    const output = f.invoke({ checkPlan() {
+      const state = JSON.parse(readFileSync(f.file));
+      assert.equal(state.phase, 'uncertain');
+      assert.equal(state.usage.tokens, f.calls().length * 3);
+      return reports.shift();
+    } });
+    assert.equal(output.phase, pass ? 'review' : 'planning-blocked');
+    assert.deepEqual(output.usage, { tokens: 9, costMicros: 15 });
+    const state = JSON.parse(readFileSync(f.file));
+    assert.equal(state.planningRepairs, 2);
+    assert.equal(state.repairs, 0);
+    assert.doesNotMatch(JSON.stringify([state, output]), /warning|log|tasks.md|artifact budget|third/);
+    if (pass) {
+      delete state.planningRepairs;
+      writeFileSync(f.file, JSON.stringify(state));
+    }
+    assert.equal(f.invoke({ start: () => ({ failed: true }) }).phase, pass ? 'blocked' : 'planning-blocked');
+    assert.deepEqual(f.calls().map(c => c.previous), [null, 'tasks.md:1\nproposal.md:2', 'artifact budget: large']);
+    assert.ok(f.calls().every(c => c.remaining.repairs === 1));
+  }
+});
+
+test('invalid or unavailable checks stop privately without partial feedback', t => {
+  for (const child of [null, { ...green(), error: Error('PRIVATE ETIMEDOUT') },
+    { ...green(), status: 1 }, { status: 1, stdout: 'PRIVATE' }, report('bad\0data'),
+    report('PRIVATE', 'x'.repeat(4090)), report('  '), { ...green(), stderr: 'x'.repeat(65537) },
+    report('openspec validate --strict failed: npm error PRIVATE'),
+    report('projected main specs: OpenSpec validation did not return a complete JSON report: PRIVATE')]) {
+    const f = fixture(t);
+    const output = f.invoke({ checkPlan: () => child });
+    assert.equal(output.phase, 'planning-blocked');
+    assert.deepEqual(f.invoke(), output);
+    assert.doesNotMatch(JSON.stringify(output) + readFileSync(f.file), /PRIVATE/);
+    assert.equal(f.calls().length, 1);
+  }
+});
+
+test('planning caps and interrupted repairs stop durably', t => {
+  for (const [key, cap] of [['tokens', 6], ['costMicros', 10]]) {
+    for (const unknown of [true, false]) {
+      const f = fixture(t, { limits: { repairs: 0, [key]: cap },
+        behavior: unknown ? 'if (req.previous) reply.' + key + ' = null;' : '' });
+      const output = f.invoke({ checkPlan: () => report('fix') });
+      assert.equal(output.phase, 'budget');
+      assert.equal(output.usage[key], unknown ? null : cap);
+      assert.deepEqual(f.invoke(), output);
+      assert.equal(f.calls().length, 2);
+    }
+  }
+  const f = fixture(t, { behavior: 'if (req.previous) process.exit(1);' });
+  assert.equal(f.invoke({ checkPlan: () => report('fix') }).phase, 'uncertain');
+  assert.equal(f.invoke().phase, 'uncertain');
+  assert.equal(f.calls().length, 2);
+  const state = JSON.parse(readFileSync(f.file));
+  assert.equal(state.planningRepairs, 1);
+  writeFileSync(f.file, JSON.stringify({ ...state, planningRepairs: 3 }));
+  assert.throws(f.invoke, /checkpoint/);
 });
