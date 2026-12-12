@@ -1039,7 +1039,10 @@ Learning advice stays advisory. The `rules` command lets a maintainer bind one a
 | Check | Scope | Finds |
 |-------|-------|-------|
 | `trailing-space-v1` | Line | ASCII space or tab at the end of an added text line (CR of CRLF ignored). |
+| `trailing-space-v2` | Line outside Markdown | Same counting as v1. Excludes entire files ending in `.md`, `.mdc` or `.markdown` (case-insensitive), including genuine mistakes. Files such as `notes.md.js` remain eligible. |
 | `private-import-v1` | File, `.js` only | A new static specifier with a path segment named `private`: `import ... from '...'`, side-effect `import '...'` and `export ... from '...'`. `require` and dynamic `import()` are not checked. Whole files are compared, so moving an existing import is harmless. |
+
+Opt in by selecting `trailing-space-v2` for a fresh observation. Upgrade all readers first because older readers reject projections with unknown checks. Existing v1 bindings stay unchanged. A Markdown-only sample has no eligible files, so observation cannot start and an existing v2 check reports `skipped`.
 
 Only new findings count, so old violations survive unrelated edits. Architecture coverage is file-only: factory plan section 4 is delivered here only as the file-scoped `private-import-v1` check. Dependent-module and project-wide analysis are deferred. A broader check needs a new versioned id and a new observation.
 

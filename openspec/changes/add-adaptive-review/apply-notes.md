@@ -1,0 +1,13 @@
+# Apply notes
+- Run `node scripts/factory.mjs start add-adaptive-review` before implementation in the kit root.
+- Bind the ordered full commit IDs and raw spec bytes. Count paths from the committed diff only.
+- Reject stale or incomplete input. Preserve null costs and compute blocked and humanRequired independently.
+- Run `node --test test/adaptive-review.test.js` for both script tasks.
+- For 2.1 create a disposable Git repo with an empty base and only the three listed files added at HEAD.
+- Use the improve-factory-verification delta at specs/kit-factory-verification/spec.md. Run plan and compare from the disposable repo with absolute script and spec paths.
+- Obtain three live, separate read-only reviews in fresh contexts on that same snapshot. Give each reviewer the same diff and requirements.
+- Ask for one general baseline, one requirements check and one architecture check. Keep the reports private from each other until all three return.
+- Only then map equivalent issues to shared IDs, adjudicate with evidence and run compare. Never substitute fixtures for missing reviews.
+- Use unknown for unverified pilot tests and null for unavailable costs. Record limitations and results in Ukrainian.
+- Leave review.md, product CLI, factory gates and defaults untouched.
+- Before the last tick run `node scripts/factory.mjs verify add-adaptive-review --interventions 0` in the kit root with the actual intervention count. Require full PASS.

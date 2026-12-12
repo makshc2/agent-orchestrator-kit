@@ -124,6 +124,35 @@
         "test/spec-preflight.test.js"
       ],
       "text": "Use planSpecSync to project changes onto a temporary copy of all main specs. Validate offline in strict mode, distinguish pre-existing failures and verify cleanup on failure."
+    },
+    {
+      "id": "ledger-ancestor-ownership",
+      "source": "add-controlled-learning-loop",
+      "kind": "lesson",
+      "status": "confirmed",
+      "roles": [
+        "Implementer"
+      ],
+      "paths": [
+        "bin/learning-ledger.js",
+        "test/learning-ledger.test.js"
+      ],
+      "text": "Check ownership and write permissions on every ledger ancestor before reads and writes. Test a private ancestor owned by a non-root account."
+    },
+    {
+      "id": "ledger-snapshot-validation",
+      "source": "add-controlled-learning-loop",
+      "kind": "lesson",
+      "status": "confirmed",
+      "roles": [
+        "Implementer"
+      ],
+      "paths": [
+        "bin/learning-ledger.js",
+        "test/learning-ledger.test.js",
+        "bin/learning.js"
+      ],
+      "text": "Validate stored draft snapshots against the draft schema even when their digest matches. Test malformed snapshots with recomputed digests."
     }
   ]
 }

@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "change": "improve-mvp-rule-quality",
+  "seq": 4,
+  "savedAt": "2026-12-12T13:12:41.130Z",
+  "role": null,
+  "done": "Replay passed, 23 to 0 findings, all 29 JS cases eligible",
+  "blocked": "",
+  "next": "Archive after merge",
+  "task": "2.2",
+  "decisions": [],
+  "snapshot": {
+    "tasks": {
+      "total": 4,
+      "done": 4
+    },
+    "review": null,
+    "head": "2389f30c45ba002be61369df466a3238747e180c",
+    "handoffSha256": null
+  },
+  "contentDigest": "48f9f3d22e1096ab6b27c74449182a3cfb29a6c0cd3cf245de8f7b35c347286d",
+  "digest": "18ddc6dca5644a69ef76cdd35a6123227d58ad0b03162830ea5dcbe83bea0dd2"
+}

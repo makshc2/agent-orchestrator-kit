@@ -47,6 +47,7 @@ function privateImport(candidates) {
 
 const REGISTRY = new Map([
   ['trailing-space-v1', trailingSpace],
+  ['trailing-space-v2', candidates => trailingSpace(candidates.filter(c => !/\.(?:md|mdc|markdown)$/i.test(c.path)))],
   ['private-import-v1', privateImport],
 ]);
 

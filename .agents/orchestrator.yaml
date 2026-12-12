@@ -1,0 +1,10 @@
+verifier:
+  test_command: node --test --test-concurrency=1 test/*.test.js
+hooks:
+  enabled: true
+  mode: observe
+  policies:
+    verification:
+      enabled: true
+      mode: observe
+      options: {"timeoutMs":300000}

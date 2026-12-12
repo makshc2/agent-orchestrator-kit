@@ -301,3 +301,18 @@ registerHooks({ load(url, context, next) { appendFileSync(${JSON.stringify(log)}
   assert.ok(!check.includes(url('learning-ledger.js')));
   assert.ok(!check.includes(url('rule-decisions.js')));
 });
+
+test('Markdown eligibility skips docs alone and blocks code in a mixed diff', async (t) => {
+  const f = fixture(t);
+  const start = f.commit();
+  f.putRules([bind(A, 'src', 'trailing-space-v2', 'enforce')]);
+  f.write('src/notes.MDC', 'break  \n');
+  f.commit();
+  const docs = await json(f.check({ base: start, json: true }));
+  assert.deepEqual([docs.status, docs.report.outcome], [0, 'skipped']);
+  f.write('src/notes.md.js', 'code\t\n');
+  f.commit();
+  const mixed = await json(f.check({ base: start, json: true }));
+  assert.equal(mixed.status, 1);
+  assert.deepEqual(mixed.report.bindings.map(b => [b.eligibleFiles, b.findings, b.outcome]), [[1, 1, 'blocked']]);
+});

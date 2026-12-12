@@ -26,9 +26,9 @@ function repo(t) {
 const both = (candidates) => Object.fromEntries(CHECK_IDS.map((id) => [id, runCheck(id, candidates)]));
 
 test('registry is closed and malicious ids stay inert', () => {
-  assert.deepEqual([...CHECK_IDS].sort(), ['private-import-v1', 'trailing-space-v1']);
+  assert.deepEqual([...CHECK_IDS].sort(), ['private-import-v1', 'trailing-space-v1', 'trailing-space-v2']);
   globalThis.__ruleCheckPwned = false;
-  for (const id of ['__proto__', 'constructor', 'toString', 'hasOwnProperty', "x');globalThis.__ruleCheckPwned=true;('", '../trailing-space-v1', 'trailing-space-v2', 42, null]) {
+  for (const id of ['__proto__', 'constructor', 'toString', 'hasOwnProperty', "x');globalThis.__ruleCheckPwned=true;('", '../trailing-space-v1', 'trailing-space-v3', 42, null]) {
     assert.equal(isCheckId(id), false);
     assert.throws(() => runCheck(id, []), (err) => err.code === 'unknown-check' && !String(err.message).includes(String(id)));
   }
@@ -72,6 +72,7 @@ test('staged edit: old violations add zero, new violation counts, unstaged fix i
   assert.deepEqual(gaps, []);
   assert.deepEqual(both(candidates), {
     'trailing-space-v1': { check: 'trailing-space-v1', eligibleFiles: 1, findings: 1 },
+    'trailing-space-v2': { check: 'trailing-space-v2', eligibleFiles: 1, findings: 1 },
     'private-import-v1': { check: 'private-import-v1', eligibleFiles: 1, findings: 0 },
   });
 });
@@ -114,6 +115,7 @@ test('README-only edit: one trailing-space eligible file, zero import files; REA
   const readme = (await captureDiff({ cwd: r.dir, scopePath: 'README.md', base })).candidates;
   assert.deepEqual(both(readme), {
     'trailing-space-v1': { check: 'trailing-space-v1', eligibleFiles: 1, findings: 0 },
+    'trailing-space-v2': { check: 'trailing-space-v2', eligibleFiles: 0, findings: 0 },
     'private-import-v1': { check: 'private-import-v1', eligibleFiles: 0, findings: 0 },
   });
 
@@ -131,4 +133,15 @@ test('README-only edit: one trailing-space eligible file, zero import files; REA
   const { candidates } = await captureDiff({ cwd: r.dir, scopePath: 'src/x.js', base: head1 });
   assert.equal(candidates[0].added.length, 0);
   assert.equal(runCheck('trailing-space-v1', candidates).eligibleFiles, 1);
+});
+
+test('Markdown eligibility depends on the final suffix and check version', () => {
+  const candidates = ['a.Md', 'b.mDC', 'c.MarkDown', 'd.md.js'].map(path => ({
+    path, before: 'old \n', after: 'old \nnew \nnext\t\n', added: ['new ', 'next\t'],
+  }));
+  for (const [check, eligibleFiles, findings] of [
+    ['trailing-space-v1', 4, 8], ['trailing-space-v2', 1, 2],
+  ]) {
+    assert.deepEqual(runCheck(check, candidates), { check, eligibleFiles, findings });
+  }
 });

@@ -11,3 +11,5 @@ node_modules/
 .agents/github.local.env
 .agents/gitlab.local.env
 .agents/spend/
+.agents/.hook-state/
+.agents/factory/

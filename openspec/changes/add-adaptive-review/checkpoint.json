@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "change": "add-adaptive-review",
+  "seq": 3,
+  "savedAt": "2026-12-12T13:52:53.784Z",
+  "role": null,
+  "done": "Live comparison complete and full PASS on first attempt",
+  "blocked": "",
+  "next": "Archive after merge",
+  "task": "2.1",
+  "decisions": [],
+  "snapshot": {
+    "tasks": {
+      "total": 3,
+      "done": 3
+    },
+    "review": "APPROVE",
+    "head": "2389f30c45ba002be61369df466a3238747e180c",
+    "handoffSha256": null
+  },
+  "contentDigest": "4d273c926ce8234f24abe0baba89f460e3e0158c3a2c9259d75d110ec2fdb945",
+  "digest": "b5febd06c3c1f149b854ae860b272ce6ec7eadd33fc639a1827f5a75902f6985"
+}

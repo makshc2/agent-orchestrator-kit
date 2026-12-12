@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "change": "improve-factory-verification",
+  "seq": 3,
+  "savedAt": "2026-12-12T13:29:31.449Z",
+  "role": null,
+  "done": "Full verification PASS, attempt 1",
+  "blocked": "",
+  "next": "Archive after merge",
+  "task": "2.1",
+  "decisions": [],
+  "snapshot": {
+    "tasks": {
+      "total": 3,
+      "done": 3
+    },
+    "review": "APPROVE",
+    "head": "2389f30c45ba002be61369df466a3238747e180c",
+    "handoffSha256": null
+  },
+  "contentDigest": "e78cd729496124e11f0f9c8316a5be6604e665425fd8aca59fc33082aaedbe9e",
+  "digest": "75834073685b0cf95e09e5c1ac55ca2bb3974025408292ccc618b88e1d710711"
+}

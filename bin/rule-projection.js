@@ -1,12 +1,13 @@
 import * as nodeFs from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { closed, slug, validKnowledgePath } from './project-knowledge.js';
+import { CHECK_IDS } from './rule-checks.js';
 
 // Fixed on purpose: no environment variable or config file selects the projection root. Tests inject `root` and `fs` as parameters.
 export const PROJECTION_ROOT = '/var/lib/agent-orchestrator-rules';
 export const PROJECTION_FILE = 'rules.json';
 export const PROJECTION_LIMIT = 64 * 1024;
-export const REGISTERED_CHECKS = Object.freeze(['trailing-space-v1', 'private-import-v1']);
+export const REGISTERED_CHECKS = CHECK_IDS;
 export const MODES = Object.freeze(['observe', 'enforce']);
 const HEX = /^[0-9a-f]{64}$/;
 const BINDING = ['digest', 'path', 'check', 'mode', 'files', 'findings'];
