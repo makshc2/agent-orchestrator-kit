@@ -1,7 +1,7 @@
 import { closeSync, constants, lstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 
-const LIMIT = 64 * 1024;
+export const LIMIT = 64 * 1024;
 const UNSAFE = [
   /[\p{Cc}\p{Zl}\p{Zp}]/u,
   /(?:^|[^\w.-])\/|~[^\s/]*\/|\\|[a-z]:\//i,
@@ -10,7 +10,7 @@ const UNSAFE = [
   /(?:password|secret|token)["']?\s*[:=]/i,
 ];
 
-function safe(value) {
+export function safe(value) {
   return typeof value === 'string' && !UNSAFE.some((pattern) => pattern.test(value));
 }
 
@@ -18,20 +18,24 @@ export function validKnowledgePath(value) {
   return safe(value) && value.split('/').every((part) => /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(part));
 }
 
-function slug(value) {
+export function slug(value) {
   return safe(value) && value.length <= 64 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value);
 }
 
-function closed(value, keys) {
+export function closed(value, keys) {
   return value && typeof value === 'object' && !Array.isArray(value) &&
     Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 }
 
-function list(value, valid) {
+export function list(value, valid) {
   return Array.isArray(value) && value.length > 0 && value.every(valid);
 }
 
-function validRegistry(data, roles) {
+export function safeText(value) {
+  return safe(value) && !!value.trim() && [...value.trim()].length <= 240;
+}
+
+export function validRegistry(data, roles) {
   if (!closed(data, ['version', 'entries']) || data.version !== 1 || !Array.isArray(data.entries)) return false;
   const ids = new Set();
   for (const entry of data.entries) {
@@ -40,21 +44,21 @@ function validRegistry(data, roles) {
     ids.add(entry.id);
     if (!['decision', 'lesson', 'example'].includes(entry.kind) || !['confirmed', 'stale'].includes(entry.status)) return false;
     if (!list(entry.roles, (role) => roles.includes(role)) || !list(entry.paths, validKnowledgePath)) return false;
-    if (!safe(entry.text) || !entry.text.trim() || [...entry.text.trim()].length > 240) return false;
+    if (!safeText(entry.text)) return false;
   }
   return true;
 }
 
-// Empty for absent, null for invalid. Never propagate filesystem or parser details.
-export function readKnowledge(root, roles) {
+// Undefined for absent, null for invalid, parsed JSON otherwise. Never propagate filesystem or parser details.
+export function readProjectJson(root, name) {
   const parent = join(root, 'openspec');
-  const path = join(parent, 'knowledge.json');
+  const path = join(parent, name);
   try {
     const directory = lstatSync(parent, { throwIfNoEntry: false });
-    if (!directory) return [];
+    if (!directory) return undefined;
     if (!directory.isDirectory()) return null;
     const file = lstatSync(path, { throwIfNoEntry: false });
-    if (!file) return [];
+    if (!file) return undefined;
     if (!file.isFile()) return null;
     const buffer = Buffer.alloc(LIMIT + 1);
     const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -69,11 +73,17 @@ export function readKnowledge(root, roles) {
       closeSync(fd);
     }
     if (size > LIMIT) return null;
-    const data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, size)));
-    return validRegistry(data, roles) ? data.entries : null;
+    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(0, size)));
   } catch {
     return null;
   }
+}
+
+// Empty for absent, null for invalid.
+export function readKnowledge(root, roles) {
+  const data = readProjectJson(root, 'knowledge.json');
+  if (data === undefined) return [];
+  return validRegistry(data, roles) ? data.entries : null;
 }
 
 export function renderKnowledge(entries, role, paths) {

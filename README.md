@@ -916,6 +916,120 @@ Review each record for accuracy, private details and credentials before committi
 
 For a pilot, repeat identical Quick tasks from the same starting revision in fresh sessions with the same model and settings, once without the file and once with it. Compare elapsed time, model calls and available input and output token counts per task. Record missing counts as unavailable.
 
+## Optional controlled learning
+
+The `learning` command turns repeated, curated incidents into draft advice. A maintainer decides on each exact draft revision in a protected ledger. Nothing here runs automatically, and Quick, restore, gates and `knowledge` never read `openspec/learning.json`. Active advice has no automatic consumer.
+
+### Curated inputs
+
+Add `openspec/learning.json` at the project root and review the diff in Git. Each incident is a safe summary that a person or agent transcribes from an existing artifact. It is a claim for review, not proof that a check passes now. The three kinds are a review finding (`ref` names the finding), a failed `hooks report --json` check (`fingerprint` is the report fingerprint and `check` is the failed check key, both required only for this kind) and a human correction (`ref` names the edit):
+
+```json
+{
+  "version": 1,
+  "incidents": [
+    {
+      "source": "add-pr-evidence-report", "ref": "review-major-1", "kind": "review",
+      "topic": "hook-writes", "role": "Implementer", "path": "bin/hooks",
+      "rule": "Keep hook report readers free of store writes.",
+      "example": "Read the store snapshot without recovery.",
+      "reason": "Reports run on every hook call.",
+      "benefit": "Displaying evidence never changes it."
+    },
+    {
+      "source": "add-hook-recovery", "ref": "report-1", "kind": "check",
+      "fingerprint": "0000000000000000000000000000000000000000000000000000000000000000",
+      "check": "read-only-report",
+      "topic": "hook-writes", "role": "Implementer", "path": "bin/hooks",
+      "rule": "Keep hook report readers  free of store writes.",
+      "example": "The report check failed after a recovery write.",
+      "reason": "The check flags writes during display.",
+      "benefit": "The check stays green."
+    },
+    {
+      "source": "add-hook-recovery", "ref": "edit-1", "kind": "correction",
+      "topic": "naming", "role": "Implementer", "path": "bin/hooks",
+      "rule": "Name report helpers after the data they read.",
+      "example": "readSnapshot instead of load.",
+      "reason": "A maintainer renamed the helper.",
+      "benefit": "Fewer review comments."
+    },
+    {
+      "source": "add-pr-evidence-report", "ref": "review-minor-2", "kind": "review",
+      "topic": "naming", "role": "Implementer", "path": "bin/hooks",
+      "rule": "Name report helpers after the data they read.",
+      "example": "readEvidence instead of get.",
+      "reason": "The reviewer asked for clearer names.",
+      "benefit": "Fewer review comments."
+    }
+  ]
+}
+```
+
+The fingerprint above is a placeholder; copy the real value from the failed report. Validation reuses the registry rules: closed fields, lowercase slugs for `source`, `ref`, `topic` and `check`, a canonical role, a project-relative path, single-line text of 1-240 characters without secrets, a regular file within 64 KiB and no symlinks. Reusing a `source`/`ref` pair with different content invalidates the whole file. Review every line for accuracy and private details before committing.
+
+### Scan
+
+Incidents group by topic, role, path and rule after trimming, collapsing whitespace and lowercasing. A group needs two distinct `source`/`ref` pairs, of any kind. Replaying the same pair adds no vote. Each draft carries rule, example, reason, benefit, scope, all references and a SHA-256 revision digest.
+
+```bash
+npx agent-orchestrator-kit learning scan            # draft-only, text
+npx agent-orchestrator-kit learning scan --json     # draft-only, JSON
+```
+
+With the file above, the scan prints two drafts. The review and the failed check form the `hook-writes` draft. The correction and the second review form the `naming` draft. Each draft header starts with its 64-character digest. Remove one incident from a pair and that draft disappears.
+
+Without `--project` the scan is draft-only. It compares drafts with other pending drafts and with confirmed `openspec/knowledge.json` entries for the same role and an equal or nested path, but it never opens the ledger. It cannot tell whether a draft was already approved, rejected or disabled. Draft-only output is a proposal, never authoritative advice, and copying it elsewhere grants no authority.
+
+### Authority boundary
+
+Decisions require a separation the tool cannot verify:
+
+- **Separate trusted installation and account.** The maintainer uses a dedicated OS account with a trusted, separately installed CLI. Agents have no write or execute access to that account, its checkout or its installation. **Account separation between agent and maintainer is an operational prerequisite the tool cannot verify.** An agent running as the maintainer uid can decide too.
+- **Admin provisioning.** An administrator creates the ledger once per project. The fixed root `/var/lib/agent-orchestrator` must be owned by root and not writable by group or others, and so must every ancestor. The per-project directory must be owned by the maintainer and have mode `0700`. Environment variables and `HOME` never change the location.
+
+  ```bash
+  sudo install -d -o root -g root -m 0755 /var/lib/agent-orchestrator
+  sudo install -d -o maintainer -g maintainer -m 0700 /var/lib/agent-orchestrator/my-project
+  ```
+
+  `maintainer` and `my-project` are examples. The project slug must be lowercase kebab case. The root account cannot decide.
+- **Reviewed data transfer.** Bring `openspec/learning.json` and `openspec/knowledge.json` into the maintainer checkout only through a reviewed change, such as a merged commit. Approve and reject recompute drafts from that checkout, the current directory, so a digest must still match the reviewed inputs.
+
+Without this isolation, run only draft-only `learning scan`. `learning list` and `learning decide` refuse with a non-zero exit when `--project` is missing or invalid, when the platform is unsupported, or when the ledger is missing, wrongly owned or has unsafe permissions.
+
+### Commands
+
+```bash
+npx agent-orchestrator-kit learning scan [--project <slug>] [--json]
+npx agent-orchestrator-kit learning list --project <slug> [--json]
+npx agent-orchestrator-kit learning decide <approve|reject|disable> <digest> --project <slug> --reason <text> [--ack <id>]...
+```
+
+- `scan --project` also compares drafts with active advice and hides decided revisions.
+- `list` prints the ordered history (sequence, action, digest, uid, UTC time, acknowledgements and rationale) and, separately, the active advice.
+- `decide` appends one immutable event with the full draft, digest, action, uid, UTC time, rationale and acknowledgements. Approval replaces earlier active advice with the same key. Rejection closes a pending revision and keeps the active one. Disable retires the active revision by its stored digest, even after its incidents were removed. A decided digest never reopens, and a changed draft gets a new digest that needs a new decision.
+
+Example session as the maintainer, from the protected checkout with the file above:
+
+```bash
+npx agent-orchestrator-kit learning scan --project my-project
+npx agent-orchestrator-kit learning decide approve <hook-writes-digest> --project my-project --reason "Two independent incidents agree."
+npx agent-orchestrator-kit learning decide reject <naming-digest> --project my-project --reason "Naming is a style preference."
+npx agent-orchestrator-kit learning list --project my-project
+npx agent-orchestrator-kit learning decide disable <hook-writes-digest> --project my-project --reason "Superseded by a store API change."
+```
+
+### Conflicts and acknowledgements
+
+Approval is blocked when a draft duplicates the normalized text of another pending draft, active advice or a confirmed registry entry, or when it disagrees with a pending or active rule on the same topic, role and overlapping path. The scan names each collision. Resolve duplicates and conflicts by editing or removing incidents through a reviewed change, or by rejecting or disabling the other revision. A confirmed registry entry with different advice for an overlapping path appears as `acknowledge <id>`. Approve with one `--ack <id>` per listed entry. Missing, unknown or surplus ids are refused.
+
+### Backup, rollback and recovery
+
+Back up the per-project directory with its owner and mode, for example with `tar` run by the administrator. Events are numbered JSON files written by atomic rename. Malformed, missing or out-of-order events make `list` and `decide` refuse rather than guess. To roll back, stop using the advice: disable the active revision, or stop running `learning` altogether. Removing `openspec/learning.json` stops new drafts. Never edit or delete events by hand.
+
+Decisions take an exclusive `.lock` file in the project directory. If a process crashes while holding it, later decisions report that the ledger is locked. After confirming that no decision is running, the maintainer must remove the stale `.lock` manually.
+
 ## Memory MCP — Shared State Between Sessions
 
 Each role starts a fresh session. OpenSpec artifacts remain the source of truth; Memory MCP and `openspec/changes/<name>/handoff.md` are the phase index used to resume without re-explanation.

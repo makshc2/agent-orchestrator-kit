@@ -10,7 +10,7 @@ import { describeClaudeCostEstimate } from './claude-cost-estimate.js';
 import { resolveRestoreClient, ampThreadIdFromEnv } from './session-client.js';
 import { validateProjectedSpecs } from './spec-preflight.js';
 import { collectRecoverySources } from './recovery-sources.js';
-import { readKnowledge, renderKnowledge, validKnowledgePath } from './project-knowledge.js';
+import { readKnowledge, renderKnowledge, slug, validKnowledgePath } from './project-knowledge.js';
 import { buildRecoveryBriefing } from './session-recovery.js';
 import { syncInstructionMirrors } from './instruction-mirrors.js';
 import {
@@ -5816,6 +5816,123 @@ const knowledgeCommand = new Command('knowledge')
 
 program.addCommand(knowledgeCommand);
 
+// Learning modules load only inside these handlers so other commands, Quick included, never read learning input.
+// Handlers take ledger options as a parameter for tests; the CLI passes none, so the fixed ledger root and real uid apply.
+const learningResult = (status, stdout = '', stderr = '') => ({ status, stdout, stderr });
+
+function learningProjectError(command, project) {
+  if (project === undefined) return `learning ${command} requires --project <slug>.`;
+  if (!slug(project)) return 'learning project must be a lowercase slug';
+  return null;
+}
+
+function formatLearningDraft({ draft, comparison }) {
+  const refs = draft.references.map((ref) => `${ref.source}/${ref.ref} (${ref.kind})`).join(', ');
+  const collisions = [
+    ...comparison.duplicates.map((item) => `duplicate ${item.type} ${item.digest ?? item.id}`),
+    ...comparison.conflicts.map((item) => `conflict ${item.type} ${item.digest}`),
+    ...comparison.acknowledgements.map((id) => `acknowledge ${id}`),
+  ];
+  return [
+    `${draft.digest} ${draft.role} ${draft.path} [${draft.topic}]`,
+    `  rule: ${draft.rule}`,
+    `  example: ${draft.example}`,
+    `  reason: ${draft.reason}`,
+    `  benefit: ${draft.benefit}`,
+    `  references: ${refs}`,
+    `  comparison: ${collisions.length ? collisions.join('; ') : 'none'}`,
+  ].join('\n');
+}
+
+async function learningScan({ project, json = false } = {}, { cwd = process.cwd(), ledger } = {}) {
+  if (project !== undefined && !slug(project)) return learningResult(1, '', 'learning project must be a lowercase slug');
+  const { loadLearningInputs, scanLearning } = await import('./learning.js');
+  const inputs = loadLearningInputs(cwd, CANONICAL_ROLE_TOKENS);
+  if (inputs.error) return learningResult(1, '', `Invalid learning input: ${inputs.error}`);
+  let state = { active: [], decided: [] };
+  if (project !== undefined) {
+    const { protectedState } = await import('./learning-ledger.js');
+    const result = protectedState(project, ledger);
+    if (!result.ok) return learningResult(1, '', `Learning ledger unavailable: ${result.error}`);
+    state = result;
+  }
+  const mode = project === undefined ? 'draft-only' : 'protected';
+  const drafts = scanLearning(inputs.incidents, inputs.knowledge, state);
+  if (json) return learningResult(0, JSON.stringify({ mode, drafts }, null, 2));
+  const header = mode === 'draft-only'
+    ? 'Draft-only scan: compared with pending drafts and the registry, not with ledger decisions.'
+    : `Protected scan for ${project}: compared with pending drafts, active advice and the registry.`;
+  const body = drafts.length ? drafts.map(formatLearningDraft).join('\n\n') : 'No learning drafts.';
+  return learningResult(0, `${header}\n\n${body}`);
+}
+
+async function learningList({ project, json = false } = {}, { ledger } = {}) {
+  const invalid = learningProjectError('list', project);
+  if (invalid) return learningResult(1, '', invalid);
+  const { listLedger } = await import('./learning-ledger.js');
+  const result = listLedger(project, ledger);
+  if (!result.ok) return learningResult(1, '', `Learning ledger unavailable: ${result.error}`);
+  const { history, active } = result;
+  if (json) return learningResult(0, JSON.stringify({ project, history, active }, null, 2));
+  const lines = ['History:'];
+  if (!history.length) lines.push('  none');
+  for (const event of history) {
+    const acks = event.acknowledgements.length ? ` ack ${event.acknowledgements.join(',')}` : '';
+    lines.push(`  ${event.seq} ${event.action} ${event.digest} uid ${event.uid} ${event.time}${acks} — ${event.rationale}`);
+  }
+  lines.push('Active advice:');
+  if (!active.length) lines.push('  none');
+  for (const draft of active) lines.push(`  ${draft.digest} ${draft.role} ${draft.path} — ${draft.rule}`);
+  return learningResult(0, lines.join('\n'));
+}
+
+async function learningDecide(action, digest, { project, reason, ack = [] } = {}, { cwd = process.cwd(), ledger, now } = {}) {
+  const invalid = learningProjectError('decide', project);
+  if (invalid) return learningResult(1, '', invalid);
+  const { decide } = await import('./learning-ledger.js');
+  const result = decide(action, digest, reason, ack, {
+    ...ledger, project, projectRoot: cwd, roles: CANONICAL_ROLE_TOKENS, ...(now ? { now } : {}),
+  });
+  if (!result.ok) return learningResult(1, '', `Learning decision refused: ${result.error}`);
+  return learningResult(0, `Recorded ${result.event.action} of ${result.event.digest} as event ${result.event.seq} for ${project}.`);
+}
+
+async function emitLearning(work) {
+  try {
+    const { status, stdout, stderr } = await work();
+    if (stdout) console.log(stdout);
+    if (stderr) console.error(stderr);
+    if (status) process.exitCode = status;
+  } catch {
+    console.error('Learning command failed.');
+    process.exitCode = 1;
+  }
+}
+
+const learningCommand = new Command('learning')
+  .description('Draft advice from curated incidents and record maintainer decisions');
+learningCommand
+  .command('scan')
+  .description('Group openspec/learning.json incidents into drafts (draft-only without --project)')
+  .option('--project <slug>', 'Compare with the protected ledger of this project')
+  .option('--json', 'Print JSON')
+  .action((opts) => emitLearning(() => learningScan(opts)));
+learningCommand
+  .command('list')
+  .description('Show decision history and active advice from the protected ledger')
+  .option('--project <slug>', 'Project ledger slug (required)')
+  .option('--json', 'Print JSON')
+  .action((opts) => emitLearning(() => learningList(opts)));
+learningCommand
+  .command('decide <action> <digest>')
+  .description('Record approve | reject | disable for an exact draft revision')
+  .option('--project <slug>', 'Project ledger slug (required)')
+  .option('--reason <text>', 'Decision rationale (required, 1-240 characters)')
+  .option('--ack <id>', 'Acknowledge an overlapping registry entry (repeatable)', (id, ids) => [...ids, id], [])
+  .action((action, digest, opts) => emitLearning(() => learningDecide(action, digest, opts)));
+
+program.addCommand(learningCommand);
+
 program
   .command('handoff [change-name]')
   .description('Persist or restore session handoff: write handoff.md, upsert Memory JSON, print the expanded next-thread prompt')
@@ -6327,4 +6444,7 @@ export {
   parseOpsxCommandSource,
   OPSX_SKILL_PREFIX,
   EXPLICIT_SKILL_POLICY,
+  learningScan,
+  learningList,
+  learningDecide,
 };

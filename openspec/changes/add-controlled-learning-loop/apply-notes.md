@@ -1,0 +1,11 @@
+# Apply notes
+- Quick must stay independent: do not touch templates, opsx-quick, restore, handoff, hooks, gates or the knowledge registry output. Add only a new `learning` subcommand.
+- Load bin/learning.js and bin/learning-ledger.js lazily (dynamic import) inside the learning actions; the existing knowledge import is static, do not copy that.
+- 1.1 Generalize helpers in bin/project-knowledge.js without behavior change; test/project-knowledge.test.js must pass unchanged. Check kind: fields `fingerprint` (64 hex) and `check` (slug), forbidden for other kinds.
+- 1.2/2.2 Extend bin/learning.js and bin/learning-ledger.js created by 1.1/2.1 (not new files). Group key: topic, role, path, normalized rule; count distinct source/ref pairs.
+- 2.1 Ledger root /var/lib/agent-orchestrator is fixed. Ignore env and HOME. Inject root and uid only as function parameters for tests. Validate `--project` with the slug rule before any path join.
+- 2.2 Inputs come from the current project root. Reject unknown or surplus --ack ids. Disable works by stored active digest without inputs. Closed digests never reopen.
+- 3.1 Draft-only `scan` without --project compares only peers and registry. `list` and `decide` refuse without a ledger. Prove Quick independence by comparing restore, gate-check and knowledge output with a malformed openspec/learning.json against a baseline.
+- 3.2 README: state that separate accounts are an operational prerequisite the tool cannot verify. Do not write secrets or a real ledger path with data.
+- Never write openspec/knowledge.json, evidence reports or tasks outside the change.
+- Verify: node --test test/learning.test.js test/learning-ledger.test.js test/learning-cli.test.js test/project-knowledge.test.js test/opsx-quick.test.js, then npm test and openspec validate --all --strict.

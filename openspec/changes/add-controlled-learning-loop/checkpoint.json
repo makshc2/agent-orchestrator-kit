@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "change": "add-controlled-learning-loop",
+  "seq": 3,
+  "savedAt": "2026-12-12T12:05:40.652Z",
+  "role": null,
+  "done": "3.1 CLI and 3.2 README; npm test 754/754",
+  "blocked": "",
+  "next": "archive after merge",
+  "task": "3.2",
+  "decisions": [],
+  "snapshot": {
+    "tasks": {
+      "total": 6,
+      "done": 6
+    },
+    "review": "APPROVE",
+    "head": "c82e658cd29658cab3842d73dcc1d1c999d246b5",
+    "handoffSha256": "653c98da36db41e5c3660953a2e27ecb1d2e5f83a9dd067fd58387a9457dab70"
+  },
+  "contentDigest": "f917bc3eecb2603055d24b28fadcc99d5506a4260ff6a73e7b9770892959ceed",
+  "digest": "fd63f5670975a78a7db902cb15b14af047a2db639ea9cd45b121860f74deb353"
+}

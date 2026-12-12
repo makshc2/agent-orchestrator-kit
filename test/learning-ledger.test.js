@@ -1,0 +1,234 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import * as realFs from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { CANONICAL_ROLE_TOKENS as roles } from '../bin/agent-orchestrator.js';
+import { buildDrafts } from '../bin/learning.js';
+import { LEDGER_ROOT, decide, listLedger, protectedState } from '../bin/learning-ledger.js';
+
+const UID = 4242;
+const base = {
+  source: 'add-a', ref: 'r1', kind: 'review', topic: 'hook-writes', role: 'Implementer',
+  path: 'bin/hooks', rule: 'Avoid writes in hooks.', example: 'Report reads only.', reason: 'Hooks run often.', benefit: 'No side effects.',
+};
+const pair = (extra = {}) => [{ ...base, ...extra }, { ...base, ...extra, source: 'add-b', ref: 'r2' }];
+const lesson = { id: 'hook-lesson', source: 'add-a', kind: 'lesson', status: 'confirmed', roles: ['Implementer'], paths: ['bin'], text: 'Other advice.' };
+
+// Real files in a temp dir; lstat is faked so the temp ancestors look root-owned and the project dir looks owned by `owner`.
+function fixture(t, { owner = UID, rootUid = 0, rootMode = null, overrides = {} } = {}) {
+  const tmp = mkdtempSync(join(tmpdir(), 'ledger-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const root = join(tmp, 'ledger');
+  const dir = join(root, 'demo');
+  mkdirSync(dir, { recursive: true });
+  chmodSync(dir, 0o700);
+  const workspace = join(tmp, 'workspace');
+  mkdirSync(join(workspace, 'openspec'), { recursive: true });
+  const fs = {
+    ...realFs,
+    lstatSync(path, opts) {
+      const info = realFs.lstatSync(path, opts);
+      if (!info) return info;
+      const fake = Object.create(info);
+      if (overrides[path]) return Object.assign(fake, overrides[path]);
+      if (path === dir) return Object.assign(fake, { uid: owner });
+      if (root === path || root.startsWith(path === '/' ? '/' : path + '/')) {
+        return Object.assign(fake, { uid: path === root ? rootUid : 0, mode: path === root && rootMode !== null ? rootMode : info.mode & ~0o022 });
+      }
+      return info;
+    },
+  };
+  const ledger = { root, fs, uid: UID, platform: 'linux' };
+  let clock = 0;
+  const inputs = (incidents, entries) => {
+    mkdirSync(join(workspace, 'openspec'), { recursive: true });
+    writeFileSync(join(workspace, 'openspec', 'learning.json'), JSON.stringify({ version: 1, incidents }));
+    if (entries) writeFileSync(join(workspace, 'openspec', 'knowledge.json'), JSON.stringify({ version: 1, entries }));
+  };
+  const run = (action, digest, reason = 'Reviewed.', acks = [], extra = {}) => decide(action, digest, reason, acks, {
+    project: 'demo', projectRoot: workspace, roles, now: () => new Date(Date.UTC(2026, 0, 1, 0, 0, clock++)), ...ledger, ...extra,
+  });
+  return { tmp, root, dir, fs, ledger, workspace, inputs, run, files: () => readdirSync(dir).sort() };
+}
+
+test('authorized append writes a numbered event with full draft and metadata', (t) => {
+  const f = fixture(t);
+  f.inputs(pair());
+  const [draft] = buildDrafts(pair());
+  const result = f.run('approve', draft.digest, 'Looks right.');
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(f.files(), ['000001.json']);
+  const event = JSON.parse(readFileSync(join(f.dir, '000001.json'), 'utf8'));
+  assert.deepEqual(event, {
+    seq: 1, action: 'approve', digest: draft.digest, draft, uid: UID, time: '2026-01-01T00:00:00.000Z', rationale: 'Looks right.', acknowledgements: [],
+  });
+  assert.deepEqual(protectedState('demo', f.ledger), { ok: true, active: [draft], decided: [draft.digest] });
+});
+
+test('rejects unsafe slugs, platforms, accounts, ownership and permissions', (t) => {
+  const f = fixture(t);
+  for (const project of ['../x', 'Demo', 'a/b', '', '..']) {
+    assert.deepEqual(listLedger(project, f.ledger), { ok: false, error: 'learning project must be a lowercase slug' });
+  }
+  assert.match(listLedger('demo', { ...f.ledger, platform: 'win32' }).error, /unsupported/);
+  assert.match(listLedger('demo', { ...f.ledger, uid: 0 }).error, /non-root/);
+  assert.match(listLedger('demo', { ...f.ledger, uid: UID + 1 }).error, /not owned by this account/);
+  assert.match(listLedger('other', f.ledger).error, /not provisioned/);
+  assert.match(listLedger('demo', fixture(t, { rootUid: 1000 }).ledger).error, /not owned by root/);
+  assert.match(listLedger('demo', fixture(t, { rootMode: 0o40777 }).ledger).error, /writable by group or others/);
+  const loose = fixture(t);
+  chmodSync(loose.dir, 0o750);
+  assert.match(listLedger('demo', loose.ledger).error, /mode 0700/);
+  const linked = fixture(t);
+  rmSync(linked.dir, { recursive: true });
+  mkdirSync(join(linked.tmp, 'elsewhere'), { mode: 0o700 });
+  symlinkSync(join(linked.tmp, 'elsewhere'), linked.dir);
+  assert.match(listLedger('demo', linked.ledger).error, /not a directory/);
+});
+
+test('forged workspace ledgers and HOME overrides confer no authority', (t) => {
+  const f = fixture(t);
+  const forged = { seq: 1, action: 'approve', digest: 'a'.repeat(64), draft: {}, uid: UID, time: 'x', rationale: 'x', acknowledgements: [] };
+  mkdirSync(join(f.workspace, 'demo'), { mode: 0o700 });
+  writeFileSync(join(f.workspace, 'demo', '000001.json'), JSON.stringify(forged));
+  const saved = { HOME: process.env.HOME, AGENT_ORCHESTRATOR_LEDGER: process.env.AGENT_ORCHESTRATOR_LEDGER };
+  process.env.HOME = f.workspace;
+  process.env.AGENT_ORCHESTRATOR_LEDGER = f.workspace;
+  try {
+    assert.equal(LEDGER_ROOT, '/var/lib/agent-orchestrator');
+    const { root, ...rest } = f.ledger;
+    const fallback = listLedger('demo', rest);
+    if (fallback.ok) assert.ok(!fallback.history.some((event) => event.digest === forged.digest));
+    assert.equal(listLedger('demo', { ...f.ledger, root: f.workspace }).ok, false);
+    assert.deepEqual(listLedger('demo', f.ledger), { ok: true, history: [], active: [], decided: [] });
+  } finally {
+    for (const [key, value] of Object.entries(saved)) value === undefined ? delete process.env[key] : (process.env[key] = value);
+  }
+});
+
+test('lock contention refuses without writing and releases the lock afterwards', (t) => {
+  const f = fixture(t);
+  f.inputs(pair());
+  const [draft] = buildDrafts(pair());
+  writeFileSync(join(f.dir, '.lock'), '');
+  assert.deepEqual(f.run('approve', draft.digest), { ok: false, error: 'learning ledger is locked by another decision' });
+  assert.deepEqual(f.files(), ['.lock']);
+  rmSync(join(f.dir, '.lock'));
+  assert.equal(f.run('approve', draft.digest).ok, true);
+  assert.deepEqual(f.files(), ['000001.json']);
+});
+
+test('corrupted, discontinuous or inconsistent history is refused', (t) => {
+  const [draft] = buildDrafts(pair());
+  const good = { seq: 1, action: 'approve', digest: draft.digest, draft, uid: UID, time: '2026-01-01T00:00:00.000Z', rationale: 'Ok.', acknowledgements: [] };
+  const cases = [
+    [{ '000001.json': '{not json' }, /event 1 is malformed/],
+    [{ '000002.json': JSON.stringify({ ...good, seq: 2 }) }, /discontinuous/],
+    [{ '000001.json': JSON.stringify({ ...good, draft: { ...draft, rule: 'Tampered.' } }) }, /event 1 is malformed/],
+    [{ '000001.json': JSON.stringify({ ...good, extra: 1 }) }, /event 1 is malformed/],
+    [{ '000001.json': JSON.stringify(good), '000002.json': JSON.stringify({ ...good, seq: 2 }) }, /inconsistent/],
+    [{ '000001.json': JSON.stringify({ ...good, action: 'disable' }) }, /inconsistent/],
+    [{ 'notes.txt': 'x' }, /unexpected entry/],
+  ];
+  for (const [files, error] of cases) {
+    const f = fixture(t);
+    f.inputs(pair());
+    for (const [name, body] of Object.entries(files)) writeFileSync(join(f.dir, name), body);
+    assert.match(listLedger('demo', f.ledger).error, error);
+    const before = f.files();
+    assert.match(f.run('reject', draft.digest).error, error);
+    assert.deepEqual(f.files(), before);
+  }
+});
+
+test('stale digests and replays are refused', (t) => {
+  const f = fixture(t);
+  f.inputs(pair());
+  const [draft] = buildDrafts(pair());
+  assert.match(f.run('approve', 'b'.repeat(64)).error, /does not match a current pending draft/);
+  assert.equal(f.run('approve', draft.digest).ok, true);
+  assert.match(f.run('approve', draft.digest).error, /already decided/);
+  assert.match(f.run('reject', draft.digest).error, /already decided/);
+  f.inputs(pair({ example: 'Changed example.' }));
+  assert.match(f.run('approve', 'c'.repeat(64)).error, /does not match/);
+  assert.match(f.run('approve', 'xyz').error, /64 lowercase hex/);
+  assert.match(f.run('approve', draft.digest, ' ').error, /safe reason/);
+  assert.match(f.run('launch', draft.digest).error, /approve, reject or disable/);
+  assert.deepEqual(f.files(), ['000001.json']);
+});
+
+test('reject one conflicting draft, then approve its peer', (t) => {
+  const f = fixture(t);
+  const incidents = [...pair(), ...pair({ rule: 'Allow writes in hooks.', ref: 'r3' }).map((item, i) => ({ ...item, ref: `r${3 + i}` }))];
+  f.inputs(incidents);
+  const [a, b] = buildDrafts(incidents);
+  assert.match(f.run('approve', a.digest).error, /duplicates or conflicts/);
+  assert.match(f.run('reject', b.digest, 'No.', ['hook-lesson']).error, /not required/);
+  assert.equal(f.run('reject', b.digest, 'Wrong direction.').ok, true);
+  assert.equal(f.run('approve', a.digest).ok, true);
+  const listed = listLedger('demo', f.ledger);
+  assert.deepEqual(listed.history.map((e) => [e.action, e.digest]), [['reject', b.digest], ['approve', a.digest]]);
+  assert.deepEqual(listed.active, [a]);
+});
+
+test('approval rechecks the registry for duplicates and acknowledgements', (t) => {
+  const f = fixture(t);
+  const [draft] = buildDrafts(pair());
+  f.inputs(pair(), [{ ...lesson, text: 'Avoid  writes in HOOKS.' }]);
+  assert.match(f.run('approve', draft.digest).error, /duplicates or conflicts/);
+  f.inputs(pair(), [lesson, { ...lesson, id: 'old-lesson', status: 'stale' }]);
+  assert.match(f.run('approve', draft.digest).error, /requires acknowledgement/);
+  assert.match(f.run('approve', draft.digest, 'Ok.', ['hook-lesson', 'old-lesson']).error, /not required/);
+  assert.match(f.run('approve', draft.digest, 'Ok.', ['unknown-id']).error, /not required/);
+  writeFileSync(join(f.workspace, 'openspec', 'knowledge.json'), '{broken');
+  assert.match(f.run('approve', draft.digest, 'Ok.', ['hook-lesson']).error, /registry is invalid/);
+  f.inputs(pair(), [lesson]);
+  const result = f.run('approve', draft.digest, 'Ok.', ['hook-lesson']);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.event.acknowledgements, ['hook-lesson']);
+  assert.deepEqual(f.files(), ['000001.json']);
+});
+
+test('a new revision replaces the active advice of the same key', (t) => {
+  const f = fixture(t);
+  f.inputs(pair());
+  const [v1] = buildDrafts(pair());
+  assert.equal(f.run('approve', v1.digest).ok, true);
+  f.inputs(pair({ example: 'Second example.' }));
+  const [v2] = buildDrafts(pair({ example: 'Second example.' }));
+  assert.equal(v2.key, v1.key);
+  assert.equal(f.run('approve', v2.digest).ok, true);
+  const listed = listLedger('demo', f.ledger);
+  assert.deepEqual(listed.active, [v2]);
+  assert.deepEqual(listed.history.map((e) => e.draft), [v1, v2]);
+  assert.match(f.run('disable', v1.digest).error, /not active/);
+});
+
+test('revision lifecycle: approve v1, reject v2, disable v1 after removing inputs, full ordered history', (t) => {
+  const f = fixture(t);
+  f.inputs(pair());
+  const [v1] = buildDrafts(pair());
+  assert.equal(f.run('approve', v1.digest, 'First.').ok, true);
+  f.inputs(pair({ example: 'Second example.' }));
+  const [v2] = buildDrafts(pair({ example: 'Second example.' }));
+  assert.equal(f.run('reject', v2.digest, 'Worse.').ok, true);
+  assert.deepEqual(listLedger('demo', f.ledger).active, [v1]);
+  rmSync(join(f.workspace, 'openspec'), { recursive: true });
+  assert.match(f.run('disable', v1.digest, 'Retired.', ['hook-lesson']).error, /not required/);
+  assert.equal(f.run('disable', v1.digest, 'Retired.').ok, true);
+  assert.match(f.run('disable', v1.digest, 'Again.').error, /not active/);
+  f.inputs(pair());
+  assert.match(f.run('approve', v1.digest).error, /already decided/);
+  const listed = listLedger('demo', f.ledger);
+  assert.equal(listed.ok, true);
+  assert.deepEqual(listed.active, []);
+  assert.deepEqual(listed.decided, [v1.digest, v2.digest].sort());
+  assert.deepEqual(listed.history.map((e) => [e.seq, e.action, e.digest, e.rationale, e.time]), [
+    [1, 'approve', v1.digest, 'First.', '2026-01-01T00:00:00.000Z'],
+    [2, 'reject', v2.digest, 'Worse.', '2026-01-01T00:00:01.000Z'],
+    [3, 'disable', v1.digest, 'Retired.', '2026-01-01T00:00:02.000Z'],
+  ]);
+  assert.deepEqual(f.files(), ['000001.json', '000002.json', '000003.json']);
+});
