@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -232,6 +233,46 @@ test('verification waits for a formatter lease and a concurrent write is not reu
     const raced = await verify(dir, ids);
     assert.equal(raced.record.unstable, true);
     assert.equal(raced.record.reusable, false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('PR evidence pilot: real verification, Quick reuse, dirty edits and failure', async () => {
+  const cli = fileURLToPath(new URL('../bin/agent-orchestrator.js', import.meta.url));
+  const { dir, ids } = await makeProject(yaml({ command: 'node probe.cjs', options }));
+  async function report(expected) {
+    const { stdout } = await execFileAsync(process.execPath,
+      [cli, 'hooks', 'report', '--change', 'demo-change', '--json'], { cwd: dir });
+    const snapshot = JSON.parse(stdout);
+    assert.deepEqual(snapshot.checks.map(check => check.status), [expected]);
+    return snapshot;
+  }
+  try {
+    const source = join(dir, 'src', 'a.js');
+    const runs = join(dir, 'runs.txt');
+    await writeFile(join(dir, 'probe.cjs'), [
+      "require('node:fs').appendFileSync('runs.txt', '1');",
+      "require('node:assert/strict').equal(require('./src/a.js'), 'Email required');",
+    ].join('\n'));
+    await report('UNAVAILABLE');
+    assert.equal(existsSync(runs), false);
+
+    await writeFile(source, "module.exports = 'Email required';\n");
+    await verify(dir, ids);
+    await report('PASS');
+    await writeFile(join(dir, 'openspec/changes/demo-change/handoff.md'),
+      '## Done\n- quality: quick review=not-required build=SKIPPED lint=SKIPPED tests=PASS scope=full\n');
+    assert.equal((await report('PASS')).session.mode, 'quick');
+    assert.equal((await verify(dir, ids)).reused, true);
+    assert.equal(await readFile(runs, 'utf8'), '1');
+
+    await writeFile(source, "module.exports = 'Wrong message';\n");
+    await report('STALE');
+    assert.equal(await readFile(runs, 'utf8'), '1');
+    await verify(dir, ids);
+    await report('FAIL');
+    assert.equal(await readFile(runs, 'utf8'), '11');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
