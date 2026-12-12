@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { CANONICAL_ROLE_TOKENS as roles } from '../bin/agent-orchestrator.js';
 import { buildDrafts } from '../bin/learning.js';
 import { LEDGER_ROOT, decide, listLedger, protectedState } from '../bin/learning-ledger.js';
+import { readProjection } from '../bin/rule-projection.js';
 
 const UID = 4242;
 const base = {
@@ -18,13 +19,15 @@ const pair = (extra = {}) => [{ ...base, ...extra }, { ...base, ...extra, source
 const lesson = { id: 'hook-lesson', source: 'add-a', kind: 'lesson', status: 'confirmed', roles: ['Implementer'], paths: ['bin'], text: 'Other advice.' };
 
 // Real files in a temp dir; lstat is faked so the temp ancestors look root-owned and the project dir looks owned by `owner`.
-function fixture(t, { owner = UID, rootUid = 0, rootMode = null, overrides = {} } = {}) {
+function fixture(t, { owner = UID, rootUid = 0, rootMode = null, overrides = {}, hooks = {} } = {}) {
   const tmp = mkdtempSync(join(tmpdir(), 'ledger-'));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
   const root = join(tmp, 'ledger');
   const dir = join(root, 'demo');
   mkdirSync(dir, { recursive: true });
   chmodSync(dir, 0o700);
+  const rulesRoot = join(tmp, 'rules');
+  const rulesDir = join(rulesRoot, 'demo');
   const workspace = join(tmp, 'workspace');
   mkdirSync(join(workspace, 'openspec'), { recursive: true });
   const fs = {
@@ -35,13 +38,16 @@ function fixture(t, { owner = UID, rootUid = 0, rootMode = null, overrides = {} 
       const fake = Object.create(info);
       if (overrides[path]) return Object.assign(fake, overrides[path]);
       if (path === dir) return Object.assign(fake, { uid: owner });
+      if (path === rulesDir || path.startsWith(rulesDir + '/')) return Object.assign(fake, { uid: owner });
+      if (path === rulesRoot) return Object.assign(fake, { uid: 0, mode: info.mode & ~0o022 });
       if (root === path || root.startsWith(path === '/' ? '/' : path + '/')) {
         return Object.assign(fake, { uid: path === root ? rootUid : 0, mode: path === root && rootMode !== null ? rootMode : info.mode & ~0o022 });
       }
       return info;
     },
+    ...hooks,
   };
-  const ledger = { root, fs, uid: UID, platform: 'linux' };
+  const ledger = { root, rulesRoot, fs, uid: UID, platform: 'linux' };
   let clock = 0;
   const inputs = (incidents, entries) => {
     mkdirSync(join(workspace, 'openspec'), { recursive: true });
@@ -51,7 +57,14 @@ function fixture(t, { owner = UID, rootUid = 0, rootMode = null, overrides = {} 
   const run = (action, digest, reason = 'Reviewed.', acks = [], extra = {}) => decide(action, digest, reason, acks, {
     project: 'demo', projectRoot: workspace, roles, now: () => new Date(Date.UTC(2026, 0, 1, 0, 0, clock++)), ...ledger, ...extra,
   });
-  return { tmp, root, dir, fs, ledger, workspace, inputs, run, files: () => readdirSync(dir).sort() };
+  const putRules = (bindings, mode = 0o755) => {
+    mkdirSync(rulesDir, { recursive: true });
+    chmodSync(rulesDir, mode);
+    writeFileSync(join(rulesDir, 'rules.json'), JSON.stringify({ version: 1, project: 'demo', bindings }));
+    chmodSync(join(rulesDir, 'rules.json'), 0o644);
+  };
+  const rules = () => readProjection('demo', { root: rulesRoot, fs });
+  return { tmp, root, dir, rulesDir, fs, ledger, workspace, inputs, run, putRules, rules, files: () => readdirSync(dir).sort() };
 }
 
 test('authorized append writes a numbered event with full draft and metadata', (t) => {
@@ -279,4 +292,80 @@ test('revision lifecycle: approve v1, reject v2, disable v1 after removing input
     [3, 'disable', v1.digest, 'Retired.', '2026-01-01T00:00:02.000Z'],
   ]);
   assert.deepEqual(f.files(), ['000001.json', '000002.json', '000003.json']);
+});
+
+const binding = (digest, extra = {}) => ({ digest, path: 'bin/hooks', check: 'trailing-space-v1', mode: 'enforce', files: 1, findings: 1, ...extra });
+const PEER = binding('e'.repeat(64), { path: 'lib', check: 'private-import-v1', mode: 'observe' });
+
+test('disable retires its rule binding first and preserves peers; absent projection is fine', (t) => {
+  const f = fixture(t);
+  f.inputs(pair());
+  const [draft] = buildDrafts(pair());
+  assert.equal(f.run('approve', draft.digest).ok, true);
+  f.putRules([binding(draft.digest), PEER]);
+  assert.equal(f.run('disable', draft.digest).ok, true);
+  assert.deepEqual(f.rules().projection.bindings, [PEER]);
+  const g = fixture(t);
+  g.inputs(pair());
+  assert.equal(g.run('approve', draft.digest).ok, true);
+  assert.equal(g.run('disable', draft.digest).ok, true);
+  assert.deepEqual(g.rules(), { ok: true, absent: true });
+});
+
+test('same-key replacement retires the predecessor binding; other approvals leave bindings alone', (t) => {
+  const f = fixture(t);
+  f.inputs(pair());
+  const [v1] = buildDrafts(pair());
+  f.putRules([PEER]);
+  assert.equal(f.run('approve', v1.digest).ok, true);
+  assert.deepEqual(f.rules().projection.bindings, [PEER]);
+  f.putRules([binding(v1.digest), PEER]);
+  f.inputs(pair({ example: 'Second example.' }));
+  const [v2] = buildDrafts(pair({ example: 'Second example.' }));
+  assert.equal(f.run('reject', v2.digest).ok, true);
+  assert.deepEqual(f.rules().projection.bindings, [binding(v1.digest), PEER]);
+  f.inputs(pair({ example: 'Third example.' }));
+  const [v3] = buildDrafts(pair({ example: 'Third example.' }));
+  assert.equal(f.run('approve', v3.digest).ok, true);
+  assert.deepEqual(f.rules().projection.bindings, [PEER]);
+  assert.deepEqual(listLedger('demo', f.ledger).active, [v3]);
+});
+
+test('unsafe projection or failed retirement aborts disable and replacement without a decision', (t) => {
+  const f = fixture(t);
+  f.inputs(pair());
+  const [v1] = buildDrafts(pair());
+  assert.equal(f.run('approve', v1.digest).ok, true);
+  f.putRules([binding(v1.digest)], 0o775);
+  assert.match(f.run('disable', v1.digest).error, /rule binding retirement failed: .*mode 0755/);
+  f.inputs(pair({ example: 'Second example.' }));
+  const [v2] = buildDrafts(pair({ example: 'Second example.' }));
+  assert.match(f.run('approve', v2.digest).error, /rule binding retirement failed/);
+  assert.deepEqual(f.files(), ['000001.json']);
+  assert.deepEqual(listLedger('demo', f.ledger).active, [v1]);
+
+  const g = fixture(t, { hooks: { renameSync: (from, to) => { if (to.endsWith('rules.json')) throw new Error('boom'); return realFs.renameSync(from, to); } } });
+  g.inputs(pair());
+  assert.equal(g.run('approve', v1.digest).ok, true);
+  g.putRules([binding(v1.digest), PEER]);
+  assert.match(g.run('disable', v1.digest).error, /rule binding retirement failed: rule projection write failed/);
+  assert.deepEqual(g.files(), ['000001.json']);
+  assert.deepEqual(g.rules().projection.bindings, [binding(v1.digest), PEER]);
+  assert.deepEqual(listLedger('demo', g.ledger).active, [v1]);
+});
+
+test('a failed ledger write after retirement leaves prior advice active and unbound', (t) => {
+  let failLedger = false;
+  const f = fixture(t, { hooks: { renameSync: (from, to) => { if (failLedger && to.endsWith('.json') && !to.endsWith('rules.json')) throw new Error('boom'); return realFs.renameSync(from, to); } } });
+  f.inputs(pair());
+  const [v1] = buildDrafts(pair());
+  assert.equal(f.run('approve', v1.digest).ok, true);
+  f.putRules([binding(v1.digest), PEER]);
+  failLedger = true;
+  assert.match(f.run('disable', v1.digest).error, /learning ledger write failed/);
+  assert.deepEqual(f.rules().projection.bindings, [PEER]);
+  assert.deepEqual(listLedger('demo', f.ledger).active, [v1]);
+  assert.deepEqual(f.files(), ['000001.json']);
+  failLedger = false;
+  assert.equal(f.run('disable', v1.digest).ok, true);
 });

@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "change": "add-rule-enforcement",
+  "seq": 2,
+  "savedAt": "2026-12-12T12:52:15.018Z",
+  "role": null,
+  "done": "7/7, npm test 810/810, validate 30/30",
+  "blocked": "",
+  "next": "archive after merge",
+  "task": "3.3",
+  "decisions": [],
+  "snapshot": {
+    "tasks": {
+      "total": 7,
+      "done": 7
+    },
+    "review": "APPROVE",
+    "head": "e923e3ac061e6f4ef228e538725cf911a8e9a9b8",
+    "handoffSha256": "986e403ea39997415cc609c31dc9f02f5a89a1a23623dae016c6b5bf21f7ce69"
+  },
+  "contentDigest": "a6b3377e67a5285fb0e9578734b710c65610153d9e24faffaea381fe1c3948b2",
+  "digest": "f16609cf248624f1c113d7140476043f62bb1a986408dc8c19d3bb0587fb729c"
+}

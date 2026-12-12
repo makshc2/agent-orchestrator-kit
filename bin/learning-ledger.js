@@ -2,6 +2,7 @@ import * as nodeFs from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { loadLearningInputs, scanLearning, validDraft } from './learning.js';
 import { closed, safeText, slug } from './project-knowledge.js';
+import { PROJECTION_ROOT, retireBinding } from './rule-projection.js';
 
 // Fixed on purpose: environment variables and HOME never select the ledger. Tests inject `root` as a parameter.
 export const LEDGER_ROOT = '/var/lib/agent-orchestrator';
@@ -17,8 +18,14 @@ const TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 class LedgerError extends Error {}
 const fail = (message) => { throw new LedgerError(message); };
 
-function options({ root = LEDGER_ROOT, uid = process.getuid?.(), platform = process.platform, fs = nodeFs } = {}) {
-  return { root, uid, platform, fs };
+function options({ root = LEDGER_ROOT, rulesRoot = PROJECTION_ROOT, uid = process.getuid?.(), platform = process.platform, fs = nodeFs } = {}) {
+  return { root, rulesRoot, uid, platform, fs };
+}
+
+// Retirement precedes the decision record; if the record then fails, the advice stays active but unbound.
+function retire(project, digest, o) {
+  const result = retireBinding(project, digest, { root: o.rulesRoot, fs: o.fs, uid: o.uid });
+  if (!result.ok) fail(`rule binding retirement failed: ${result.error}`);
 }
 
 function stat(fs, path) {
@@ -217,6 +224,11 @@ export function decide(action, digest, reason, acks = [], { project, projectRoot
         if (acks.some((id) => !required.includes(id))) fail('learning acknowledgements include ids that are not required');
         if (required.some((id) => !acks.includes(id))) fail('learning approval requires acknowledgement of overlapping registry entries');
       }
+      if (action === 'disable') retire(project, digest, o);
+      if (action === 'approve') {
+        const predecessor = state.active.find((item) => item.key === draft.key);
+        if (predecessor) retire(project, predecessor.digest, o);
+      }
       const event = {
         seq: state.history.length + 1,
         action,
@@ -229,6 +241,20 @@ export function decide(action, digest, reason, acks = [], { project, projectRoot
       };
       append(o.fs, dir, event);
       return { event };
+    });
+  });
+}
+
+// Runs work({ active, decided, uid }) under the authorized project lock. Used by rule decisions.
+export function withProtectedState(project, opts, work) {
+  return guard(() => {
+    const o = options(opts);
+    const dir = authorize(project, o);
+    return withLock(o.fs, dir, () => {
+      const { active, decided } = readHistory(o.fs, dir);
+      const result = work({ active, decided, uid: o.uid });
+      if (result && result.ok === false) fail(result.error);
+      return result ?? {};
     });
   });
 }

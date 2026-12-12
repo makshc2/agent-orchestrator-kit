@@ -1030,6 +1030,84 @@ Back up the per-project directory with its owner and mode, for example with `tar
 
 Decisions take an exclusive `.lock` file in the project directory. If a process crashes while holding it, later decisions report that the ledger is locked. After confirming that no decision is running, the maintainer must remove the stale `.lock` manually.
 
+## Optional rule enforcement
+
+Learning advice stays advisory. The `rules` command lets a maintainer bind one active advice revision to a registered, versioned check, measure it, and only then opt into blocking. Bindings are explicit: nothing binds, promotes or blocks automatically, and untrusted text in `openspec/learning.json` cannot activate a check. A check applies to every edit under the approved path from the draft scope, whoever makes it.
+
+### Checks
+
+| Check | Scope | Finds |
+|-------|-------|-------|
+| `trailing-space-v1` | Line | ASCII space or tab at the end of an added text line (CR of CRLF ignored). |
+| `private-import-v1` | File, `.js` only | A new static specifier with a path segment named `private`: `import ... from '...'`, side-effect `import '...'` and `export ... from '...'`. `require` and dynamic `import()` are not checked. Whole files are compared, so moving an existing import is harmless. |
+
+Only new findings count, so old violations survive unrelated edits. Architecture coverage is file-only: factory plan section 4 is delivered here only as the file-scoped `private-import-v1` check. Dependent-module and project-wide analysis are deferred. A broader check needs a new versioned id and a new observation.
+
+### Projection and trust
+
+The ledger stays private. Readers see only a small projection that the maintainer CLI publishes:
+
+```bash
+sudo install -d -o root -g root -m 0755 /var/lib/agent-orchestrator-rules
+sudo install -d -o maintainer -g maintainer -m 0755 /var/lib/agent-orchestrator-rules/my-project
+```
+
+Every ancestor must be owned by root and not writable by group or others. The project directory is owned by the same non-root maintainer account that owns the learning ledger, mode `0755`. `rules.json` inside it is a regular single-link file owned by that account, mode `0644`, at most 64 KiB. It lists bindings (digest, approved path, check id, mode, initial counts) and reveals paths and counts to every reader, so provision it only for suitable projects. The same [authority boundary](#authority-boundary) applies: separate accounts, a trusted separately installed CLI, and `rules observe`/`rules enforce` only from a trusted maintainer clone.
+
+### Commands
+
+```bash
+npx agent-orchestrator-kit rules observe <digest> --check <id> --base <sha> --project <slug>
+npx agent-orchestrator-kit rules enforce <digest> --check <id> --project <slug>
+npx agent-orchestrator-kit rules check (--staged | --base <sha>) [--json] --project <slug>
+```
+
+- `observe` requires active advice, samples every in-scope file between the full base commit and `HEAD`, prints the counts and publishes the binding in observe mode. One binding per digest; rebinding is refused.
+- `enforce` promotes that exact observed digest and check while the advice is still active.
+- `check` reads the projection fresh and reports per digest, check and mode: eligible files, new findings and an outcome. `--staged` compares `HEAD` to the index; `--base` compares a full commit to `HEAD`.
+- Refused mutations exit 1; a malformed slug, option-like values or bad arguments are usage errors with exit 2.
+
+| Outcome | Meaning | Exit |
+|---------|---------|------|
+| `blocked` | Confirmed finding of an enforced binding | 1 |
+| `observed` | Finding of an observed binding | 0 |
+| `unavailable` | Gap: absent, unsafe or invalid projection, bad check arguments, missing or zero base, Git limits or read failures | 0 |
+| `clean` | Eligible files, no findings | 0 |
+| `skipped` | No bindings or no eligible files | 0 |
+
+Outcomes take that priority per binding and overall. Gaps stay visible with a reason code even when a finding blocks. Only `blocked` exits 1.
+
+Example in a trusted maintainer clone, after `learning decide approve`, where the commits after `<full-sha>` add an `import` from a `private` path under the approved path:
+
+```bash
+npx agent-orchestrator-kit rules observe <digest> --check private-import-v1 --base <full-sha> --project my-project
+npx agent-orchestrator-kit rules check --base <full-sha> --project my-project      # observed, exit 0
+npx agent-orchestrator-kit rules enforce <digest> --check private-import-v1 --project my-project
+npx agent-orchestrator-kit rules check --base <full-sha> --project my-project      # blocked, exit 1
+npx agent-orchestrator-kit learning decide disable <digest> --project my-project --reason "Rule retired."
+npx agent-orchestrator-kit rules check --base <full-sha> --project my-project      # skipped, exit 0
+```
+
+Disabling goes through `learning decide disable`, which retires the binding before the ledger event. If the ledger write fails after removal, the advice is left unbound; observe again to recover.
+
+### Git hook and CI
+
+Hook: sync the managed `scripts/pre-commit-gate-check.sh` with `npx agent-orchestrator-kit update`, then set `AOK_RULE_PROJECT=my-project` in the committing environment. After a successful staged review the hook runs `rules check --staged --project "$AOK_RULE_PROJECT"` and forwards its output and exit code. Without the variable nothing changes.
+
+CI exists only in this kit repository's own `.github/workflows/agent-verify.yml`; the consumer template installed by `init` is unchanged. Its `rules` job runs after a successful `verify` when the repository variable `vars.AOK_RULE_PROJECT` is set, on `[self-hosted, linux, aok-rules]`, with `contents: read` and the PR base or push `before` SHA. Before setting the variable:
+
+- Provision isolated, disposable self-hosted Linux VMs labeled `aok-rules`, without secrets, ledger access or elevated privileges.
+- Before registering each VM, read-only bind mount only the live project directory at `/var/lib/agent-orchestrator-rules/<slug>`, preserving numeric owner ids.
+- Enable it only for trusted PR sources or private repositories: the job runs PR code (`npm ci --ignore-scripts`, then the checkout CLI) on the runner.
+
+Without an `aok-rules` runner the job stays queued and does not affect `verify`. An absent mount reports `unavailable` with exit 0.
+
+### Limits and rollback
+
+- CI is advisory against a PR that edits the checkout CLI, since it runs the evaluator from that checkout.
+- Local commits can bypass the hook with `git commit --no-verify`. Offline or copied projections can go stale and are unsupported.
+- To roll back, disable the advice through `learning`, then unset `AOK_RULE_PROJECT` and `vars.AOK_RULE_PROJECT`. Retire all bindings before downgrading the kit that writes the ledger.
+
 ## Memory MCP — Shared State Between Sessions
 
 Each role starts a fresh session. OpenSpec artifacts remain the source of truth; Memory MCP and `openspec/changes/<name>/handoff.md` are the phase index used to resume without re-explanation.

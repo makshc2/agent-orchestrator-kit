@@ -5931,6 +5931,46 @@ learningCommand
 
 program.addCommand(learningCommand);
 
+// Rule modules load only for `rules`; `rules check` itself never loads the learning ledger.
+async function emitRules(handler, ...args) {
+  try {
+    const rules = await import('./rules.js');
+    const { status, stdout, stderr } = await rules[handler](...args);
+    if (stdout) console.log(stdout);
+    if (stderr) console.error(stderr);
+    if (status) process.exitCode = status;
+  } catch {
+    console.error('Rules command failed.');
+    process.exitCode = 2;
+  }
+}
+
+const rulesCommand = new Command('rules')
+  .description('Observe, enforce and check registered rule bindings for approved learning advice');
+rulesCommand
+  .command('observe <digest>')
+  .description('Bind active advice to a registered check in observe mode from a complete sample (maintainer clone)')
+  .option('--project <slug>', 'Project slug (required)')
+  .option('--check <id>', 'Registered check id (required)')
+  .option('--base <sha>', 'Full base commit SHA to sample against HEAD (required)')
+  .action((digest, opts) => emitRules('rulesObserve', digest, opts));
+rulesCommand
+  .command('enforce <digest>')
+  .description('Promote an observed binding with this exact check id to enforce')
+  .option('--project <slug>', 'Project slug (required)')
+  .option('--check <id>', 'Registered check id (required)')
+  .action((digest, opts) => emitRules('rulesEnforce', digest, opts));
+rulesCommand
+  .command('check')
+  .description('Evaluate bound checks on staged changes or base..HEAD (exit 1 only for enforced findings)')
+  .option('--project <slug>', 'Project slug (required)')
+  .option('--staged', 'Compare HEAD to the index')
+  .option('--base <sha>', 'Compare a full base commit SHA to HEAD')
+  .option('--json', 'Print JSON')
+  .action((opts) => emitRules('rulesCheck', opts));
+
+program.addCommand(rulesCommand);
+
 program
   .command('handoff [change-name]')
   .description('Persist or restore session handoff: write handoff.md, upsert Memory JSON, print the expanded next-thread prompt')
