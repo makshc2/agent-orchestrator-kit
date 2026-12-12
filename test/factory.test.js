@@ -41,6 +41,42 @@ test('start preserves matching state across task ticks', t => {
   assert.deepEqual(start(), initial);
 });
 
+test('bind first tab task', t => {
+  const { cwd, start, put } = fixture(t);
+  put('tasks', '- [ ] 1.1\tfirst\n- [ ] 1.2 second');
+  start();
+  const bindings = [];
+  factory(['verify', 'demo'], cwd, (command, step, ...args) => {
+    if (command === 'hooks' && step === 'bind') bindings.push(args.slice(-2));
+    return { status: 0, stdout: JSON.stringify({ checks: [{ status: 'PASS', scope: 'full' }] }) };
+  });
+  assert.deepEqual(bindings, [['--task', '1.1']]);
+});
+
+test('tab tick stability', t => {
+  const { start, put } = fixture(t);
+  const tasks = '- [ ] 1.1\tfirst\n- [ ] 1.2 second';
+  put('tasks', tasks);
+  const initial = start();
+  for (const tick of ['x', 'X']) {
+    put('tasks', tasks.replace('[ ]', `[${tick}]`));
+    assert.deepEqual(start(), initial);
+  }
+});
+
+test('tab wording drift', t => {
+  const { cwd, start, put } = fixture(t);
+  put('tasks', '- [ ] 1.1\tfirst');
+  start();
+  for (const edit of ['- [ ] 1.1\tchanged', '- [ ] 1.1 first']) {
+    put('tasks', edit);
+    assert.throws(() => factory(['verify', 'demo'], cwd, command => {
+      assert.equal(command, 'gate-check');
+      return { status: 0 };
+    }), /Matching reviewed start required/);
+  }
+});
+
 test('verify rejects missing start, changed plans and invalid counts before hooks', t => {
   const { cwd, start, put } = fixture(t);
   const verify = (...args) => factory(['verify', 'demo', ...args], cwd, command => {

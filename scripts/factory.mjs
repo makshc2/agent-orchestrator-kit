@@ -32,8 +32,8 @@ function readPlan(dir) {
       if (lines.length !== 1 || lines[0].verdict !== 'APPROVE') throw Error('APPROVE required');
     }
     if (file === 'tasks.md') {
-      task = text.match(/^- \[ \] (\d+\.\d+) /m)?.[1];
-      text = text.replace(/^- \[[xX]\] (?=\d+\.\d+ )/gm, '- [ ] ');
+      task = text.match(/^- \[ \] (\d+\.\d+)[ \t]/m)?.[1];
+      text = text.replace(/^- \[[xX]\] (?=\d+\.\d+[ \t])/gm, '- [ ] ');
     }
     hash.update(JSON.stringify([file, text]));
   }
