@@ -880,6 +880,42 @@ npx agent-orchestrator-kit figma-setup
 ./scripts/sync-local-agent-skills.sh
 ```
 
+## Optional project knowledge
+
+To share a lesson across changes, add `openspec/knowledge.json` at the project root and review the diff in Git. The kit ships without this file.
+
+```json
+{
+  "version": 1,
+  "entries": [
+    {
+      "id": "read-only-reports",
+      "source": "add-pr-evidence-report",
+      "kind": "lesson",
+      "status": "confirmed",
+      "roles": ["Implementer"],
+      "paths": ["bin/hooks"],
+      "text": "Keep report readers read-only. Avoid store recovery writes when displaying evidence."
+    }
+  ]
+}
+```
+
+Run these from the project root, even without an active change. The first prints one advisory lesson. The second succeeds with empty output.
+
+```bash
+npx agent-orchestrator-kit knowledge --role Implementer --path bin/hooks/report.js
+npx agent-orchestrator-kit knowledge --role Implementer --path src/report.js
+```
+
+Repeat `--path` to match any listed path. A confirmed entry must match the canonical role and an exact path or descendant, case-sensitively. Lookup sorts by ASCII ID, collapses whitespace for duplicate detection and returns up to three distinct records. The source slug remains useful after archival. Lookup never opens the source change.
+
+Successful `handoff <name> --restore` uses Next role and the first unchecked task’s comma-separated `Files:` paths, stripping each `new file:` prefix. Missing or invalid context or registry leaves the briefing unchanged. Treat the JSON lines as advice. Quick needs no extra step.
+
+Review each record for accuracy, private details and credentials before committing. Pattern checks cannot catch every disclosure. Use a unique lowercase kebab ID, a change slug as source, and a decision, lesson or example of up to 240 characters on one line. Keep the file within 64 KiB. Mark obsolete records `"status": "stale"` to hide them or remove them in Git. A single invalid entry, even stale, disables the entire file. Use manual lookup to detect validation errors. Remove the file to disable enrichment.
+
+For a pilot, repeat identical Quick tasks from the same starting revision in fresh sessions with the same model and settings, once without the file and once with it. Compare elapsed time, model calls and available input and output token counts per task. Record missing counts as unavailable.
+
 ## Memory MCP — Shared State Between Sessions
 
 Each role starts a fresh session. OpenSpec artifacts remain the source of truth; Memory MCP and `openspec/changes/<name>/handoff.md` are the phase index used to resume without re-explanation.

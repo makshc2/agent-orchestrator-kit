@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { program } from 'commander';
+import { Command, program } from 'commander';
 import pc from 'picocolors';
 import { readFileSync, existsSync, mkdirSync, copyFileSync, readdirSync, statSync, writeFileSync, rmSync, renameSync, chmodSync, realpathSync } from 'fs';
 import { join, dirname, basename, resolve } from 'path';
@@ -10,6 +10,7 @@ import { describeClaudeCostEstimate } from './claude-cost-estimate.js';
 import { resolveRestoreClient, ampThreadIdFromEnv } from './session-client.js';
 import { validateProjectedSpecs } from './spec-preflight.js';
 import { collectRecoverySources } from './recovery-sources.js';
+import { readKnowledge, renderKnowledge, validKnowledgePath } from './project-knowledge.js';
 import { buildRecoveryBriefing } from './session-recovery.js';
 import { syncInstructionMirrors } from './instruction-mirrors.js';
 import {
@@ -5760,6 +5761,61 @@ program
     log.info('Restart Cursor / Amp after this change');
   });
 
+function restoreKnowledge(projectDir, changeDir, nextRole) {
+  const role = canonicalRole((nextRole || '').replace(/^(spec-architect|spec-reviewer|code-writer)\b/i,
+    (alias) => alias.replace('-', ' ')));
+  if (!CANONICAL_ROLE_TOKENS.includes(role)) return '';
+  const entries = readKnowledge(projectDir, CANONICAL_ROLE_TOKENS);
+  if (!entries?.length) return '';
+
+  let tasks;
+  try {
+    tasks = readFileSync(join(changeDir, 'tasks.md'), 'utf8');
+  } catch {
+    return '';
+  }
+  let open = false;
+  for (const line of tasks.split(/\r?\n/)) {
+    if (!open) {
+      open = /^\s*- \[ \]\s+/.test(line);
+      continue;
+    }
+    if (/^\s*(?:- \[|#)/.test(line)) break;
+    const files = /^\s*Files:\s*(.*)$/.exec(line);
+    if (!files) continue;
+    const paths = files[1].split(',').map((path) => path.trim().replace(/^new file:\s*/i, ''));
+    return paths.every(validKnowledgePath) ? renderKnowledge(entries, role, paths) : '';
+  }
+  return '';
+}
+
+const knowledgeUsageError = 'Invalid knowledge arguments.';
+
+// A standalone command keeps the fixed diagnostics local to knowledge.
+const knowledgeCommand = new Command('knowledge')
+  .description('Show advisory project knowledge for a role and one or more paths')
+  .configureOutput({ outputError: () => console.error(knowledgeUsageError) })
+  .allowExcessArguments(false)
+  .requiredOption('--role <canonical-name>', CANONICAL_ROLE_TOKENS.join(' | '), (role, previous) => previous === undefined ? role : '')
+  .requiredOption('--path <relative-path>', 'Project-relative path (repeatable)', (path, paths) => [...paths, path], [])
+  .action(({ role, path: paths }) => {
+    if (!CANONICAL_ROLE_TOKENS.includes(role) || !paths.length || !paths.every(validKnowledgePath)) {
+      console.error(knowledgeUsageError);
+      process.exitCode = 1;
+      return;
+    }
+    const entries = readKnowledge(process.cwd(), CANONICAL_ROLE_TOKENS);
+    if (!entries) {
+      console.error('Invalid project knowledge registry.');
+      process.exitCode = 1;
+      return;
+    }
+    const advice = renderKnowledge(entries, role, paths);
+    if (advice) console.log(advice);
+  });
+
+program.addCommand(knowledgeCommand);
+
 program
   .command('handoff [change-name]')
   .description('Persist or restore session handoff: write handoff.md, upsert Memory JSON, print the expanded next-thread prompt')
@@ -5896,6 +5952,8 @@ program
         log.ok(`metrics: session start recorded (${metricsPath.replace(`${projectDir}/`, '')})`);
         log.info(`metrics: client ${clientLabel}`);
       }
+      const advice = restoreKnowledge(projectDir, changeDir, fields?.nextRole);
+      if (advice) console.log(advice);
       return;
     }
 

@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "change": "add-project-knowledge-registry",
+  "seq": 5,
+  "savedAt": "2026-12-12T10:45:02.380Z",
+  "role": null,
+  "done": "README queries verified and npm test passed 734/734",
+  "blocked": "",
+  "next": "Archive after merge",
+  "task": "2.3",
+  "decisions": [],
+  "snapshot": {
+    "tasks": {
+      "total": 5,
+      "done": 5
+    },
+    "review": "APPROVE",
+    "head": "9dd830986524e6725a42b72a5604b58593cd1c45",
+    "handoffSha256": "08d12a06494c20d4074fce4a4c2ee4411a5a6f56695ba57c5e358cff2e03675b"
+  },
+  "contentDigest": "14ae0d6120c711a893c960f49e3c2dbb0df31c67c83cb4520528d19f25a4bba6",
+  "digest": "0a898483f6e74d44204604d926f3f027198c8820fdb6ae4c91e6ff57dd5e2332"
+}
