@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "change": "add-factory-workflow",
+  "seq": 3,
+  "savedAt": "2026-12-12T14:29:51.152Z",
+  "role": null,
+  "done": "Strict full PASS on first attempt, independent review approved",
+  "blocked": "",
+  "next": "Human PR review",
+  "task": "2.1",
+  "decisions": [],
+  "snapshot": {
+    "tasks": {
+      "total": 3,
+      "done": 3
+    },
+    "review": "APPROVE",
+    "head": "d841faef179c8181bd691e56072892852e9b45c7",
+    "handoffSha256": null
+  },
+  "contentDigest": "09e2fcb7c9dcc39c38a28653020f97ece10b6ed5189d03dcee6df70c1cc60894",
+  "digest": "4ad06df00068ef7dd90ea67e19216dcd343ec5341bd68b610926b82cd7cadd72"
+}

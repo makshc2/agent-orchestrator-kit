@@ -1,0 +1,10 @@
+- Keep state private under ignored .agents/factory/workflows. Preserve spent attempts across repeated intake, promotion and restarted plans.
+- For Standard and Strict bind success to digest, startedAt and factory attempt. A repeated factory start can return prior success. Promotion still clears readiness.
+- Reserve before launch. Recover only the exact next successful factory attempt on the same run with fresh full evidence. Otherwise retain the charge and direct inspection. Resume never launches tests.
+- Require --reviewed for each Strict launch. Test interruption both before factory persistence and after success but before workflow persistence.
+- Quick needs actual hooks evidence. Explain how to use hooks verify during Quick for its configured test step. A quality line alone is insufficient.
+- Keep client commands, public CLI, archive and PR submission unchanged.
+- Run node --test test/factory-workflow.test.js and exercise disposable Quick to Standard promotion.
+- Use node scripts/factory-workflow.mjs intake add-factory-workflow <strict-ticket.json> then start add-factory-workflow via that script.
+- After independent review, with 2.1 pending, run node scripts/factory-workflow.mjs verify add-factory-workflow --reviewed once for the configured suite.
+- After full PASS and final tick run node scripts/factory-workflow.mjs resume add-factory-workflow and record handoff with unchanged attempts.

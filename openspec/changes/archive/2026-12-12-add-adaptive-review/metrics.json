@@ -1,0 +1,124 @@
+{
+  "version": 2,
+  "change": "add-adaptive-review",
+  "createdAt": "2026-12-12T14:19:05.906Z",
+  "updatedAt": "2026-12-12T14:19:05.906Z",
+  "archivedAt": "2026-12-12T14:19:05.906Z",
+  "spend": {
+    "inputTokens": null,
+    "outputTokens": null,
+    "totalTokens": null,
+    "costUsd": null,
+    "costUsdEstimated": null,
+    "costUsdTotal": null,
+    "cacheReadTokens": null,
+    "cacheCreationTokens": null
+  },
+  "spendByPlatform": {
+    "cursor": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    },
+    "claude": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    },
+    "amp": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    },
+    "codex": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    }
+  },
+  "spendByModel": [],
+  "totals": {
+    "sessions": 1,
+    "durationMs": 0,
+    "leadTimeMs": 0,
+    "cloudSessions": 0
+  },
+  "phases": {
+    "archive": {
+      "sessions": 1,
+      "durationMs": 0,
+      "startedAt": "2026-12-12T14:19:05.906Z",
+      "endedAt": "2026-12-12T14:19:05.906Z",
+      "leadTimeMs": 0,
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "agents": [
+        "Archiver"
+      ],
+      "models": []
+    }
+  },
+  "sessions": [
+    {
+      "startedAt": "2026-12-12T14:19:05.906Z",
+      "endedAt": "2026-12-12T14:19:05.906Z",
+      "durationMs": 0,
+      "role": "Archiver",
+      "phase": "archive",
+      "runtime": "local",
+      "agentId": "none",
+      "model": null,
+      "platform": "codex",
+      "threadId": "01a26a55-91f1-77e2-a41d-ec3467437c22",
+      "tasks": "3/3",
+      "sourceIds": [],
+      "sourceTotals": {},
+      "byModel": [],
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "spendSource": "unreported",
+      "costUsdTotal": null
+    }
+  ],
+  "pending": null
+}

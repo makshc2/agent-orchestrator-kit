@@ -1,0 +1,171 @@
+import { spawnSync } from 'node:child_process';
+import { factory } from './factory.mjs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const tiers = ['Quick', 'Standard', 'Strict'];
+const positive = value => Number.isSafeInteger(value) && value > 0;
+const load = path => JSON.parse(readFileSync(path, 'utf8'));
+
+function intake(input, prior) {
+  const { description, ticket, files, quick, local, knownCheck, highRisk } = input;
+  const budget = input.budget === undefined ? prior?.budget ?? 2 : input.budget;
+  if ((ticket === undefined && description === undefined)
+      || [ticket, description].some(v => v !== undefined && (typeof v !== 'string' || !v.trim()))
+      || !positive(files) || !positive(budget)
+      || ![quick, local, knownCheck, highRisk].every(v => typeof v === 'boolean')) {
+    throw Error('Invalid scope, ticket or budget');
+  }
+  const identity = ticket ? 'ticket:' + ticket.trim() : 'description:' + description.trim();
+  if (prior && (prior.identity !== identity || prior.budget !== budget)) {
+    throw Error('Cannot change ticket identity or budget');
+  }
+  const tier = highRisk ? 'Strict' : quick && local && knownCheck && files <= 3 ? 'Quick' : 'Standard';
+  if (prior && tiers.indexOf(tier) <= tiers.indexOf(prior.tier)) return prior;
+  const reason = highRisk ? 'high-risk' : tier === 'Quick' ? 'small-local-known-check' : 'standard-scope';
+  return { identity, budget, tier, reason, attempts: prior?.attempts ?? 0 };
+}
+
+function save(file, state) {
+  const tmp = file + '.' + randomUUID();
+  writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+  renameSync(tmp, file);
+}
+
+function currentChecks(name) {
+  const result = spawnSync(process.execPath, [
+    'bin/agent-orchestrator.js', 'hooks', 'report', '--change', name, '--json',
+  ], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  if (result.status !== 0) return [];
+  return JSON.parse(result.stdout).checks;
+}
+
+function taskStatus(cwd, name) {
+  const path = join(cwd, 'openspec/changes', name, 'tasks.md');
+  if (!existsSync(path)) return 'missing';
+  const tasks = [...readFileSync(path, 'utf8').matchAll(/^\s*- \[([ xX])\]/gm)];
+  if (!tasks.length) return 'missing';
+  return tasks.some(task => task[1] === ' ') ? 'pending' : 'done';
+}
+
+function sameRun(state, record) {
+  return Boolean(record && state.run && state.run.digest === record.digest
+    && state.run.startedAt === record.startedAt);
+}
+
+export function workflow([action, name, ...args], {
+  cwd = root, execute = factory, report = currentChecks,
+} = {}) {
+  if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name ?? '') || name.length > 100 || name === 'archive') throw Error('Invalid name');
+  const reviewed = action === 'verify' && args.length === 1 && args[0] === '--reviewed';
+  if (!['intake', 'start', 'verify', 'resume'].includes(action)
+      || (action === 'intake' ? args.length !== 1 : args.length && !reviewed)) {
+    throw Error('Expected intake NAME FILE.json, start NAME, verify NAME [--reviewed] or resume NAME');
+  }
+  const dir = join(cwd, '.agents/factory/workflows');
+  const file = join(dir, name + '.json');
+  const factoryFile = join(dir, '..', name + '.json');
+  const prior = existsSync(file) ? load(file) : null;
+  const state = action === 'intake' ? intake(load(args[0]), prior) : prior;
+  if (!state) throw Error('Run intake first');
+  const quick = state.tier === 'Quick';
+  const strict = state.tier === 'Strict';
+  const launch = 'verify ' + name + (strict ? ' --reviewed' : '');
+
+  function finish(phase, next, failed = false) {
+    state.phase = phase;
+    save(file, state);
+    const { tier, reason, attempts, budget } = state;
+    return { tier, reason, attempts, budget, phase, next, failed };
+  }
+
+  function fresh() {
+    const checks = report(name);
+    return Array.isArray(checks) && checks.some(c => c?.scope === 'full')
+      && checks.every(c => c?.status === 'PASS');
+  }
+
+  function completion() {
+    const tasks = taskStatus(cwd, name);
+    if (tasks === 'done') return finish('human-pr', 'Human PR review');
+    if (tasks === 'pending') return finish('verified', 'Complete remaining tasks and resume ' + name);
+    return finish('inspect', 'Inspect missing tasks', true);
+  }
+
+  if (state !== prior) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return quick ? finish('quick', '/opsx:quick ' + name) : finish('proposal', '/opsx:propose ' + name);
+  }
+  if (quick) {
+    if (action === 'start' || action === 'verify') throw Error('Quick owns start and verification');
+    if (taskStatus(cwd, name) === 'done' && fresh()) return completion();
+    return finish('quick', '/opsx:quick ' + name);
+  }
+
+  if (action === 'start') {
+    const started = execute(['start', name]);
+    if (!sameRun(state, started)) {
+      state.run = { digest: started.digest, startedAt: started.startedAt };
+      delete state.reservation;
+      delete state.success;
+    }
+  }
+  if (!state.run) {
+    if (action === 'verify') throw Error('Reviewed start required');
+    return finish('proposal', '/opsx:propose ' + name);
+  }
+  const record = existsSync(factoryFile) ? load(factoryFile) : null;
+  if (!sameRun(state, record)) return finish('inspect', 'Check plan and repeat start ' + name, true);
+
+  // A reservation belongs only to the very next invocation on this run.
+  const interrupted = state.reservation !== undefined;
+  const expected = interrupted ? state.reservation + 1 : state.success;
+  if (expected !== undefined && record.attempts === expected && record.passed === true && fresh()) {
+    state.success = expected;
+    delete state.reservation;
+    return completion();
+  }
+  if (interrupted && state.attempts >= state.budget) {
+    return finish('exhausted', 'Inspect interrupted verification and exhausted budget', true);
+  }
+  if (interrupted && action !== 'verify') {
+    return finish('inspect', 'Inspect interrupted verification before another explicit ' + launch, true);
+  }
+  delete state.success;
+  if (state.attempts >= state.budget) return finish('exhausted', 'Review exhausted verification budget', true);
+  if (taskStatus(cwd, name) !== 'pending') {
+    return finish('inspect', 'Restore a pending task and verify the active plan', true);
+  }
+  if (action !== 'verify') {
+    return state.attempts === 0 || action === 'start'
+      ? finish('apply', '/opsx:apply ' + name)
+      : finish('retry', 'Inspect evidence before ' + launch);
+  }
+  if (strict && !reviewed) throw Error('Strict requires independent review and --reviewed');
+  state.attempts++;
+  state.reservation = record.attempts;
+  state.phase = 'verifying';
+  save(file, state);
+  const result = execute(['verify', name]);
+  const expectedAttempt = state.reservation + 1;
+  delete state.reservation;
+  if (!sameRun(state, result) || result.attempts !== expectedAttempt || !result.passed || !fresh()) {
+    return finish('failed', 'Inspect factory evidence and resume ' + name, true);
+  }
+  state.success = result.attempts;
+  return completion();
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    const result = workflow(process.argv.slice(2));
+    console.log(JSON.stringify(result));
+    if (result.failed) process.exitCode = 1;
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}
