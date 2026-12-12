@@ -1,0 +1,129 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "id": "cli-error-isolation",
+      "source": "add-project-knowledge-registry",
+      "kind": "lesson",
+      "status": "confirmed",
+      "roles": [
+        "Implementer",
+        "Spec Reviewer"
+      ],
+      "paths": [
+        "bin/agent-orchestrator.js",
+        "test/project-knowledge.test.js"
+      ],
+      "text": "Isolate custom Commander error formatting on a separate Command instance. Test that sensitive arguments stay hidden and sibling commands keep their original diagnostics."
+    },
+    {
+      "id": "codex-rollout-window",
+      "source": "add-codex-client",
+      "kind": "decision",
+      "status": "confirmed",
+      "roles": [
+        "Implementer",
+        "Spec Reviewer"
+      ],
+      "paths": [
+        "bin/session-client.js",
+        "test/session-client.test.js"
+      ],
+      "text": "When the parent is Codex, select the newest matching rollout regardless of age. Apply the two-hour window only to the unmatched rollout fallback."
+    },
+    {
+      "id": "codex-spend-delta",
+      "source": "add-codex-client",
+      "kind": "lesson",
+      "status": "confirmed",
+      "roles": [
+        "Implementer",
+        "Spec Reviewer"
+      ],
+      "paths": [
+        "bin/spend-collect.js",
+        "test/spend-collect.test.js"
+      ],
+      "text": "When a fresh persist session has empty sourceTotals, use existingSourceTotals as the baseline for cumulative usage. Test two successive persists to catch double counting."
+    },
+    {
+      "id": "hook-change-binding",
+      "source": "add-agent-hook-runtime",
+      "kind": "decision",
+      "status": "confirmed",
+      "roles": [
+        "Architect",
+        "Implementer",
+        "Spec Reviewer"
+      ],
+      "paths": [
+        "bin/hooks/binding.js",
+        "test/hooks-binding.test.js"
+      ],
+      "text": "Resolve the change from an explicit binding. If identity is missing and no binding resolves, leave the change unset. Choosing the most recent change can mix unrelated sessions."
+    },
+    {
+      "id": "pr-evidence-read-only",
+      "source": "add-pr-evidence-report",
+      "kind": "lesson",
+      "status": "confirmed",
+      "roles": [
+        "Implementer",
+        "Spec Reviewer"
+      ],
+      "paths": [
+        "bin/hooks/workflow/pr-report.js",
+        "bin/hooks/workflow/evidence.js",
+        "bin/hooks/store.js",
+        "test/pr-report.test.js"
+      ],
+      "text": "Scope report reads to the project, worktree and change. Read primary evidence without creating records, pruning data or promoting backups. Check that reading leaves the store unchanged."
+    },
+    {
+      "id": "pr-stale-precedence",
+      "source": "add-pr-evidence-report",
+      "kind": "decision",
+      "status": "confirmed",
+      "roles": [
+        "Architect",
+        "Implementer",
+        "Spec Reviewer"
+      ],
+      "paths": [
+        "bin/hooks/workflow/pr-report.js",
+        "test/pr-report.test.js"
+      ],
+      "text": "For a not-run result, preserve its original status. Count only STALE when inputs demonstrably changed, otherwise count only UNAVAILABLE."
+    },
+    {
+      "id": "quick-observed-results",
+      "source": "add-pr-evidence-report",
+      "kind": "lesson",
+      "status": "confirmed",
+      "roles": [
+        "Implementer",
+        "Spec Reviewer"
+      ],
+      "paths": [
+        "test/opsx-quick.test.js"
+      ],
+      "text": "Build the Quick quality summary from observed results. Label narrowed checks explicitly and keep missing outcomes unknown or unavailable. Avoid extra runs just to populate the summary."
+    },
+    {
+      "id": "spec-validation-overlay",
+      "source": "fix-main-spec-preflight",
+      "kind": "lesson",
+      "status": "confirmed",
+      "roles": [
+        "Architect",
+        "Implementer",
+        "Spec Reviewer"
+      ],
+      "paths": [
+        "bin/spec-preflight.js",
+        "test/spec-preflight.test.js"
+      ],
+      "text": "Use planSpecSync to project changes onto a temporary copy of all main specs. Validate offline in strict mode, distinguish pre-existing failures and verify cleanup on failure."
+    }
+  ]
+}
