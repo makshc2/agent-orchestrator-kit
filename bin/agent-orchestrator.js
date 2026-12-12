@@ -5,6 +5,7 @@ import { readFileSync, existsSync, mkdirSync, copyFileSync, readdirSync, statSyn
 import { join, dirname, basename, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { execSync, execFileSync } from 'child_process';
+import { reviewVerdicts } from './review-verdict.js';
 import { collectSpend } from './spend-collect.js';
 import { describeClaudeCostEstimate } from './claude-cost-estimate.js';
 import { resolveRestoreClient, ampThreadIdFromEnv } from './session-client.js';
@@ -3469,16 +3470,11 @@ function parseTasksProgress(changeDir) {
   return { total, done };
 }
 
-// Shared by the verdict reader (`status`, `archive` take the first match) and
-// by `gate-check --review-md`, which counts the matches: a second one is an error.
-const REVIEW_VERDICT_LINE = /^(?:#{1,6}\s*)?\*{0,2}Verdict:\*{0,2}\s*(.+?)\s*$/m;
-
 function parseReviewVerdict(changeDir) {
   const reviewPath = join(changeDir, 'review.md');
   if (!existsSync(reviewPath)) return null;
   const content = readFileSync(reviewPath, 'utf-8');
-  const match = content.match(REVIEW_VERDICT_LINE);
-  return match ? match[1].replace(/\*+\s*$/, '').trim() : 'unknown';
+  return reviewVerdicts(content)[0]?.value ?? 'unknown';
 }
 
 function parseDesignBrief(changeDir) {
@@ -3833,15 +3829,14 @@ function checkReviewMd(changeDir) {
   const errors = [];
 
   let verdict = null;
-  const verdictLines = [...content.matchAll(new RegExp(REVIEW_VERDICT_LINE.source, 'gm'))];
+  const verdictLines = reviewVerdicts(content);
   if (verdictLines.length === 0) {
     errors.push('review.md: no Verdict line');
   } else {
     if (verdictLines.length > 1) errors.push(`review.md: ${verdictLines.length} Verdict lines (exactly one required)`);
-    const value = verdictLines[0][1].replace(/\*+\s*$/, '').trim();
-    if (/^APPROVE/i.test(value)) verdict = 'APPROVE';
-    else if (/^REQUEST CHANGES/i.test(value)) verdict = 'REQUEST CHANGES';
-    else errors.push(`review.md: Verdict "${value}" is neither APPROVE nor REQUEST CHANGES`);
+    const { value } = verdictLines[0];
+    verdict = verdictLines[0].verdict;
+    if (!verdict) errors.push(`review.md: Verdict "${value}" is neither APPROVE nor REQUEST CHANGES`);
   }
 
   if (/^\*\*Source:\*\* gate-check\s*$/m.test(content) && reviewSectionBody(lines, 'Checklist') === null) {

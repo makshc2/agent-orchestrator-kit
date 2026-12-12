@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { factory } from '../scripts/factory.mjs';
@@ -82,4 +82,54 @@ test('only current full evidence passes and attempts include cached calls', t =>
     ...['FAIL', 'SKIPPED', 'STALE', 'TIMEOUT'].map(status => [full, { status }])]) {
     assert.equal(verify(checks, 0).passed, false);
   }
+});
+
+function verifyPassing(cwd, onStep = () => {}) {
+  return factory(['verify', 'demo'], cwd, (_, step) => {
+    onStep(step);
+    return { status: 0, stdout: JSON.stringify({ checks: [{ status: 'PASS', scope: 'full' }] }) };
+  });
+}
+
+test('formatted approval follows the schema for start and verify', t => {
+  const { cwd, put, start } = fixture(t);
+  for (const verdict of ['**Verdict:** APPROVE', '## Verdict: APPROVE', 'Verdict: aPpRoVe with notes']) {
+    put('review', verdict);
+    start();
+    assert.equal(verifyPassing(cwd).passed, true);
+  }
+  for (const verdict of ['Verdict: REQUEST CHANGES', 'Verdict: APPROVE\n**Verdict:** APPROVE', 'no verdict']) {
+    put('review', verdict);
+    assert.throws(start, /APPROVE required/);
+  }
+});
+
+test('bind drift overrides full PASS and retains the attempt for retry', t => {
+  const { cwd, put, start } = fixture(t);
+  const initial = start();
+  const result = verifyPassing(cwd, step => {
+    if (step === 'bind') put('tasks', '- [ ] 1.1 changed');
+  });
+  assert.equal(result.passed, false);
+  assert.equal(result.planDrift, true);
+  assert.equal(result.digest, initial.digest);
+  assert.equal(result.startedAt, initial.startedAt);
+  assert.equal(result.attempts, 1);
+  assert.deepEqual(result.checks, [{ status: 'PASS', scope: 'full' }]);
+  assert.deepEqual(JSON.parse(readFileSync(join(cwd, '.agents/factory/demo.json'), 'utf8')), result);
+  put('tasks', '- [ ] 1.1 first\n- [ ] 1.2 second');
+  const retry = verifyPassing(cwd, step => {
+    if (step === 'report') put('tasks', '- [x] 1.1 first\n- [ ] 1.2 second');
+  });
+  assert.deepEqual([retry.passed, retry.planDrift, retry.retries], [true, false, 1]);
+});
+
+test('missing spec after report fails safely and counts the attempt', t => {
+  const { cwd, start } = fixture(t);
+  start();
+  const result = verifyPassing(cwd, step => {
+    if (step === 'report') rmSync(join(cwd, 'openspec/changes/demo/specs/a/spec.md'));
+  });
+  assert.deepEqual([result.passed, result.planDrift, result.attempts], [false, true, 1]);
+  assert.ok(!JSON.stringify(result).includes(cwd));
 });

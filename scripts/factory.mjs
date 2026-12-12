@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { reviewVerdicts } from '../bin/review-verdict.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = path => readFileSync(path, 'utf8');
@@ -17,12 +18,19 @@ function reviewedPlan(dir, name, run) {
   for (const gate of ['--review', '--review-md']) {
     if (run('gate-check', gate, name).status !== 0) throw Error(`Failed gate-check ${gate}`);
   }
+  return readPlan(dir);
+}
+
+function readPlan(dir) {
   const specs = readdirSync(join(dir, 'specs')).sort().map(id => join('specs', id, 'spec.md'));
   const hash = createHash('sha256');
   let task;
   for (const file of ['proposal.md', 'design.md', 'review.md', 'apply-notes.md', 'tasks.md', ...specs]) {
     let text = read(join(dir, file));
-    if (file === 'review.md' && !/^Verdict: APPROVE\r?$/m.test(text)) throw Error('APPROVE required');
+    if (file === 'review.md') {
+      const lines = reviewVerdicts(text);
+      if (lines.length !== 1 || lines[0].verdict !== 'APPROVE') throw Error('APPROVE required');
+    }
     if (file === 'tasks.md') {
       task = text.match(/^- \[ \] (\d+\.\d+) /m)?.[1];
       text = text.replace(/^- \[[xX]\] (?=\d+\.\d+ )/gm, '- [ ] ');
@@ -79,11 +87,18 @@ export function factory([action, name, ...options], cwd = root, run = cli) {
     const verification = run('hooks', 'verify', ...binding);
     const report = run('hooks', 'report', '--change', name, '--json');
     const checks = safeChecks(report);
-    const passed = verification.status === 0 && checks.some(c => c.scope === 'full')
+    // The hooks can see a newer plan than the one approved at start.
+    let planDrift;
+    try {
+      planDrift = readPlan(dir).digest !== digest;
+    } catch {
+      planDrift = true;
+    }
+    const passed = !planDrift && verification.status === 0 && checks.some(c => c.scope === 'full')
       && checks.every(c => c.status === 'PASS');
     const state = {
       digest, startedAt: prior.startedAt, elapsedMs: Date.now() - prior.startedAt,
-      attempts: prior.attempts + 1, retries: prior.attempts, interventions, checks, passed,
+      attempts: prior.attempts + 1, retries: prior.attempts, interventions, checks, planDrift, passed,
     };
     save(file, state);
     return state;

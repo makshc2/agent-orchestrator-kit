@@ -153,6 +153,34 @@
         "bin/learning.js"
       ],
       "text": "Validate stored draft snapshots against the draft schema even when their digest matches. Test malformed snapshots with recomputed digests."
+    },
+    {
+      "id": "factory-verdict-grammar",
+      "source": "add-adaptive-review",
+      "kind": "lesson",
+      "status": "confirmed",
+      "roles": [
+        "Implementer"
+      ],
+      "paths": [
+        "scripts/factory.mjs",
+        "test/factory.test.js"
+      ],
+      "text": "Use reviewVerdicts on the same review text used for the plan digest. Require one approved verdict and test Markdown formatting and duplicate verdicts."
+    },
+    {
+      "id": "factory-plan-drift",
+      "source": "add-adaptive-review",
+      "kind": "lesson",
+      "status": "confirmed",
+      "roles": [
+        "Implementer"
+      ],
+      "paths": [
+        "scripts/factory.mjs",
+        "test/factory.test.js"
+      ],
+      "text": "After reading verification evidence, recompute the normalized plan digest. Count the attempt as failed if the plan changed or became unreadable, even when the tests passed."
     }
   ]
 }
