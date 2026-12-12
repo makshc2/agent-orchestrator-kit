@@ -2,8 +2,8 @@
   "version": 2,
   "change": "add-project-knowledge-registry",
   "createdAt": "2026-12-12T10:30:50.528Z",
-  "updatedAt": "2026-12-12T10:45:02.909Z",
-  "archivedAt": null,
+  "updatedAt": "2026-12-12T10:59:23.409Z",
+  "archivedAt": "2026-12-12T10:59:23.409Z",
   "spend": {
     "inputTokens": 4171255,
     "outputTokens": 28842,
@@ -80,9 +80,9 @@
     }
   ],
   "totals": {
-    "sessions": 3,
-    "durationMs": 622864,
-    "leadTimeMs": 852381,
+    "sessions": 4,
+    "durationMs": 625277,
+    "leadTimeMs": 1712881,
     "cloudSessions": 0
   },
   "phases": {
@@ -148,6 +148,25 @@
       "models": [
         "gpt-6.3-astra"
       ]
+    },
+    "archive": {
+      "sessions": 1,
+      "durationMs": 2413,
+      "startedAt": "2026-12-12T10:59:20.996Z",
+      "endedAt": "2026-12-12T10:59:23.409Z",
+      "leadTimeMs": 2413,
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "agents": [
+        "Archiver"
+      ],
+      "models": []
     }
   },
   "sessions": [
@@ -279,6 +298,32 @@
       "cacheCreationTokens": null,
       "spendSource": "adapter",
       "costUsdTotal": 0.7263
+    },
+    {
+      "startedAt": "2026-12-12T10:59:20.996Z",
+      "endedAt": "2026-12-12T10:59:23.409Z",
+      "durationMs": 2413,
+      "role": "Archiver",
+      "phase": "archive",
+      "runtime": "local",
+      "agentId": "none",
+      "model": null,
+      "platform": "codex",
+      "threadId": "01a269d2-913d-7cd2-810d-b18ee18a3b39",
+      "tasks": "5/5",
+      "sourceIds": [],
+      "sourceTotals": {},
+      "byModel": [],
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "spendSource": "unreported",
+      "costUsdTotal": null
     }
   ],
   "pending": null
