@@ -1,0 +1,133 @@
+{
+  "version": 2,
+  "change": "explore-agent-factory",
+  "createdAt": "2026-12-12T08:13:31.869Z",
+  "updatedAt": "2026-12-12T08:28:21.132Z",
+  "archivedAt": null,
+  "spend": {
+    "inputTokens": null,
+    "outputTokens": null,
+    "totalTokens": null,
+    "costUsd": null,
+    "costUsdEstimated": null,
+    "costUsdTotal": null,
+    "cacheReadTokens": null,
+    "cacheCreationTokens": null
+  },
+  "spendByPlatform": {
+    "cursor": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    },
+    "claude": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    },
+    "amp": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    },
+    "codex": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    }
+  },
+  "spendByModel": [],
+  "totals": {
+    "sessions": 1,
+    "durationMs": 0,
+    "leadTimeMs": 0,
+    "cloudSessions": 0
+  },
+  "phases": {
+    "explore": {
+      "sessions": 1,
+      "durationMs": 0,
+      "startedAt": "2026-12-12T08:13:31.869Z",
+      "endedAt": "2026-12-12T08:13:31.869Z",
+      "leadTimeMs": 0,
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "agents": [
+        "codebase-explorer"
+      ],
+      "models": []
+    }
+  },
+  "sessions": [
+    {
+      "startedAt": "2026-12-12T08:13:31.869Z",
+      "endedAt": "2026-12-12T08:13:31.869Z",
+      "durationMs": 0,
+      "role": "codebase-explorer",
+      "phase": "explore",
+      "runtime": "local",
+      "agentId": "none",
+      "model": null,
+      "platform": null,
+      "threadId": null,
+      "tasks": null,
+      "sourceIds": [],
+      "sourceTotals": {},
+      "byModel": [],
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "spendSource": "unreported",
+      "notes": [
+        "role \"codebase-explorer\" is not a canonical Closed role token"
+      ],
+      "costUsdTotal": null
+    }
+  ],
+  "pending": {
+    "startedAt": "2026-12-12T08:28:21.132Z",
+    "role": "spec-architect",
+    "platform": "codex",
+    "threadId": "01a2694f-4a76-7e80-afa7-d3abb83d8556",
+    "clientSource": "codex-rollout"
+  }
+}
