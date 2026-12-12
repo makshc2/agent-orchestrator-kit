@@ -2,17 +2,17 @@
   "version": 2,
   "change": "add-rule-enforcement",
   "createdAt": "2026-12-12T12:19:35.408Z",
-  "updatedAt": "2026-12-12T12:52:22.166Z",
-  "archivedAt": null,
+  "updatedAt": "2026-12-12T12:58:28.618Z",
+  "archivedAt": "2026-12-12T12:58:28.618Z",
   "spend": {
-    "inputTokens": 8055465,
-    "outputTokens": 155645,
-    "totalTokens": 8211110,
+    "inputTokens": 8135344,
+    "outputTokens": 156355,
+    "totalTokens": 8291699,
     "costUsd": null,
-    "costUsdEstimated": 6.7779,
-    "costUsdTotal": 6.7779,
-    "cacheReadTokens": 7333745,
-    "cacheCreationTokens": 618881
+    "costUsdEstimated": 6.8121,
+    "costUsdTotal": 6.8121,
+    "cacheReadTokens": 7412781,
+    "cacheCreationTokens": 619722
   },
   "spendByPlatform": {
     "cursor": {
@@ -28,15 +28,15 @@
       "source": "none"
     },
     "claude": {
-      "inputTokens": 5928244,
-      "outputTokens": 137045,
-      "totalTokens": 6065289,
+      "inputTokens": 6008123,
+      "outputTokens": 137755,
+      "totalTokens": 6145878,
       "costUsd": null,
       "ampCredits": null,
-      "costUsdEstimated": 5.8193,
-      "costUsdTotal": 5.8193,
-      "cacheReadTokens": 5309169,
-      "cacheCreationTokens": 618881,
+      "costUsdEstimated": 5.8535,
+      "costUsdTotal": 5.8535,
+      "cacheReadTokens": 5388205,
+      "cacheCreationTokens": 619722,
       "source": "claude-jsonl"
     },
     "amp": {
@@ -94,21 +94,21 @@
     {
       "model": "claude-opus-5-5",
       "platform": "claude",
-      "inputTokens": 4329744,
-      "outputTokens": 93759,
-      "totalTokens": 4423503,
+      "inputTokens": 4409623,
+      "outputTokens": 94469,
+      "totalTokens": 4504092,
       "costUsd": null,
       "ampCredits": null,
-      "costUsdEstimated": 4.4734,
-      "costUsdTotal": 4.4734,
-      "cacheReadTokens": 3968755,
-      "cacheCreationTokens": 360853
+      "costUsdEstimated": 4.5076,
+      "costUsdTotal": 4.5076,
+      "cacheReadTokens": 4047791,
+      "cacheCreationTokens": 361694
     }
   ],
   "totals": {
-    "sessions": 5,
-    "durationMs": 1170681,
-    "leadTimeMs": 1966758,
+    "sessions": 6,
+    "durationMs": 1173954,
+    "leadTimeMs": 2333210,
     "cloudSessions": 0
   },
   "phases": {
@@ -160,20 +160,39 @@
       "startedAt": "2026-12-12T12:40:12.199Z",
       "endedAt": "2026-12-12T12:52:22.166Z",
       "leadTimeMs": 729967,
-      "inputTokens": 4329744,
-      "outputTokens": 93759,
-      "totalTokens": 4423503,
+      "inputTokens": 4409623,
+      "outputTokens": 94469,
+      "totalTokens": 4504092,
       "costUsd": null,
-      "costUsdEstimated": 4.4734,
-      "costUsdTotal": 4.4734,
-      "cacheReadTokens": 3968755,
-      "cacheCreationTokens": 360853,
+      "costUsdEstimated": 4.5076,
+      "costUsdTotal": 4.5076,
+      "cacheReadTokens": 4047791,
+      "cacheCreationTokens": 361694,
       "agents": [
         "Implementer"
       ],
       "models": [
         "claude-opus-5-5"
       ]
+    },
+    "archive": {
+      "sessions": 1,
+      "durationMs": 3273,
+      "startedAt": "2026-12-12T12:58:25.345Z",
+      "endedAt": "2026-12-12T12:58:28.618Z",
+      "leadTimeMs": 3273,
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "agents": [
+        "Archiver"
+      ],
+      "models": []
     }
   },
   "sessions": [
@@ -478,7 +497,8 @@
         "msg_011ChwreH1RLn7VBGTzBxSEU",
         "msg_011ChwreZfHDcfh6mmFR82nd",
         "msg_011ChwriZdAAJXtsJPdGvVx6",
-        "msg_011ChwrrAHC3CbRfgHV9ZnAN"
+        "msg_011ChwrrAHC3CbRfgHV9ZnAN",
+        "msg_011Chws2BSAwcTHGU5AYwD7y"
       ],
       "sourceTotals": {
         "msg_011Chwr687VVTmkhq8qe6D5y": 43485,
@@ -545,32 +565,59 @@
         "msg_011ChwreH1RLn7VBGTzBxSEU": 100776,
         "msg_011ChwreZfHDcfh6mmFR82nd": 107823,
         "msg_011ChwriZdAAJXtsJPdGvVx6": 108457,
-        "msg_011ChwrrAHC3CbRfgHV9ZnAN": 111282
+        "msg_011ChwrrAHC3CbRfgHV9ZnAN": 111282,
+        "msg_011Chws2BSAwcTHGU5AYwD7y": 80589
       },
       "byModel": [
         {
           "model": "claude-opus-5-5",
           "platform": "claude",
-          "inputTokens": 4329744,
-          "outputTokens": 93759,
-          "totalTokens": 4423503,
+          "inputTokens": 4409623,
+          "outputTokens": 94469,
+          "totalTokens": 4504092,
           "costUsd": null,
-          "costUsdEstimated": 4.4734,
-          "cacheReadTokens": 3968755,
-          "cacheCreationTokens": 360853,
+          "costUsdEstimated": 4.5076,
+          "cacheReadTokens": 4047791,
+          "cacheCreationTokens": 361694,
           "costSource": "api-estimate"
         }
       ],
-      "inputTokens": 4329744,
-      "outputTokens": 93759,
-      "totalTokens": 4423503,
+      "inputTokens": 4409623,
+      "outputTokens": 94469,
+      "totalTokens": 4504092,
       "costUsd": null,
       "ampCredits": null,
-      "costUsdEstimated": 4.4734,
-      "cacheReadTokens": 3968755,
-      "cacheCreationTokens": 360853,
+      "costUsdEstimated": 4.5076,
+      "cacheReadTokens": 4047791,
+      "cacheCreationTokens": 361694,
       "spendSource": "adapter",
-      "costUsdTotal": 4.4734
+      "costUsdTotal": 4.5076
+    },
+    {
+      "startedAt": "2026-12-12T12:58:25.345Z",
+      "endedAt": "2026-12-12T12:58:28.618Z",
+      "durationMs": 3273,
+      "role": "Archiver",
+      "phase": "archive",
+      "runtime": "local",
+      "agentId": "none",
+      "model": null,
+      "platform": "codex",
+      "threadId": "01a26a35-e3c0-7c33-8e60-a781e307f744",
+      "tasks": "7/7",
+      "sourceIds": [],
+      "sourceTotals": {},
+      "byModel": [],
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "spendSource": "unreported",
+      "costUsdTotal": null
     }
   ],
   "pending": null
