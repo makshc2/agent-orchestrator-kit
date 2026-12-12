@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "change": "add-factory-codex-adapter",
+  "seq": 3,
+  "savedAt": "2026-12-12T18:21:15.339Z",
+  "role": null,
+  "done": "Synthetic live reviewer approved, independent review passed, Strict full PASS",
+  "blocked": "",
+  "next": "Human PR review",
+  "task": "2.1",
+  "decisions": [],
+  "snapshot": {
+    "tasks": {
+      "total": 3,
+      "done": 3
+    },
+    "review": "APPROVE",
+    "head": "049942fe54463a198528ebf4725fbce46feaf5c9",
+    "handoffSha256": null
+  },
+  "contentDigest": "b35d138be5bd83e8b2a27449edb6efacf7b649a5cde0fde2d79d00e6b4f6442b",
+  "digest": "5f5823edc4332fae92536a44cc78eeb6a1f5e81c48f1f4fdbaad7671a05f9ea4"
+}
