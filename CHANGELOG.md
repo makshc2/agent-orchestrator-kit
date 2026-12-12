@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-09
+
+### Added
+- **Codex is a fourth client.** Beside Cursor, Claude Code, and Amp, the kit detects a Codex parent or a fresh matching rollout, generates `$opsx-*` skills from the `/opsx:*` commands, and writes project agents to `.codex/agents/<name>.toml`. Those skills stay out of the Cursor and Claude skill copies. The kit does not install `~/.codex/prompts`. Codex 0.145.0 is the minimum: the first release after 0.144.5 whose changelog contains PR 33572, where `spawn_agent` selects a project agent by `name`. There is no fallback for older releases.
+- **Codex spend.** A rollout contributes one record to the `codex` bucket. Tokens come from the last `token_count`. Cost stays estimated. A later persist records growth against the previous cumulative total instead of billing the whole rollout again.
+- **Opt-in Codex hooks.** `hooks enable --client codex` writes `.codex/hooks.json` with `AOK_HOOK_CLIENT=codex`. Disable removes only unchanged kit-owned entries. Hooks stay off until enabled.
+- **Codex MCP config.** `sync`, `update`, and `memory-setup` upsert `[mcp_servers.memory]` in `.codex/config.toml` using `scripts/memory-mcp-launcher.cjs`. `mcp-setup` adds browser and only the detected VCS server. No token and no `MEMORY_FILE_PATH` are written. `.codex` is not gitignored.
+
+### Changed
+- CLI help and the README name `cursor`, `claude`, `amp`, and `codex`. `--collect` runs all four spend adapters.
+- Upgrade: `npx agent-orchestrator-kit@latest update`, then `sh scripts/sync-local-agent-skills.sh`. Existing Cursor, Claude, and Amp behavior is unchanged. Codex files appear on the next `init`, `update`, or `sync`.
+
 ## [0.24.0] - 2026-11-18
 
 ### Added

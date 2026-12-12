@@ -155,3 +155,36 @@ test('a minimal quick change passes Tier 1 and a quick-mode review.md passes the
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('quick and full apply label Done with one quality line from observed results only', () => {
+  const quick = template('.agents/commands/opsx-quick.md');
+  const apply = template('.agents/commands/opsx-apply.md');
+  const skill = template('.agents/skills/openspec-apply-change/SKILL.md');
+  assertIncludes('opsx-quick.md', quick, [
+    'quality: quick review=APPROVE build=PASS lint=PASS tests=PASS scope=narrowed',
+    'results already observed in this session (manual runs included)',
+    '`not-required` or `unknown`',
+    '`PASS`, `FAIL`, `TIMEOUT`, `STALE`, `SKIPPED` or `UNAVAILABLE`',
+    'no further agent, test rerun, `hooks report` export, fingerprint scan or mandatory file',
+    // both review policies stay intact
+    '`false` (mvp) → no review step; skip step 4.',
+    '`true` → step 4 is mandatory',
+    // escalation to the full proposal
+    'review still REQUEST CHANGES after its retry',
+    'API contract change or a broad refactor',
+    'without declaring success',
+    // single archive line and tests line unchanged
+    'npx agent-orchestrator-kit archive <name> --sync',
+    '`Implementer — quick`',
+    '`tests:` status in Done',
+  ]);
+  for (const [rel, content] of [['opsx-apply.md', apply], ['openspec-apply-change/SKILL.md', skill]]) {
+    assertIncludes(rel, content, [
+      'quality: full review=APPROVE build=PASS lint=PASS tests=PASS scope=full',
+      'no extra agent, test rerun, report export or file scan',
+      '`tests:` stays as written',
+      'write `tests: <passed>/<total>` in `## Done`',
+    ]);
+  }
+  assert.doesNotMatch(quick, /hooks report --change/, 'quick must not require an export');
+});

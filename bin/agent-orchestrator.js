@@ -26,6 +26,7 @@ import { createStore as createHookStore } from './hooks/store.js';
 import { recoverWorker, runWorker } from './hooks/workflow/worker.js';
 import { registerCompletionIntent } from './hooks/workflow/completion.js';
 import { runVerification } from './hooks/workflow/evidence.js';
+import { buildReport, renderJson, renderMarkdown, ReportInputError } from './hooks/workflow/pr-report.js';
 import {
   CHECKPOINT_DECISIONS_TOTAL,
   CHECKPOINT_TMP,
@@ -5529,6 +5530,38 @@ hooksCommand
     }
     log.ok(`verification ${result.record?.status ?? 'done'}`);
     if (result.record?.reason) log.info(result.record.reason);
+  });
+
+hooksCommand
+  .command('report')
+  .description('Read-only PR evidence report for an active change (Markdown, or version 1 JSON with --json); never runs checks or writes state')
+  .requiredOption('--change <name>', 'active OpenSpec change')
+  .option('--input <file>', 'reviewer-authored v1 JSON with links and findings (keep it outside the worktree)')
+  .option('--json', 'version 1 JSON instead of Markdown')
+  .action(async (opts) => {
+    const projectDir = process.cwd();
+    try {
+      let input;
+      if (opts.input) {
+        let text;
+        try {
+          text = readFileSync(resolve(projectDir, opts.input), 'utf8');
+        } catch {
+          throw new ReportInputError('cannot read --input file');
+        }
+        try {
+          input = JSON.parse(text);
+        } catch {
+          throw new ReportInputError('--input is not valid JSON');
+        }
+      }
+      const report = await buildReport({ projectDir, ids: scopeIds(projectDir), changeId: opts.change, input });
+      process.stdout.write(opts.json ? renderJson(report) : renderMarkdown(report));
+    } catch (error) {
+      const message = error instanceof ReportInputError ? error.message : 'report failed';
+      process.stderr.write(`hooks report: ${message}\n`);
+      process.exitCode = 1;
+    }
   });
 
 hooksCommand

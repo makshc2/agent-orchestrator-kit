@@ -74,6 +74,42 @@ Manual fallback, which always applies: if hooks are disabled, the identity is un
   - `change` requires an explicit binding.
 - **`hooks.policies`** is reserved configuration for the second change.
 
+## PR evidence report (read-only)
+
+`hooks report` turns the local verification records of one active change into a reviewer snapshot. It never runs a check, writes state, contacts a provider or changes a gate, and Quick never needs it.
+
+```bash
+npx agent-orchestrator-kit hooks report --change <name>                      # Markdown
+npx agent-orchestrator-kit hooks report --change <name> --json               # version 1 JSON
+npx agent-orchestrator-kit hooks report --change <name> --input ../review.json
+```
+
+Each verification key of this worktree and change gets one status. The original outcome and full/narrowed scope are kept next to it:
+
+| Status | Meaning |
+| --- | --- |
+| `PASS` | fresh success; stable matching pre/post/current fingerprints and the same configured command. A narrowed pass never counts as full. |
+| `FAIL` | fresh failure; an accepted pre-existing failure is disclosed as accepted. |
+| `TIMEOUT` | fresh run that hit the timeout. |
+| `STALE` | inputs changed (also uncommitted edits at the same HEAD), the command changed, or a concurrent edit invalidated the run — even when the record says `not-run`. |
+| `SKIPPED` | documented skip: no `verifier.test_command`. |
+| `UNAVAILABLE` | missing or unreadable record, or `not-run` with no sign of changed inputs. |
+
+Manual test runs leave no hook record, so their checks show as `UNAVAILABLE`; the manual path stays valid. The optional `--input` file is reviewer-authored, kept outside the worktree, and its summaries are public-facing:
+
+```json
+{
+  "version": 1,
+  "change": "add-export-button",
+  "links": [{ "requirement": "toolbar#Toolbar export button", "task": "1.1", "check": "<evidence key from the report>" }],
+  "findings": [{ "id": "F1", "severity": "medium", "state": "open", "summary": "Export label is not translated" }]
+}
+```
+
+Requirements are `capability#heading` from ADDED/MODIFIED delta headings; tasks are checkbox IDs; checks are evidence keys. Severity is `critical|high|medium|low`, state `open|resolved`. An unknown reference, duplicate finding ID, wrong version or change, or a malformed field fails the export with no partial report. Without `--input` the review stays `unknown`.
+
+Metrics: checks by status, open findings by severity, and requirements with a linked current `PASS` over all requirements. The latest session summary comes from the `quality:` line in `handoff.md` `## Done` (`quality: quick …` from `/opsx:quick`, `quality: full …` from `/opsx:apply`). It is historical and never counts as a current pass; a handoff without that line shows mode `unknown`. Output excludes raw commands, logs, environment values and absolute paths. Limits: local records of this worktree only; no time-to-PR or escaped-defect metrics.
+
 ## Rollout
 
 1. Pilot in one isolated consumer project: `update`, then `hooks enable` for one client.

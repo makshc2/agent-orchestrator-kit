@@ -2,8 +2,8 @@
   "version": 2,
   "change": "add-codex-client",
   "createdAt": "2026-12-08T08:44:32.180Z",
-  "updatedAt": "2026-12-09T08:25:03.848Z",
-  "archivedAt": null,
+  "updatedAt": "2026-12-09T09:45:59.169Z",
+  "archivedAt": "2026-12-09T09:45:59.169Z",
   "spend": {
     "inputTokens": 3542965,
     "outputTokens": 45350,
@@ -106,9 +106,9 @@
     }
   ],
   "totals": {
-    "sessions": 6,
-    "durationMs": 78603571,
-    "leadTimeMs": 85231668,
+    "sessions": 7,
+    "durationMs": 78610792,
+    "leadTimeMs": 90086989,
     "cloudSessions": 0
   },
   "phases": {
@@ -195,6 +195,25 @@
       "models": [
         "grok-4.7"
       ]
+    },
+    "archive": {
+      "sessions": 1,
+      "durationMs": 7221,
+      "startedAt": "2026-12-09T09:45:51.948Z",
+      "endedAt": "2026-12-09T09:45:59.169Z",
+      "leadTimeMs": 7221,
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "agents": [
+        "Archiver"
+      ],
+      "models": []
     }
   },
   "sessions": [
@@ -478,6 +497,32 @@
       "model": "grok-4.7",
       "platform": "cursor",
       "threadId": "58967b12-b4c5-4165-a8e5-8e64bb7dec79",
+      "tasks": "8/8",
+      "sourceIds": [],
+      "sourceTotals": {},
+      "byModel": [],
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "spendSource": "unreported",
+      "costUsdTotal": null
+    },
+    {
+      "startedAt": "2026-12-09T09:45:51.948Z",
+      "endedAt": "2026-12-09T09:45:59.169Z",
+      "durationMs": 7221,
+      "role": "Archiver",
+      "phase": "archive",
+      "runtime": "local",
+      "agentId": "none",
+      "model": null,
+      "platform": null,
+      "threadId": null,
       "tasks": "8/8",
       "sourceIds": [],
       "sourceTotals": {},

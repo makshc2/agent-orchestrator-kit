@@ -24,7 +24,7 @@ function readYamlScalar(raw) {
   return value.replace(/(^|\s)#.*$/, '').trim();
 }
 
-function readTestCommand(content) {
+export function readTestCommand(content) {
   let inVerifier = false;
   let childIndent = null;
   for (const line of String(content || '').split(/\r?\n/)) {
@@ -107,6 +107,24 @@ function runProcess(command, cwd, timeoutMs) {
     child.on('error', () => finish({ exitCode: 1, signal: null, timedOut, lines }));
     child.on('close', (code, signal) => finish({ exitCode: code, signal, timedOut, lines }));
   });
+}
+
+// Shared with the read-only PR report: the same verifier config parsing and fingerprint options.
+export function readVerifierConfig(projectDir) {
+  let orch = '';
+  try {
+    orch = readFileSync(resolve(projectDir, '.agents', 'orchestrator.yaml'), 'utf8');
+  } catch {
+    orch = '';
+  }
+  const config = readHooksConfig(projectDir);
+  const resolved = resolvePolicyOptions('verification', config.hooks?.policies?.verification?.options ?? {});
+  return {
+    ok: resolved.ok,
+    options: resolved.ok ? resolved.options : null,
+    baseCommand: readTestCommand(orch),
+    baseDigest: sha256(readTestCommand(orch)),
+  };
 }
 
 async function persist(projectDir, ids, changeId, key, record) {

@@ -273,23 +273,71 @@ function schedulePrune(areaPath, options) {
   runPrune(areaPath, options).catch(() => {});
 }
 
+async function computeRootPath(absoluteProjectDir) {
+  let gitDir = null;
+  try {
+    const { stdout } = await execFile('git', ['rev-parse', '--absolute-git-dir'], {
+      cwd: absoluteProjectDir,
+      timeout: GIT_PROBE_TIMEOUT_MS,
+    });
+    const value = String(stdout).trim();
+    if (value !== '' && isAbsolute(value)) gitDir = value;
+  } catch {
+    gitDir = null;
+  }
+  return gitDir
+    ? join(gitDir, 'aok-hooks', STORE_LAYOUT_VERSION)
+    : join(absoluteProjectDir, '.agents', '.hook-state', STORE_LAYOUT_VERSION);
+}
+
+function scopeLocation(level, ids, missingIds) {
+  const areaName = `wt-${hashSegment(`${ids.repoId ?? ''}\u0000${ids.worktreeId ?? ''}`)}`;
+  const scopeDirectoryName = missingIds.length > 0
+    ? `quarantine-${hashSegment(`quarantine\u0000${level}\u0000${ids.eventId ?? ''}`)}`
+    : level === 'worktree'
+      ? 'worktree'
+      : level === 'change'
+        ? `change-${hashSegment(ids.changeId)}`
+        : level === 'session'
+          ? `session-${hashSegment(ids.sessionId)}`
+          : `agent-${hashSegment(`${ids.sessionId ?? ''}\u0000${ids.agentId ?? ''}`)}`;
+  return { areaName, scopeDirectoryName };
+}
+
+// Read-only listing of primary records in one change scope: never creates directories,
+// never promotes `.last-good` backups, never prunes. `latest` is a copy and is skipped.
+export async function listPrimaryRecords({ projectDir = process.cwd(), scope = {}, namespace } = {}) {
+  assertIdentifier(namespace, 'namespace');
+  const ids = {
+    repoId: scope.repoId ?? null,
+    worktreeId: scope.worktreeId ?? null,
+    changeId: scope.changeId ?? null,
+  };
+  assertIdentifier(ids.changeId, 'changeId');
+  const { areaName, scopeDirectoryName } = scopeLocation('change', ids, []);
+  const dirPath = join(await computeRootPath(resolve(projectDir)), areaName, scopeDirectoryName, 'data', namespace);
+  let entries;
+  try {
+    entries = await readdir(dirPath, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const records = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.json') || entry.name.startsWith('tmp-')) continue;
+    const key = entry.name.slice(0, -'.json'.length);
+    if (key === 'latest' || !IDENTIFIER.test(key)) continue;
+    const parsed = await readJsonFile(join(dirPath, entry.name));
+    const valid = parsed.ok && parsed.value && typeof parsed.value === 'object' && !Array.isArray(parsed.value);
+    records.push(valid ? { key, ok: true, value: parsed.value } : { key, ok: false, corrupt: true });
+  }
+  return records.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+}
+
 function createRootResolver(absoluteProjectDir) {
   let promise = null;
   const resolveRoot = async () => {
-    let gitDir = null;
-    try {
-      const { stdout } = await execFile('git', ['rev-parse', '--absolute-git-dir'], {
-        cwd: absoluteProjectDir,
-        timeout: GIT_PROBE_TIMEOUT_MS,
-      });
-      const value = String(stdout).trim();
-      if (value !== '' && isAbsolute(value)) gitDir = value;
-    } catch {
-      gitDir = null;
-    }
-    const rootPath = gitDir
-      ? join(gitDir, 'aok-hooks', STORE_LAYOUT_VERSION)
-      : join(absoluteProjectDir, '.agents', '.hook-state', STORE_LAYOUT_VERSION);
+    const rootPath = await computeRootPath(absoluteProjectDir);
     await mkdir(rootPath, { recursive: true });
     return rootPath;
   };
@@ -327,16 +375,7 @@ export function createStore(options = {}) {
   // Unresolved identity quarantines by event id (worktree never quarantines), so no later
   // event can claim these writes and identity is never silently coarsened.
   const quarantined = missingIds.length > 0;
-  const areaName = `wt-${hashSegment(`${ids.repoId ?? ''}\u0000${ids.worktreeId ?? ''}`)}`;
-  const scopeDirectoryName = quarantined
-    ? `quarantine-${hashSegment(`quarantine\u0000${level}\u0000${ids.eventId ?? ''}`)}`
-    : level === 'worktree'
-      ? 'worktree'
-      : level === 'change'
-        ? `change-${hashSegment(ids.changeId)}`
-        : level === 'session'
-          ? `session-${hashSegment(ids.sessionId)}`
-          : `agent-${hashSegment(`${ids.sessionId ?? ''}\u0000${ids.agentId ?? ''}`)}`;
+  const { areaName, scopeDirectoryName } = scopeLocation(level, ids, missingIds);
   const scopeKey = `${areaName}/${scopeDirectoryName}`;
   const lockOptions = { timeoutMs: lockTimeoutMs, staleMs: staleLockMs, pollMs: lockPollMs };
   const retentionOptions = { retentionDays, retentionMaxBytes, pruneIntervalMs };

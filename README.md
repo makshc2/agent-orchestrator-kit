@@ -595,6 +595,15 @@ npx agent-orchestrator-kit sync --owned --target all
 
 Set `hooks.enabled: true` and `hooks.mode: observe` before the trial. `hooks verify` runs `verifier.test_command` when the session is bound and reuses a fresh record; an ordinary file write does not start that command. `hooks complete` only stores a receipt with `--confirm-handoff` after you have read the handoff. A later substantive outcome invalidates it, and an agent end stays pending until the worker rechecks. Cursor and Amp can ask for at most one follow-up per work epoch and two for that task and session. Claude's parent stop cannot do that, so rerun `hooks complete` yourself. `sync --owned` keeps a local edit and exits nonzero on a conflict; `update --sync` does the same delivery and skips the shell-sync hint.
 
+For a PR, export a read-only snapshot of the current checks:
+
+```bash
+npx agent-orchestrator-kit hooks report --change <name>           # Markdown
+npx agent-orchestrator-kit hooks report --change <name> --json    # version 1 JSON
+```
+
+Each check is `PASS`, `FAIL`, `TIMEOUT`, `STALE`, `SKIPPED` or `UNAVAILABLE`; a narrowed pass never counts as full, and manual runs without a record stay `UNAVAILABLE`. `--input <file>` adds reviewer-authored links and findings (v1 JSON, public-safe summaries). The `quality: quick|full …` line in the latest handoff is a historical session summary, shown apart from current checks; Quick needs no export. Local worktree records only. See [docs/agent-hooks.md](docs/agent-hooks.md#pr-evidence-report-read-only).
+
 Disable the trial without removing the Git pre-commit gate:
 
 ```bash
@@ -1224,6 +1233,11 @@ The kit moves toward an Agentic Factory in four phases. **One phase = one OpenSp
 Phase bounds and non-goals: [`openspec/specs/agentic-factory-roadmap/spec.md`](openspec/specs/agentic-factory-roadmap/spec.md).
 
 ## Changelog
+
+### 0.25.0
+- **Codex is a fourth client.** The kit detects a Codex parent or a fresh rollout, generates `$opsx-*` skills, and writes project agents to `.codex/agents`. Codex 0.145.0 or newer is required (`spawn_agent` selects an agent by `name`). The kit does not install `~/.codex/prompts`.
+- **Spend, hooks, and MCP.** Rollout tokens land in the `codex` bucket. `hooks enable --client codex` is opt-in. `sync` / `update` / `memory-setup` seed the memory launcher in `.codex/config.toml`; `mcp-setup` adds browser and the detected VCS server only.
+- Upgrade: `npx agent-orchestrator-kit@latest update`, then `sh scripts/sync-local-agent-skills.sh`. Cursor, Claude Code, and Amp stay as they were.
 
 ### 0.23.0
 - **Opt-in agent hook runtime.** `hooks enable --client cursor|claude|amp` delivers bound stack skills, a metrics-neutral recovery briefing, and a local audit. Off by default, and separate from the Git pre-commit gate. See [Agent hook runtime](#agent-hook-runtime-optional-off-by-default).

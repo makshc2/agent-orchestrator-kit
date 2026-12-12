@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "change": "add-pr-evidence-report",
+  "seq": 1,
+  "savedAt": "2026-12-12T08:54:39.382Z",
+  "role": null,
+  "done": "1.1–2.4 implemented; npm test 723/723",
+  "blocked": "",
+  "next": "PR review, then archive",
+  "task": "2.4",
+  "decisions": [],
+  "snapshot": {
+    "tasks": {
+      "total": 7,
+      "done": 7
+    },
+    "review": "APPROVE",
+    "head": "3ba0737b85d2b4891ccb63b333ebbcad791b4123",
+    "handoffSha256": "017115da478551546d2c945f95579aa0692fc5b499928c093cf351576f9a5326"
+  },
+  "contentDigest": "f2960bcf5817e510318e2fc633f69546a8e7a7133491fb7f643a97f1796b658e",
+  "digest": "b4a14d63ed100ca78f1cdc233a6d133d5ec40681959f0e8f66679ca32947bbac"
+}
