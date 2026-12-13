@@ -1,0 +1,281 @@
+{
+  "version": 2,
+  "change": "add-factory-consumer-cli",
+  "createdAt": "2026-12-13T09:12:21.787Z",
+  "updatedAt": "2026-12-13T12:46:49.827Z",
+  "archivedAt": null,
+  "spend": {
+    "inputTokens": 9051265,
+    "outputTokens": 21694,
+    "totalTokens": 9072959,
+    "costUsd": null,
+    "costUsdEstimated": 9.6633,
+    "costUsdTotal": 9.6633,
+    "cacheReadTokens": 8862916,
+    "cacheCreationTokens": null
+  },
+  "spendByPlatform": {
+    "cursor": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    },
+    "claude": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    },
+    "amp": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    },
+    "codex": {
+      "inputTokens": 9051265,
+      "outputTokens": 21694,
+      "totalTokens": 9072959,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": 9.6633,
+      "costUsdTotal": 9.6633,
+      "cacheReadTokens": 8862916,
+      "cacheCreationTokens": null,
+      "source": "codex-rollout"
+    }
+  },
+  "spendByModel": [
+    {
+      "model": "gpt-6",
+      "platform": "codex",
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null
+    },
+    {
+      "model": "gpt-6.3-astra",
+      "platform": "codex",
+      "inputTokens": 30521001,
+      "outputTokens": 75008,
+      "totalTokens": 30596009,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": 9.6633,
+      "costUsdTotal": 9.6633,
+      "cacheReadTokens": 30117444,
+      "cacheCreationTokens": null
+    }
+  ],
+  "totals": {
+    "sessions": 3,
+    "durationMs": 12863355,
+    "leadTimeMs": 12868040,
+    "cloudSessions": 0
+  },
+  "phases": {
+    "spec": {
+      "sessions": 1,
+      "durationMs": 0,
+      "startedAt": "2026-12-13T09:12:21.787Z",
+      "endedAt": "2026-12-13T09:12:21.787Z",
+      "leadTimeMs": 0,
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "agents": [
+        "Architect"
+      ],
+      "models": [
+        "gpt-6"
+      ]
+    },
+    "review": {
+      "sessions": 1,
+      "durationMs": 62472,
+      "startedAt": "2026-12-13T09:12:23.302Z",
+      "endedAt": "2026-12-13T09:13:25.774Z",
+      "leadTimeMs": 62472,
+      "inputTokens": 716295,
+      "outputTokens": 3915,
+      "totalTokens": 720210,
+      "costUsd": null,
+      "costUsdEstimated": 7.1331,
+      "costUsdTotal": 7.1331,
+      "cacheReadTokens": 607872,
+      "cacheCreationTokens": null,
+      "agents": [
+        "Spec Reviewer"
+      ],
+      "models": [
+        "gpt-6.3-astra"
+      ]
+    },
+    "apply": {
+      "sessions": 1,
+      "durationMs": 12800883,
+      "startedAt": "2026-12-13T09:13:28.944Z",
+      "endedAt": "2026-12-13T12:46:49.827Z",
+      "leadTimeMs": 12800883,
+      "inputTokens": 8334970,
+      "outputTokens": 17779,
+      "totalTokens": 8352749,
+      "costUsd": null,
+      "costUsdEstimated": 2.5302,
+      "costUsdTotal": 2.5302,
+      "cacheReadTokens": 8255044,
+      "cacheCreationTokens": null,
+      "agents": [
+        "Implementer"
+      ],
+      "models": [
+        "gpt-6.3-astra"
+      ]
+    }
+  },
+  "sessions": [
+    {
+      "startedAt": "2026-12-13T09:12:21.787Z",
+      "endedAt": "2026-12-13T09:12:21.787Z",
+      "durationMs": 0,
+      "role": "Architect",
+      "phase": "spec",
+      "runtime": "local",
+      "agentId": "none",
+      "model": "gpt-6",
+      "platform": "codex",
+      "threadId": null,
+      "tasks": "0/7",
+      "sourceIds": [],
+      "sourceTotals": {},
+      "byModel": [],
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "spendSource": "unreported",
+      "costUsdTotal": null
+    },
+    {
+      "startedAt": "2026-12-13T09:12:23.302Z",
+      "endedAt": "2026-12-13T09:13:25.774Z",
+      "durationMs": 62472,
+      "role": "Spec Reviewer",
+      "phase": "review",
+      "runtime": "local",
+      "agentId": "none",
+      "model": "gpt-6.3-astra",
+      "platform": "codex",
+      "threadId": "01a26bbf-75e9-7a93-94d4-87fb3112d188",
+      "tasks": "0/7",
+      "sourceIds": [
+        "01a26bbf-75e9-7a93-94d4-87fb3112d188"
+      ],
+      "sourceTotals": {
+        "01a26bbf-75e9-7a93-94d4-87fb3112d188": 21754820
+      },
+      "byModel": [
+        {
+          "model": "gpt-6.3-astra",
+          "platform": "codex",
+          "inputTokens": 22186031,
+          "outputTokens": 57229,
+          "totalTokens": 22243260,
+          "costUsd": null,
+          "costUsdEstimated": 7.1331,
+          "cacheReadTokens": 21862400,
+          "cacheCreationTokens": null,
+          "costSource": "api-estimate-fallback"
+        }
+      ],
+      "inputTokens": 716295,
+      "outputTokens": 3915,
+      "totalTokens": 720210,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": 7.1331,
+      "cacheReadTokens": 607872,
+      "cacheCreationTokens": null,
+      "spendSource": "adapter",
+      "costUsdTotal": 7.1331
+    },
+    {
+      "startedAt": "2026-12-13T09:13:28.944Z",
+      "endedAt": "2026-12-13T12:46:49.827Z",
+      "durationMs": 12800883,
+      "role": "Implementer",
+      "phase": "apply",
+      "runtime": "local",
+      "agentId": "none",
+      "model": "gpt-6.3-astra",
+      "platform": "codex",
+      "threadId": "01a26bbf-75e9-7a93-94d4-87fb3112d188",
+      "tasks": "7/7",
+      "sourceIds": [
+        "01a26bbf-75e9-7a93-94d4-87fb3112d188"
+      ],
+      "sourceTotals": {
+        "01a26bbf-75e9-7a93-94d4-87fb3112d188": 30107569
+      },
+      "byModel": [
+        {
+          "model": "gpt-6.3-astra",
+          "platform": "codex",
+          "inputTokens": 8334970,
+          "outputTokens": 17779,
+          "totalTokens": 8352749,
+          "costUsd": null,
+          "costUsdEstimated": 2.5302,
+          "cacheReadTokens": 8255044,
+          "cacheCreationTokens": null,
+          "costSource": "api-estimate-fallback"
+        }
+      ],
+      "inputTokens": 8334970,
+      "outputTokens": 17779,
+      "totalTokens": 8352749,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": 2.5302,
+      "cacheReadTokens": 8255044,
+      "cacheCreationTokens": null,
+      "spendSource": "adapter",
+      "costUsdTotal": 2.5302
+    }
+  ],
+  "pending": null
+}

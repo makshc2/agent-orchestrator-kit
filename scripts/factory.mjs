@@ -8,9 +8,9 @@ import { reviewVerdicts } from '../bin/review-verdict.js';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = path => readFileSync(path, 'utf8');
 
-function cli(...args) {
-  return spawnSync(process.execPath, ['bin/agent-orchestrator.js', ...args], {
-    cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+export function runKit(cwd, ...args) {
+  return spawnSync(process.execPath, [join(root, 'bin/agent-orchestrator.js'), ...args], {
+    cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
   });
 }
 
@@ -61,7 +61,7 @@ function safeChecks(report) {
   }));
 }
 
-export function factory([action, name, ...options], cwd = root, run = cli) {
+export function factory([action, name, ...options], cwd = root, run = (...args) => runKit(cwd, ...args)) {
   if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name ?? '') || name === 'archive') throw Error('Invalid change');
   if (!['start', 'verify'].includes(action)) throw Error('Expected start or verify');
   let interventions = null;

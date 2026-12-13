@@ -1,0 +1,140 @@
+{
+  "version": 2,
+  "change": "explore-factory-phase-4",
+  "createdAt": "2026-12-13T08:53:18.891Z",
+  "updatedAt": "2026-12-13T08:53:18.891Z",
+  "archivedAt": null,
+  "spend": {
+    "inputTokens": null,
+    "outputTokens": null,
+    "totalTokens": null,
+    "costUsd": null,
+    "costUsdEstimated": null,
+    "costUsdTotal": null,
+    "cacheReadTokens": null,
+    "cacheCreationTokens": null
+  },
+  "spendByPlatform": {
+    "cursor": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    },
+    "claude": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    },
+    "amp": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    },
+    "codex": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    }
+  },
+  "spendByModel": [
+    {
+      "model": "gpt-6",
+      "platform": "codex",
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null
+    }
+  ],
+  "totals": {
+    "sessions": 1,
+    "durationMs": 0,
+    "leadTimeMs": 0,
+    "cloudSessions": 0
+  },
+  "phases": {
+    "explore": {
+      "sessions": 1,
+      "durationMs": 0,
+      "startedAt": "2026-12-13T08:53:18.891Z",
+      "endedAt": "2026-12-13T08:53:18.891Z",
+      "leadTimeMs": 0,
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "agents": [
+        "Explorer"
+      ],
+      "models": [
+        "gpt-6"
+      ]
+    }
+  },
+  "sessions": [
+    {
+      "startedAt": "2026-12-13T08:53:18.891Z",
+      "endedAt": "2026-12-13T08:53:18.891Z",
+      "durationMs": 0,
+      "role": "Explorer",
+      "phase": "explore",
+      "runtime": "local",
+      "agentId": "none",
+      "model": "gpt-6",
+      "platform": "codex",
+      "threadId": null,
+      "tasks": null,
+      "sourceIds": [],
+      "sourceTotals": {},
+      "byModel": [],
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "spendSource": "unreported",
+      "costUsdTotal": null
+    }
+  ],
+  "pending": null
+}

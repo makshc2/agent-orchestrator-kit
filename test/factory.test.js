@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { factory } from '../scripts/factory.mjs';
+import { factory, runKit } from '../scripts/factory.mjs';
 
 function fixture(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'kit-factory-'));
@@ -168,4 +168,11 @@ test('missing spec after report fails safely and counts the attempt', t => {
   });
   assert.deepEqual([result.passed, result.planDrift, result.attempts], [false, true, 1]);
   assert.ok(!JSON.stringify(result).includes(cwd));
+});
+
+test('nested kit command uses the package entrypoint in the supplied directory', t => {
+  const { cwd } = fixture(t);
+  const result = runKit(cwd, 'gate-check', '--review-md', 'demo');
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /Previous findings/);
 });

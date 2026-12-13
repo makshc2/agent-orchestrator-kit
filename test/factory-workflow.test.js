@@ -199,3 +199,12 @@ test('last reservation cannot be retried but can still be reconciled', t => {
   assert.equal(invoke('resume').phase, 'verified');
   assert.equal(options.calls, 1);
 });
+
+test('relative intake and default start use the consumer context', t => {
+  const { cwd, deps, intake } = fixture(t);
+  intake({ quick: false });
+  const result = workflow(['intake', 'demo', 'ticket.json'], deps);
+  assert.equal(result.phase, 'proposal');
+  assert.equal(result.next, '/opsx:propose demo');
+  assert.throws(() => workflow(['start', 'demo'], { cwd }), /Failed gate/);
+});

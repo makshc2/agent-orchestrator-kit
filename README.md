@@ -165,6 +165,38 @@ This copies `.agents/` to your local IDE directories (not committed to git).
 
 The CLI commands `init`, `update` and `sync` also regenerate the `session-start`, `session-exit` and `routing` blocks of `.agents/skills/agent-orchestration/SKILL.md` from `.agents/rules/session-handoff.mdc` and `agent-orchestration.mdc`; edit the rule, not the block. `./scripts/sync-local-agent-skills.sh` only copies files and does not regenerate the blocks, so after editing a rule run `npx agent-orchestrator-kit sync`. A project installed before the blocks existed has a skill without markers: run `npx agent-orchestrator-kit update` once.
 
+## Local Factory workflow
+
+Run the installed CLI from the consumer's Git project root. Install the kit and OpenSpec locally, initialize the project as described above, and set `verifier.test_command` in `.agents/orchestrator.yaml` to a trusted full test command. The local workflow uses your existing OpenSpec roles and runs project checks on request. It does not start a model or open a PR.
+
+For a Standard run, choose a new change name and write the ticket outside the worktree. In a POSIX shell, keep the same name throughout the following steps.
+
+```sh
+name=validate-import-names
+ticket=$(mktemp)
+printf '%s\n' '{"description":"Reject blank import names","files":4,"quick":false,"local":true,"knownCheck":true,"highRisk":false,"budget":2}' > "$ticket"
+npx agent-orchestrator-kit factory intake "$name" "$ticket"
+```
+
+Follow the returned `/opsx:propose` action, then get independent specification review. Include design, tasks, delta specs, review with APPROVE and apply notes. For Quick, follow `/opsx:quick` and its existing hook verification flow instead. Mark high-risk work with `highRisk: true` to select Strict.
+
+```sh
+npx agent-orchestrator-kit factory start "$name"
+# Apply the reviewed plan. Leave the final task unchecked.
+npx agent-orchestrator-kit factory verify "$name"
+# Only after phase verified, complete the final checkbox.
+npx agent-orchestrator-kit factory resume "$name"
+npx agent-orchestrator-kit factory report "$name"
+```
+
+For Strict, obtain independent code review before **each** verification and use `factory verify NAME --reviewed` in place of the verification above. The flag records operator acknowledgement. The CLI cannot establish reviewer independence.
+
+Workflow commands print a JSON result on successful transitions. Failed checks return a nonzero exit code. After interruption, use `factory resume NAME` to inspect the recorded attempt and evidence without running tests. Follow the returned guidance. Verification attempts include interrupted launches and default to two. The budget covers verification attempts only. Keep the final task pending until checks pass. Changed inputs can invalidate a previous PASS. Only `human-pr` indicates readiness for human review.
+
+Keep private records under `.agents/factory/` with the local hook store. The workflow adds an ignore rule if missing and refuses tracked state or ineffective exclusions. Keep your ticket free of secrets. Intake accepts a ticket ID or description. Retain its identity and budget when updating scope.
+
+Read-only reporting also works before intake for an active change. Use `npx agent-orchestrator-kit factory report NAME --json` for JSON or add `--input ../review.json` for reviewer-authored links and findings in the [hooks report format](docs/agent-hooks.md). Relative paths resolve from the invocation directory.
+
 ## What Gets Installed
 
 ```

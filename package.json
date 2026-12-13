@@ -35,6 +35,8 @@
   },
   "files": [
     "bin/",
+    "scripts/factory.mjs",
+    "scripts/factory-workflow.mjs",
     "templates/",
     "!templates/.cursor",
     "profiles/",

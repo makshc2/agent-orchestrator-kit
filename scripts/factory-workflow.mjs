@@ -1,5 +1,4 @@
-import { spawnSync } from 'node:child_process';
-import { factory } from './factory.mjs';
+import { factory, runKit } from './factory.mjs';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -35,10 +34,8 @@ function save(file, state) {
   renameSync(tmp, file);
 }
 
-function currentChecks(name) {
-  const result = spawnSync(process.execPath, [
-    'bin/agent-orchestrator.js', 'hooks', 'report', '--change', name, '--json',
-  ], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+function currentChecks(cwd, name) {
+  const result = runKit(cwd, 'hooks', 'report', '--change', name, '--json');
   if (result.status !== 0) return [];
   return JSON.parse(result.stdout).checks;
 }
@@ -57,7 +54,8 @@ function sameRun(state, record) {
 }
 
 export function workflow([action, name, ...args], {
-  cwd = root, execute = factory, report = currentChecks,
+  cwd = root, execute = args => factory(args, cwd), report = id => currentChecks(cwd, id),
+  prepareStore, commandPrefix = '',
 } = {}) {
   if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name ?? '') || name.length > 100 || name === 'archive') throw Error('Invalid name');
   const reviewed = action === 'verify' && args.length === 1 && args[0] === '--reviewed';
@@ -69,11 +67,12 @@ export function workflow([action, name, ...args], {
   const file = join(dir, name + '.json');
   const factoryFile = join(dir, '..', name + '.json');
   const prior = existsSync(file) ? load(file) : null;
-  const state = action === 'intake' ? intake(load(args[0]), prior) : prior;
+  const state = action === 'intake' ? intake(load(resolve(cwd, args[0])), prior) : prior;
   if (!state) throw Error('Run intake first');
+  prepareStore?.(cwd);
   const quick = state.tier === 'Quick';
   const strict = state.tier === 'Strict';
-  const launch = 'verify ' + name + (strict ? ' --reviewed' : '');
+  const launch = commandPrefix + 'verify ' + name + (strict ? ' --reviewed' : '');
 
   function finish(phase, next, failed = false) {
     state.phase = phase;
@@ -91,7 +90,7 @@ export function workflow([action, name, ...args], {
   function completion() {
     const tasks = taskStatus(cwd, name);
     if (tasks === 'done') return finish('human-pr', 'Human PR review');
-    if (tasks === 'pending') return finish('verified', 'Complete remaining tasks and resume ' + name);
+    if (tasks === 'pending') return finish('verified', 'Complete remaining tasks and ' + commandPrefix + 'resume ' + name);
     return finish('inspect', 'Inspect missing tasks', true);
   }
 
@@ -118,7 +117,7 @@ export function workflow([action, name, ...args], {
     return finish('proposal', '/opsx:propose ' + name);
   }
   const record = existsSync(factoryFile) ? load(factoryFile) : null;
-  if (!sameRun(state, record)) return finish('inspect', 'Check plan and repeat start ' + name, true);
+  if (!sameRun(state, record)) return finish('inspect', 'Check plan and repeat ' + commandPrefix + 'start ' + name, true);
 
   // A reservation belongs only to the very next invocation on this run.
   const interrupted = state.reservation !== undefined;
@@ -153,7 +152,7 @@ export function workflow([action, name, ...args], {
   const expectedAttempt = state.reservation + 1;
   delete state.reservation;
   if (!sameRun(state, result) || result.attempts !== expectedAttempt || !result.passed || !fresh()) {
-    return finish('failed', 'Inspect factory evidence and resume ' + name, true);
+    return finish('failed', 'Inspect factory evidence and ' + commandPrefix + 'resume ' + name, true);
   }
   state.success = result.attempts;
   return completion();
@@ -161,7 +160,9 @@ export function workflow([action, name, ...args], {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    const result = workflow(process.argv.slice(2));
+    const args = process.argv.slice(2);
+    if (args[0] === 'intake' && args[2]) args[2] = resolve(args[2]);
+    const result = workflow(args);
     console.log(JSON.stringify(result));
     if (result.failed) process.exitCode = 1;
   } catch (error) {

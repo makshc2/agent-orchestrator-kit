@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { Command, program } from 'commander';
 import pc from 'picocolors';
-import { readFileSync, existsSync, mkdirSync, copyFileSync, readdirSync, statSync, writeFileSync, rmSync, renameSync, chmodSync, realpathSync } from 'fs';
+import { readFileSync, lstatSync, existsSync, mkdirSync, copyFileSync, readdirSync, statSync, writeFileSync, rmSync, renameSync, chmodSync, realpathSync } from 'fs';
 import { join, dirname, basename, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { execSync, execFileSync } from 'child_process';
@@ -113,6 +113,7 @@ const GITIGNORE_LINES = [
   '.agents/github.local.env',
   '.agents/gitlab.local.env',
   '.agents/spend/',
+  '.agents/factory/',
 ];
 
 const FIGMA_ENV_REL = join('.agents', 'figma.local.env');
@@ -301,7 +302,7 @@ function gitignoreLines(content) {
   return content.split('\n').map((l) => l.trim()).filter(Boolean);
 }
 
-function mergeGitignore(projectDir, lines) {
+function mergeGitignore(projectDir, lines, { silent = false } = {}) {
   const gitignorePath = join(projectDir, '.gitignore');
   const raw = existsSync(gitignorePath) ? readFileSync(gitignorePath, 'utf-8') : '';
   const existing = gitignoreLines(raw);
@@ -309,7 +310,7 @@ function mergeGitignore(projectDir, lines) {
   if (toAdd.length === 0) return;
   const prefix = raw.length > 0 && !raw.endsWith('\n') ? '\n' : '';
   writeFileSync(gitignorePath, raw + prefix + toAdd.join('\n') + '\n');
-  log.ok('.gitignore updated');
+  if (!silent) log.ok('.gitignore updated');
 }
 
 function parseEnvFile(filePath) {
@@ -5526,37 +5527,95 @@ hooksCommand
     if (result.record?.reason) log.info(result.record.reason);
   });
 
-hooksCommand
+// Keep the report path independent of intake and private state creation.
+async function printEvidence(opts) {
+  const projectDir = process.cwd();
+  try {
+    let input;
+    if (opts.input) {
+      let text;
+      try {
+        text = readFileSync(resolve(projectDir, opts.input), 'utf8');
+      } catch {
+        throw new ReportInputError('cannot read --input file');
+      }
+      try {
+        input = JSON.parse(text);
+      } catch {
+        throw new ReportInputError('--input is not valid JSON');
+      }
+    }
+    const report = await buildReport({ projectDir, ids: scopeIds(projectDir), changeId: opts.change, input });
+    process.stdout.write(opts.json ? renderJson(report) : renderMarkdown(report));
+  } catch (error) {
+    const message = error instanceof ReportInputError ? error.message : 'report failed';
+    process.stderr.write(`hooks report: ${message}\n`);
+    process.exitCode = 1;
+  }
+}
+
+function evidenceOptions(command) {
+  return command
+    .option('--input <file>', 'reviewer-authored v1 JSON with links and findings (keep it outside the worktree)')
+    .option('--json', 'version 1 JSON instead of Markdown');
+}
+
+evidenceOptions(hooksCommand
   .command('report')
   .description('Read-only PR evidence report for an active change (Markdown, or version 1 JSON with --json); never runs checks or writes state')
-  .requiredOption('--change <name>', 'active OpenSpec change')
-  .option('--input <file>', 'reviewer-authored v1 JSON with links and findings (keep it outside the worktree)')
-  .option('--json', 'version 1 JSON instead of Markdown')
-  .action(async (opts) => {
-    const projectDir = process.cwd();
-    try {
-      let input;
-      if (opts.input) {
-        let text;
-        try {
-          text = readFileSync(resolve(projectDir, opts.input), 'utf8');
-        } catch {
-          throw new ReportInputError('cannot read --input file');
-        }
-        try {
-          input = JSON.parse(text);
-        } catch {
-          throw new ReportInputError('--input is not valid JSON');
-        }
-      }
-      const report = await buildReport({ projectDir, ids: scopeIds(projectDir), changeId: opts.change, input });
-      process.stdout.write(opts.json ? renderJson(report) : renderMarkdown(report));
-    } catch (error) {
-      const message = error instanceof ReportInputError ? error.message : 'report failed';
-      process.stderr.write(`hooks report: ${message}\n`);
-      process.exitCode = 1;
+  .requiredOption('--change <name>', 'active OpenSpec change'))
+  .action(printEvidence);
+
+function prepareFactoryStore(cwd) {
+  const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' });
+  const store = '.agents/factory/';
+  for (const path of ['.agents', '.agents/factory', '.agents/factory/workflows', '.gitignore']) {
+    if (lstatSync(join(cwd, path), { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw Error('Factory state and ignore paths must not be symbolic links');
     }
-  });
+  }
+  if (git('ls-files', '--', store)) throw Error('Factory state must not be tracked by Git');
+  mergeGitignore(cwd, [store], { silent: true });
+  try {
+    git('check-ignore', '--quiet', '--', store);
+  } catch {
+    throw Error('Git must ignore .agents/factory/ before Factory can save private state');
+  }
+}
+
+const factoryCommand = program.command('factory').description('Run the local Factory workflow in this project');
+
+async function runWorkflow(...args) {
+  try {
+    const { workflow } = await import('../scripts/factory-workflow.mjs');
+    const result = workflow(args, {
+      cwd: process.cwd(), prepareStore: prepareFactoryStore, commandPrefix: 'npx agent-orchestrator-kit factory ',
+    });
+    console.log(JSON.stringify(result));
+    if (result.failed) process.exitCode = 1;
+  } catch (error) {
+    // JSON.parse diagnostics can include private ticket or checkpoint text.
+    console.error(error instanceof SyntaxError ? 'Invalid Factory JSON' : error.message);
+    process.exitCode = 1;
+  }
+}
+
+factoryCommand.command('intake <name> <file>').allowExcessArguments(false)
+  .description('Route a JSON ticket to Quick, Standard or Strict')
+  .action((name, file) => runWorkflow('intake', name, file));
+factoryCommand.command('start <name>').allowExcessArguments(false)
+  .description('Check the approved plan before implementation')
+  .action(name => runWorkflow('start', name));
+factoryCommand.command('verify <name>').allowExcessArguments(false)
+  .description('Run configured checks before completing the last task')
+  .option('--reviewed', 'confirm independent code review for Strict')
+  .action((name, opts) => runWorkflow('verify', name, ...(opts.reviewed ? ['--reviewed'] : [])));
+factoryCommand.command('resume <name>').allowExcessArguments(false)
+  .description('Recover progress and check evidence freshness without running checks')
+  .action(name => runWorkflow('resume', name));
+evidenceOptions(factoryCommand.command('report <name>').allowExcessArguments(false)
+  .description('Read PR evidence without running checks or changing state'))
+  .action((name, opts) => printEvidence({ ...opts, change: name }));
 
 hooksCommand
   .command('complete')
