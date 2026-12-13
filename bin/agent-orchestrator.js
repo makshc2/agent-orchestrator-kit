@@ -2,7 +2,8 @@
 import { Command, program } from 'commander';
 import pc from 'picocolors';
 import { readFileSync, lstatSync, existsSync, mkdirSync, copyFileSync, readdirSync, statSync, writeFileSync, rmSync, renameSync, chmodSync, realpathSync } from 'fs';
-import { join, dirname, basename, resolve } from 'path';
+import { join, dirname, basename, resolve, isAbsolute } from 'path';
+import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'url';
 import { execSync, execFileSync } from 'child_process';
 import { reviewVerdicts } from './review-verdict.js';
@@ -420,11 +421,6 @@ function memoryServerConfig() {
   return { command: 'node', args: [MEMORY_LAUNCHER_REL.replace(/\\/g, '/')] };
 }
 
-function isMemoryLauncher(server) {
-  const args = server?.args || [];
-  return server?.command === 'node' && args.some((arg) => String(arg).includes('memory-mcp-launcher.cjs'));
-}
-
 function refreshMemoryManagedFiles(projectDir) {
   const templateDir = join(KIT_ROOT, 'templates');
   for (const rel of MEMORY_MANAGED_PATHS) {
@@ -728,63 +724,72 @@ function readJsonFile(filePath) {
   }
 }
 
-function stripMcpServers(filePath, serversKey, names) {
-  if (!existsSync(filePath) || !names.length) return;
-  const cfg = readJsonFile(filePath);
-  if (!cfg) return;
-  const servers = cfg[serversKey] || {};
-  let changed = false;
-  for (const name of names) {
-    if (servers[name]) {
-      delete servers[name];
+const MCP_JSON_CLIENTS = [
+  { file: '.cursor/mcp.json', key: 'mcpServers', example: MCP_EXAMPLE_REL, cursor: true },
+  { file: '.mcp.json', key: 'mcpServers', example: MCP_EXAMPLE_REL },
+  { file: '.amp/settings.json', key: 'amp.mcpServers', example: AMP_EXAMPLE_REL, amp: true },
+];
+const LEGACY_MEMORY = {
+  command: 'npx',
+  args: ['-y', '@modelcontextprotocol/server-memory'],
+  env: { MEMORY_FILE_PATH: '.cursor/memory.json' },
+};
+
+function isManagedLauncher(server, relative, amp) {
+  if (server?.command !== 'node' || Object.keys(server).length !== 2 ||
+      !Array.isArray(server.args) || server.args.length !== 1) return false;
+  const [arg] = server.args;
+  // An Amp project may have moved since the previous setup.
+  return arg === relative || (amp && typeof arg === 'string' && isAbsolute(arg) &&
+    arg.replace(/\\/g, '/').endsWith('/' + relative));
+}
+
+function mergeMcpJson(projectDir, setup) {
+  const configs = { memory: memoryServerConfig(), ...MCP_SERVER_CONFIGS };
+  for (const { file, key, example, amp, cursor } of MCP_JSON_CLIENTS) {
+    const path = join(projectDir, file);
+    const fresh = !existsSync(path);
+    const cfg = readJsonFile(fresh ? join(projectDir, example) : path);
+    const isMap = value => value && typeof value === 'object' && !Array.isArray(value);
+    if (!isMap(cfg) || (Object.hasOwn(cfg, key) && !isMap(cfg[key]))) {
+      log.warn(`${file} invalid JSON or server map — skipped`);
+      continue;
+    }
+    const servers = cfg[key] ??= {};
+    if (fresh) {
+      for (const name of OPTIONAL_MCP_SEED_STRIP) delete servers[name];
+    }
+    let changed = fresh;
+    for (const [name, server] of Object.entries(configs)) {
+      const present = Object.hasOwn(servers, name);
+      const required = name === 'memory' || setup?.vcs === name || (name === 'browser' && setup?.browser);
+      const remove = setup && (name === 'github' || name === 'gitlab') && !required;
+      if (!present && !required) continue;
+      const current = servers[name];
+      const [relative] = server.args;
+      const legacy = name === 'memory' && !cursor && isDeepStrictEqual(current, LEGACY_MEMORY);
+      if (present && !legacy && !isManagedLauncher(current, relative, amp)) {
+        log.warn(`${file} conflicting ${name} server — kept existing entry`);
+        continue;
+      }
+      if (remove) {
+        delete servers[name];
+      } else {
+        const desired = amp ? { command: 'node', args: [resolve(projectDir, relative)] } : server;
+        if (isDeepStrictEqual(current, desired)) continue;
+        servers[name] = desired;
+      }
       changed = true;
     }
+    if (changed) {
+      writeJsonFile(path, cfg);
+      log.ok(`${file} ${fresh ? 'created from example' : 'updated'}`);
+    }
   }
-  if (!changed) return;
-  cfg[serversKey] = servers;
-  writeJsonFile(filePath, cfg);
-}
-
-function seedLiveMcpFromExample(livePath, examplePath, serversKey, stripNames, label) {
-  if (existsSync(livePath) || !existsSync(examplePath)) return false;
-  copyFileSync(examplePath, livePath);
-  stripMcpServers(livePath, serversKey, stripNames);
-  log.ok(`${label} created from example`);
-  return true;
-}
-
-function upsertMcpServer(cfg, key, name, server, label) {
-  const servers = cfg[key] || {};
-  if (servers[name]) {
-    log.ok(`${label} already has ${name} server`);
-  } else {
-    servers[name] = server;
-    log.ok(`${label} ← added ${name} server`);
-  }
-  cfg[key] = servers;
-  return cfg;
-}
-
-function writeMcpServerEntry(filePath, serversKey, name, server, label) {
-  if (!existsSync(filePath)) return;
-  const cfg = readJsonFile(filePath);
-  if (!cfg) {
-    log.warn(`${label} present but invalid JSON — merge ${name} server manually from .agents/mcp.json.example`);
-    return;
-  }
-  writeJsonFile(filePath, upsertMcpServer(cfg, serversKey, name, server, label));
 }
 
 function liveMcpHasServer(projectDir, name) {
-  const cursor = readJsonFile(join(projectDir, '.mcp.json'));
-  const amp = readJsonFile(join(projectDir, '.amp', 'settings.json'));
-  return Boolean(cursor?.mcpServers?.[name] || amp?.['amp.mcpServers']?.[name]);
-}
-
-function undetectedVcsNames(kind) {
-  if (kind === 'github') return ['gitlab'];
-  if (kind === 'gitlab') return ['github'];
-  return ['github', 'gitlab'];
+  return MCP_JSON_CLIENTS.some(({ file, key }) => readJsonFile(join(projectDir, file))?.[key]?.[name]);
 }
 
 function parseMcpInventory(content) {
@@ -937,32 +942,13 @@ function runMcpSetup(projectDir, { vcs = '', browser = true } = {}) {
     }
   }
 
-  const cursorPath = join(projectDir, '.mcp.json');
-  const ampPath = join(projectDir, '.amp', 'settings.json');
-  const cursorExample = join(projectDir, MCP_EXAMPLE_REL);
-  const ampExample = join(projectDir, AMP_EXAMPLE_REL);
-  const stripOnCreate = [...undetectedVcsNames(selected.kind), ...(browser ? [] : ['browser'])];
-  seedLiveMcpFromExample(cursorPath, cursorExample, 'mcpServers', stripOnCreate, '.mcp.json');
-  mkdirSync(join(projectDir, '.amp'), { recursive: true });
-  seedLiveMcpFromExample(ampPath, ampExample, 'amp.mcpServers', stripOnCreate, '.amp/settings.json');
+  mergeMcpJson(projectDir, { vcs: selected.kind, browser });
 
   const namesToAdd = [];
   if (selected.kind === 'github' || selected.kind === 'gitlab') namesToAdd.push(selected.kind);
   if (browser) namesToAdd.push('browser');
   for (const name of namesToAdd) {
-    const server = MCP_SERVER_CONFIGS[name];
-    writeMcpServerEntry(cursorPath, 'mcpServers', name, server, '.mcp.json');
-    writeMcpServerEntry(ampPath, 'amp.mcpServers', name, server, '.amp/settings.json');
-  }
-  for (const name of namesToAdd) {
     upsertCodexMcpServer(projectDir, name, MCP_SERVER_CONFIGS[name]);
-  }
-
-  if (!existsSync(cursorPath)) {
-    log.warn('.mcp.json missing — copy from .agents/mcp.json.example then re-run mcp-setup');
-  }
-  if (!existsSync(ampPath)) {
-    log.warn('.amp/settings.json missing — copy from .agents/amp.settings.json.example then re-run mcp-setup');
   }
 
   log.info('Restart Cursor / Amp after saving tokens');
@@ -1083,20 +1069,6 @@ function upsertCodexMcpServer(projectDir, name, server) {
   return true;
 }
 
-function upsertMemoryServer(cfg, key, label) {
-  const servers = cfg[key] || {};
-  const current = servers.memory;
-  if (isMemoryLauncher(current)) {
-    log.ok(`${label} already uses memory launcher`);
-    cfg[key] = servers;
-    return cfg;
-  }
-  servers.memory = memoryServerConfig();
-  cfg[key] = servers;
-  log.ok(`${label} ← memory launcher (absolute MEMORY_FILE_PATH)`);
-  return cfg;
-}
-
 function ensureMemoryMcpEntry(projectDir) {
   mkdirSync(join(projectDir, '.cursor'), { recursive: true });
   const memoryFile = join(projectDir, MEMORY_FILE_REL);
@@ -1105,31 +1077,7 @@ function ensureMemoryMcpEntry(projectDir) {
     log.ok('.cursor/memory.json created');
   }
 
-  const examplePath = join(projectDir, MCP_EXAMPLE_REL);
-  const cursorPath = join(projectDir, '.mcp.json');
-  seedLiveMcpFromExample(cursorPath, examplePath, 'mcpServers', OPTIONAL_MCP_SEED_STRIP, '.mcp.json');
-  if (existsSync(cursorPath)) {
-    try {
-      const cfg = upsertMemoryServer(JSON.parse(readFileSync(cursorPath, 'utf-8')), 'mcpServers', '.mcp.json');
-      writeJsonFile(cursorPath, cfg);
-    } catch {
-      log.warn('.mcp.json present but invalid JSON — merge memory launcher from .agents/mcp.json.example');
-    }
-  }
-
-  mkdirSync(join(projectDir, '.amp'), { recursive: true });
-  const ampExample = join(projectDir, AMP_EXAMPLE_REL);
-  const ampPath = join(projectDir, '.amp', 'settings.json');
-  seedLiveMcpFromExample(ampPath, ampExample, 'amp.mcpServers', OPTIONAL_MCP_SEED_STRIP, '.amp/settings.json');
-  if (existsSync(ampPath)) {
-    try {
-      const cfg = upsertMemoryServer(JSON.parse(readFileSync(ampPath, 'utf-8')), 'amp.mcpServers', '.amp/settings.json');
-      writeJsonFile(ampPath, cfg);
-    } catch {
-      log.warn('.amp/settings.json present but invalid JSON — merge memory launcher manually');
-    }
-  }
-
+  mergeMcpJson(projectDir);
   upsertCodexMcpServer(projectDir, 'memory', memoryServerConfig());
 }
 
@@ -4613,20 +4561,6 @@ function applyInstructionMirrors(projectDir) {
   }
 }
 
-function syncAmp(projectDir) {
-  log.info('Amp Code reads .agents/ natively — subagents exposed via skill wrappers');
-  mkdirSync(join(projectDir, '.amp'), { recursive: true });
-  const ampExample = join(projectDir, AMP_EXAMPLE_REL);
-  const ampDest = join(projectDir, '.amp', 'settings.json');
-  if (seedLiveMcpFromExample(ampDest, ampExample, 'amp.mcpServers', OPTIONAL_MCP_SEED_STRIP, '.amp/settings.json')) {
-    // seeded
-  } else if (existsSync(ampDest)) {
-    log.ok('.amp/settings.json already present');
-  } else {
-    log.warn('.amp/settings.json missing — copy from .agents/amp.settings.json.example');
-  }
-}
-
 program
   .name('agent-orchestrator')
   .description('Universal AI agent orchestration kit for Cursor, Claude Code, Amp Code, and Codex')
@@ -4889,7 +4823,7 @@ program
     }
 
     if (syncAmpTarget) {
-      syncAmp(projectDir);
+      log.info('Amp Code reads .agents/ natively — subagents exposed via skill wrappers');
     }
 
     if (syncCodex) {

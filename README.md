@@ -210,7 +210,7 @@ your-project/
 ├── openspec/config.yaml.example         # only when openspec/config.yaml does not exist yet
 ├── .agents/
 │   ├── orchestrator.yaml
-│   ├── mcp.json.example                 # Cursor / Claude Code MCP template (.mcp.json)
+│   ├── mcp.json.example                 # Cursor (.cursor/mcp.json) and Claude Code (.mcp.json)
 │   ├── amp.settings.json.example        # Amp MCP template (.amp/settings.json)
 │   ├── figma.local.env.example          # + github/gitlab.local.env.example (token templates)
 │   ├── commands/                        # /opsx:* role commands
@@ -231,7 +231,8 @@ your-project/
 ├── scripts/pre-commit-gate-check.sh     # installed unconnected; wire with hooks-setup / --hooks
 ├── scripts/post-pr-verdict-github.sh    # always copied; used only by the GitHub Spec Verifier
 ├── scripts/verify-specs.sh + post-mr-verdict.sh   # (--spec-verify, opt-in)
-├── .mcp.json                            # seeded from mcp.json.example if missing (memory + figma; mcp-setup adds VCS/browser); no secrets, committing is fine
+├── .cursor/mcp.json                     # local Cursor MCP config
+├── .mcp.json                            # Claude Code MCP config
 ├── .amp/settings.json                   # local only — seeded from amp.settings.json.example the same way
 └── .cursor/hooks.json + .cursor/memory.json       # local only — spend hook entries + Memory MCP store
 ```
@@ -247,7 +248,7 @@ your-project/
 | CLI gates | `npx agent-orchestrator-kit status` / `gate-check` / `archive` / `handoff` / `metrics` / `memory-setup` — deterministic review-gate, archive, session-handoff, and change metrics (always via `npx`; see `cli-via-npm.mdc`) |
 | CI | `agent-verify.yml` — GitHub (default) or GitLab fragment + `prebuild` hook, both run `gate-check` |
 | AI Spec Verifier | `spec-verify.yml` + verifier scripts — GitLab or GitHub, opt-in (`--spec-verify`) |
-| MCP templates | `.agents/mcp.json.example` (Cursor / Claude Code `.mcp.json`) and `.agents/amp.settings.json.example` (Amp) — five stdio launchers: `memory`, `figma`, `github`, `gitlab`, `browser` |
+| MCP templates | `.agents/mcp.json.example` (Cursor `.cursor/mcp.json`, Claude Code `.mcp.json`) and `.agents/amp.settings.json.example` (Amp) — five stdio launchers: `memory`, `figma`, `github`, `gitlab`, `browser` |
 
 ### Not included (install separately)
 
@@ -271,13 +272,7 @@ Amp reads `.agents/skills/` and `AGENTS.md` **natively** — no sync needed.
 
 1. Install the kit → `AGENTS.md` is created automatically.
 2. Amp picks up skills from `.agents/skills/` on session start.
-3. Copy Amp MCP config (on first sync):
-
-```bash
-cp .agents/amp.settings.json.example .amp/settings.json
-```
-
-Or run `./scripts/sync-local-agent-skills.sh` — it creates `.amp/settings.json` automatically.
+3. Run `npx agent-orchestrator-kit mcp-setup` in the project root to generate local absolute launcher paths in `.amp/settings.json`. Approve the servers in Amp.
 
 **Subagents in Amp:** the kit exposes every `.agents/subagents/<name>.md` as an auto-generated `subagent-<name>` skill. The conductor MUST run the wrapper as an isolated subagent with fresh context and MUST NOT execute its body in the main thread. Edit only the source file and re-run `sync` to regenerate wrappers.
 
@@ -339,11 +334,11 @@ You can add `context: fork` to explore/review skills for isolated subagent sessi
    - `.cursor/skills/` — all skills
    - `.cursor/rules/` — `.mdc` rule files
    - `.cursor/agents/` — all 12 custom/stage subagents
-   - `.mcp.json` — from `mcp.json.example` (if not present)
+   - `.cursor/mcp.json` — from `mcp.json.example` (if not present)
 3. Rules are applied automatically per `alwaysApply: true`.
 4. `/opsx:*` sessions use the mandatory conductor routing table to spawn subagents. Add project-specific subagents in `.agents/subagents/`, add an exclusive route, and re-run sync.
 
-**Memory + optional Figma MCP for Cursor** (`.mcp.json`):
+**Memory + optional Figma MCP for Cursor** (`.cursor/mcp.json`):
 
 ```json
 {
@@ -677,7 +672,13 @@ Then put tokens **only** in the gitignored files (never in chat):
 | `.agents/*.local.env.example` | committed |
 | `scripts/*-mcp-launcher.cjs` | committed |
 
-Cursor, Claude Code, Amp, and Codex all spawn the same launchers. Committed examples list all five servers (`memory`, `figma`, `github`, `gitlab`, `browser`); live `.mcp.json` / `.amp/settings.json` receive only the detected VCS plus browser. Live `.codex/config.toml` receives the detected VCS server plus browser, same as the other live configs receive only the detected VCS plus browser.
+### MCP configuration and migration
+
+Run `npx agent-orchestrator-kit mcp-setup` from the project root after upgrading, moving the checkout or changing `origin`. Cursor reads `.cursor/mcp.json` and Claude Code reads `.mcp.json`. Each is seeded separately with Memory and Figma. Both use relative launcher paths. Amp's local `.amp/settings.json` uses absolute paths for Memory, Browser and VCS. Figma and the five-server examples under `.agents/` keep relative paths. Restart clients and approve the servers when prompted. Discovery alone does not establish a working connection.
+
+Setup adds Browser by default. `--no-browser` leaves existing Browser entries in place. In these three JSON files setup removes unselected kit VCS entries and installs the detected VCS or the `--vcs` override. With no match it removes both managed VCS entries. Codex setup still adds the selected servers to `.codex/config.toml`. Check that file manually for stale entries after switching providers.
+
+The CLI recognizes a kit entry by its exact shape — only `command: "node"` and one argument in `args` matching `scripts/<name>-mcp-launcher.cjs`. Amp also recognizes absolute paths ending in that same path, even under a previous project root. Identical custom entries are indistinguishable from generated ones. In Claude and Amp only, the old `npx -y @modelcontextprotocol/server-memory` entry migrates when its only environment setting is `MEMORY_FILE_PATH=.cursor/memory.json` and it has no extra fields. Conflicting entries and invalid JSON are preserved with a warning.
 
 `npx agent-orchestrator-kit status` prints MCP health (`ok` / `not configured` / `skipped`) without token values.
 
@@ -1330,7 +1331,7 @@ npx agent-orchestrator-kit sync [options]
   --target <ide>     cursor | claude | amp | codex | all (default: all)
   Copies .agents/ to local IDE directories, removing skills/rules no longer
   present in .agents/. Also seeds local files it never overwrites: creates an
-  empty .cursor/memory.json, seeds .mcp.json / .amp/settings.json from the
+  empty .cursor/memory.json, seeds .cursor/mcp.json / .mcp.json / .amp/settings.json from the
   .example files and upserts the memory server entry, writes the spend-hook
   entries into .cursor/hooks.json, merges .gitignore, and copies CLAUDE.md to
   .claude/CLAUDE.md. Existing user content in those files is kept.

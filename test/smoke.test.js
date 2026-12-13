@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, statSync, readdirSync } from 'node:fs';
+import { renameSync, existsSync, mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, statSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -3607,6 +3607,146 @@ test('mcp examples list five servers with matching launcher paths', () => {
   }
   assert.doesNotMatch(JSON.stringify(cursor), /ghp_|glpat-|figd_/);
   assert.doesNotMatch(JSON.stringify(amp), /ghp_|glpat-|figd_/);
+});
+
+const parityClients = [
+  ['.cursor/mcp.json', 'mcpServers'],
+  ['.mcp.json', 'mcpServers'],
+  ['.amp/settings.json', 'amp.mcpServers'],
+];
+const parityCommands = ['init --profile generic --ci none', 'sync', 'update', 'memory-setup', 'mcp-setup'];
+const parityJson = (dir, file) => JSON.parse(readFileSync(join(dir, file), 'utf8'));
+
+function parityLauncher(dir, file, name) {
+  const path = `scripts/${name}-mcp-launcher.cjs`;
+  return { command: 'node', args: [file === '.amp/settings.json' && name !== 'figma' ? join(dir, path) : path] };
+}
+
+function parityProject(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'aok-parity-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  execSync('git init -q', { cwd: dir });
+  return dir;
+}
+
+test('parity MCP Cursor seeds independently of Claude on every setup path', (t) => {
+  const dir = parityProject(t);
+  const claude = { mcpServers: { private: { command: 'custom' } } };
+  writeFileSync(join(dir, '.mcp.json'), JSON.stringify(claude));
+  for (const command of parityCommands) {
+    rmSync(join(dir, '.cursor/mcp.json'), { force: true });
+    runCliStub(dir, command);
+    const cursor = parityJson(dir, '.cursor/mcp.json').mcpServers;
+    assert.deepEqual(Object.keys(cursor).sort(), command === 'mcp-setup' ? ['browser', 'figma', 'memory'] : ['figma', 'memory']);
+    for (const name of Object.keys(cursor)) assert.deepEqual(cursor[name], parityLauncher(dir, '.cursor/mcp.json', name));
+    assert.deepEqual(mcpServersOf(dir).private, claude.mcpServers.private);
+    assert.deepEqual(mcpServersOf(dir).memory, cursor.memory);
+  }
+});
+
+test('parity MCP Amp migrates relative and relocated launchers without changing examples or Figma', (t) => {
+  const root = parityProject(t);
+  let dir = join(root, 'original');
+  mkdirSync(dir);
+  runCliStub(dir, parityCommands[0]);
+  const file = '.amp/settings.json';
+  const names = ['memory', 'browser', 'github', 'figma'];
+  const legacy = Object.fromEntries(names.map(name => [name, parityLauncher(dir, '', name)]));
+  writeFileSync(join(dir, file), JSON.stringify({ 'amp.mcpServers': legacy }));
+  runCliStub(dir, 'mcp-setup --vcs github');
+  function check() {
+    const example = parityJson(dir, '.agents/amp.settings.json.example')['amp.mcpServers'];
+    for (const name of names) {
+      assert.deepEqual(ampServersOf(dir)[name], parityLauncher(dir, file, name));
+      assert.deepEqual(example[name], legacy[name]);
+    }
+  }
+  check();
+  const moved = join(root, 'moved project');
+  renameSync(dir, moved);
+  dir = moved;
+  runCliStub(dir, 'update');
+  check();
+});
+
+test('parity MCP reconciles JSON across origin changes and repeated --no-browser', (t) => {
+  const dir = parityProject(t);
+  function check(args, vcs, browser) {
+    runCliStub(dir, 'mcp-setup ' + args);
+    for (const [file, key] of parityClients) {
+      const servers = parityJson(dir, file)[key];
+      for (const name of ['memory', 'github', 'gitlab', 'browser']) {
+        const enabled = name === 'memory' || name === vcs || (name === 'browser' && browser);
+        assert.deepEqual(servers[name], enabled ? parityLauncher(dir, file, name) : undefined, file + ' ' + name);
+      }
+    }
+  }
+  setOrigin(dir, 'https://github.com/example/project.git');
+  check('--no-browser', 'github', false);
+  setOrigin(dir, 'https://gitlab.com/example/project.git');
+  check('', 'gitlab', true);
+  execSync('git remote remove origin', { cwd: dir });
+  check('--no-browser', null, true);
+  check('--vcs github', 'github', true);
+  const snapshot = () => parityClients.map(([file]) => readFileSync(join(dir, file), 'utf8'));
+  const before = snapshot();
+  check('--vcs github', 'github', true);
+  assert.deepEqual(snapshot(), before);
+});
+
+test('parity MCP preserves conflicting entries and skips malformed files without logging values', (t) => {
+  const dir = parityProject(t);
+  const user = {
+    github: { ...parityLauncher(dir, '', 'github'), env: { KEY: 'secret-marker' } },
+    browser: { command: 'custom' }, extra: { url: 'private' },
+  };
+  for (const [file, key] of parityClients) {
+    mkdirSync(dirname(join(dir, file)), { recursive: true });
+    writeFileSync(join(dir, file), JSON.stringify({ theme: 'dark', [key]: user }));
+  }
+  const out = runCliStub(dir, 'mcp-setup --vcs gitlab');
+  assert.doesNotMatch(out, /secret-marker/);
+  for (const [file, key] of parityClients) {
+    assert.ok(out.split('\n').some(line => line.includes('!') && line.includes(file) && line.includes('github')));
+    const cfg = parityJson(dir, file);
+    assert.equal(cfg.theme, 'dark');
+    assert.deepEqual(cfg[key], { ...user, memory: parityLauncher(dir, file, 'memory'), gitlab: parityLauncher(dir, file, 'gitlab') });
+  }
+  const broken = join(dir, '.cursor/mcp.json');
+  writeFileSync(broken, '{secret-marker');
+  const warning = runCliStub(dir, 'mcp-setup --vcs github');
+  assert.match(warning, /! .*\.cursor\/mcp.json.*invalid/i);
+  assert.doesNotMatch(warning, /secret-marker/);
+  assert.equal(readFileSync(broken, 'utf8'), '{secret-marker');
+  for (const servers of [ampServersOf(dir), mcpServersOf(dir)]) {
+    assert.equal(servers.gitlab, undefined);
+    assert.deepEqual(servers.github, user.github);
+  }
+});
+
+test('parity MCP legacy Memory migrates only the exact Claude and Amp fixture', (t) => {
+  const dir = parityProject(t);
+  const legacy = { env: { MEMORY_FILE_PATH: '.cursor/memory.json' }, command: 'npx', args: ['-y', '@modelcontextprotocol/server-memory'] };
+  for (const memory of [
+    legacy, { ...legacy, env: { MEMORY_FILE_PATH: 'private-marker' } },
+    { ...legacy, args: [...legacy.args, 'private-marker'] },
+    { ...legacy, env: { ...legacy.env, KEY: 'private-marker' } },
+    { ...legacy, extra: 'private-marker' },
+  ]) {
+    for (const command of parityCommands) {
+      for (const [file, key] of parityClients) {
+        mkdirSync(dirname(join(dir, file)), { recursive: true });
+        writeFileSync(join(dir, file), JSON.stringify({ [key]: { memory } }));
+      }
+      const out = runCliStub(dir, command);
+      assert.doesNotMatch(out, /private-marker/);
+      for (const [file, key] of parityClients) {
+        const migrate = memory === legacy && file !== '.cursor/mcp.json';
+        assert.deepEqual(parityJson(dir, file)[key].memory, migrate ? parityLauncher(dir, file, 'memory') : memory);
+        if (!migrate) assert.ok(out.split('\n').some(line => line.includes('!') && line.includes(file) && line.includes('memory')), command + ' ' + file);
+      }
+    }
+  }
 });
 
 test('init live MCP configs omit optional github/gitlab/browser until mcp-setup', () => {
