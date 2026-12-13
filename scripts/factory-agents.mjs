@@ -12,19 +12,71 @@ const count = value => Number.isSafeInteger(value) && value >= 0;
 const text = (value, max) => typeof value === 'string' && value.trim().length > 0 && value.length <= max;
 const meters = ['tokens', 'costMicros'];
 
-function limitsFrom(file) {
-  const input = read(file);
-  if (!count(input?.repairs) || Object.keys(input).some(k => !['repairs', ...meters].includes(k))) {
-    throw Error('Invalid limits');
-  }
-  const limits = { repairs: input.repairs };
+const roles = ['Architect', 'Implementer', 'Reviewer'];
+
+function fields(value, allowed) {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).length > 0 && Object.keys(value).every(k => allowed.includes(k));
+}
+
+function caps(input, global = false) {
+  if (!global && !fields(input, meters)) throw Error('Invalid limits');
+  const out = {};
   for (const key of meters) {
     if (Object.hasOwn(input, key)) {
       if (!count(input[key]) || !input[key]) throw Error('Invalid cap');
-      limits[key] = input[key];
+      out[key] = input[key];
+    }
+  }
+  return out;
+}
+
+function limitsFrom(file) {
+  const input = read(file);
+  if (!count(input?.repairs) || !fields(input, ['repairs', ...meters, 'roles', 'reviewerReserve'])) {
+    throw Error('Invalid limits');
+  }
+  const limits = { repairs: input.repairs, ...caps(input, true) };
+  if (input.roles !== undefined) {
+    if (!fields(input.roles, roles)) throw Error('Invalid roles');
+    limits.roles = {};
+    for (const role of roles) {
+      if (Object.hasOwn(input.roles, role)) limits.roles[role] = caps(input.roles[role]);
+    }
+  }
+  if (input.reviewerReserve !== undefined) {
+    limits.reviewerReserve = caps(input.reviewerReserve);
+    for (const [key, amount] of Object.entries(limits.reviewerReserve)) {
+      if (!limits[key] || amount > limits[key] || amount > (limits.roles?.Reviewer?.[key] ?? Infinity)) {
+        throw Error('Invalid reserve');
+      }
     }
   }
   return limits;
+}
+
+function validateBreakdown(run, limits) {
+  const data = run.byRole;
+  if (!fields(data, roles)) throw Error('Invalid checkpoint');
+  let total = { tokens: 0, costMicros: 0 };
+  for (const role of roles) {
+    const row = data[role];
+    if (!fields(row, ['attempts', ...meters]) || !count(row.attempts)
+        || meters.some(k => row.attempts === 0 ? row[k] !== 0 : row[k] !== null && !count(row[k]))) {
+      throw Error('Invalid checkpoint');
+    }
+    total = account(total, row);
+  }
+  const i = data.Implementer.attempts;
+  const r = data.Reviewer.attempts;
+  // A reserve can leave no allowance even for the first planning call.
+  const beforeLaunch = run.phase === 'budget' && !i && run.planningRepairs === 0
+    && meters.some(k => limits[k] !== undefined && limits.reviewerReserve?.[k] === limits[k]);
+  if (meters.some(k => total[k] !== run.usage[k])
+      || data.Architect.attempts !== (beforeLaunch ? 0 : run.planningRepairs + 1)
+      || r > i || i - r > 1 || i < run.repairs || i - run.repairs > 1
+      || (['review', 'planning-blocked'].includes(run.phase) && i !== 0)
+      || (run.phase === 'verify' && (!r || r !== i))) throw Error('Invalid checkpoint');
 }
 
 function save(file, state) {
@@ -42,6 +94,8 @@ function loadRun(file, binding, limits) {
       || meters.some(key => run.usage[key] !== null && !count(run.usage[key]))) {
     throw Error('Invalid checkpoint');
   }
+  if (run.byRole !== undefined) validateBreakdown(run, limits);
+  else if (limits.roles || limits.reviewerReserve) throw Error('Invalid legacy checkpoint');
   if (run.binding !== binding) throw Error('Binding changed');
   if (run.phase === 'uncertain') {
     if (!['Architect', 'Implementer', 'Reviewer'].includes(run.reserved)) throw Error('Invalid checkpoint');
@@ -71,26 +125,40 @@ function dispatch(cwd, adapter, request, timeout) {
   return reply;
 }
 
-function result(phase, usage, next) {
-  return { phase, usage, next };
+function result(phase, run, next) {
+  return { phase, usage: run?.usage ?? null, byRole: run?.byRole ?? null, next };
 }
 
-function allowance(limits, run) {
+function allowance(limits, run, role) {
   const remaining = { repairs: limits.repairs - run.repairs };
   for (const key of meters) {
-    if (limits[key] === undefined) continue;
-    if (run.usage[key] === null || run.usage[key] >= limits[key]) return null;
-    remaining[key] = limits[key] - run.usage[key];
+    let balance = Infinity;
+    if (limits[key] !== undefined) {
+      if (run.usage[key] === null) return null;
+      balance = limits[key] - run.usage[key];
+      const reserved = limits.reviewerReserve?.[key];
+      if (role !== 'Reviewer' && reserved) {
+        balance -= Math.max(0, reserved - run.byRole.Reviewer[key]);
+      }
+    }
+    const cap = limits.roles?.[role]?.[key];
+    if (cap !== undefined) {
+      const used = run.byRole[role][key];
+      if (used === null) return null;
+      balance = Math.min(balance, cap - used);
+    }
+    if (balance <= 0) return null;
+    if (balance !== Infinity) remaining[key] = balance;
   }
   return remaining;
 }
 
-function account(usage, reply) {
+function account(usage, reply, overflow) {
   const totals = {};
   for (const key of meters) {
     const sum = usage[key] === null || reply[key] === null ? null : usage[key] + reply[key];
-    if (sum !== null && !count(sum)) throw Error('Usage overflow');
-    totals[key] = sum;
+    if (sum !== null && !count(sum)) overflow?.add(key);
+    totals[key] = count(sum) ? sum : null;
   }
   return totals;
 }
@@ -154,7 +222,7 @@ function handoff(run, name, tier) {
     blocked: 'Inspect reviewer identity or exhausted repair allowance',
     budget: 'Inspect usage limits before further work',
   };
-  return result(run.phase, run.usage, next[run.phase]);
+  return result(run.phase, run, next[run.phase]);
 }
 
 export function runAgents(argv, { cwd = root, timeout = 300000, start = workflow, checkPlan = checkTier1 } = {}) {
@@ -169,14 +237,19 @@ export function runAgents(argv, { cwd = root, timeout = 300000, start = workflow
   const { identity, tier, phase } = read(intakeFile);
   if (!['Standard', 'Strict'].includes(tier) || !text(identity, 65536)) throw Error('Invalid intake');
   const limits = limitsFrom(config);
+  // Bind the report format so stripping a new breakdown cannot imitate a legacy run.
+  const legacy = existsSync(file) && read(file)?.byRole === undefined;
   const fingerprint = () => {
     const intake = read(intakeFile);
-    return hash(JSON.stringify([name, intake.identity, intake.tier, adapter, hash(readFileSync(adapter)), limitsFrom(config)]));
+    const parts = [name, intake.identity, intake.tier, adapter, hash(readFileSync(adapter)), limitsFrom(config)];
+    if (!legacy) parts.push('byRole');
+    return hash(JSON.stringify(parts));
   };
   const binding = fingerprint();
   const state = existsSync(file) ? loadRun(file, binding, limits) : null;
   if (!state && phase !== 'proposal') throw Error('Expected proposal intake');
   const run = state ?? {
+    byRole: Object.fromEntries(roles.map(role => [role, { attempts: 0, tokens: 0, costMicros: 0 }])),
     binding, phase: 'Architect', usage: { tokens: 0, costMicros: 0 }, previous: null, repairs: 0, planningRepairs: 0,
   };
   mkdirSync(join(dir, 'agents'), { recursive: true, mode: 0o700 });
@@ -184,9 +257,10 @@ export function runAgents(argv, { cwd = root, timeout = 300000, start = workflow
   let feedback;
   while (['Architect', 'review', 'Implementer', 'Reviewer'].includes(run.phase)) {
     const role = run.phase === 'review' ? 'Implementer' : run.phase;
-    const remaining = allowance(limits, run);
+    const remaining = allowance(limits, run, role);
     if (!remaining) {
       run.phase = 'budget';
+      run.previous ??= 'Budget stop';
       save(file, run);
       break;
     }
@@ -195,14 +269,14 @@ export function runAgents(argv, { cwd = root, timeout = 300000, start = workflow
       try {
         gate = start(['start', name], { cwd });
       } catch {
-        return result('blocked', run.usage, 'Check specification review and workflow start');
+        return result('blocked', run, 'Check specification review and workflow start');
       }
       const plan = read(intakeFile).run;
       if (gate.failed || gate.phase !== 'apply' || !plan?.digest || !count(plan.startedAt)) {
-        return result('blocked', run.usage, 'Check reviewed workflow start');
+        return result('blocked', run, 'Check reviewed workflow start');
       }
       if (run.plan && (run.plan.digest !== plan.digest || run.plan.startedAt !== plan.startedAt)) {
-        return result('blocked', run.usage, 'Inspect changed plan before continuing');
+        return result('blocked', run, 'Inspect changed plan before continuing');
       }
       run.plan = { digest: plan.digest, startedAt: plan.startedAt };
     }
@@ -211,16 +285,25 @@ export function runAgents(argv, { cwd = root, timeout = 300000, start = workflow
     if (feedback) run.planningRepairs++;
     run.phase = 'uncertain';
     run.reserved = role;
+    const row = run.byRole?.[role];
+    if (row && !count(++row.attempts)) throw Error('Attempt overflow');
     save(file, run);
     try {
       const reply = dispatch(cwd, adapter, {
         name, identity, tier, role, changeDir: join(cwd, 'openspec/changes', name),
         previous: feedback ?? run.previous, remaining,
       }, timeout);
-      run.usage = account(run.usage, reply);
-      if (role === 'Architect') {
-        save(file, run);
-        feedback = planningFeedback(checkPlan, cwd, name);
+      const overflow = new Set();
+      run.usage = account(run.usage, reply, overflow);
+      if (row) Object.assign(row, account(row, reply, overflow));
+      save(file, run);
+      if (role === 'Architect') feedback = planningFeedback(checkPlan, cwd, name);
+      if (meters.some(k => remaining[k] !== undefined && (reply[k] === null || reply[k] > remaining[k]))) {
+        run.phase = 'budget';
+        run.previous = 'Budget stop';
+      } else if (overflow.size) {
+        return handoff(run, name, tier);
+      } else if (role === 'Architect') {
         run.previous = feedback === '' ? reply.summary : 'Planning check failed';
         if (feedback && run.planningRepairs < 2) {
           // Keep the durable reservation until the next launch or budget stop.
@@ -236,7 +319,7 @@ export function runAgents(argv, { cwd = root, timeout = 300000, start = workflow
       delete run.reserved;
       save(file, run);
     } catch {
-      return result('uncertain', read(file).usage, 'Inspect reserved launch without replay');
+      return handoff(loadRun(file, binding, limits), name, tier);
     }
     if (run.phase === 'review') break;
   }

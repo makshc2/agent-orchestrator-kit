@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -149,8 +150,13 @@ test('usage caps stop dispatch and unknown totals stay independent', t => {
     [{ repairs: 0, tokens: 100 }, 'reply.tokens = null;'],
     [{ repairs: 0, costMicros: 100 }, 'reply.costMicros = null;'],
   ]) {
-    const f = reviewed(t, { limits, behavior });
-    assert.equal(f.run().phase, 'budget');
+    const f = fixture(t, { limits, behavior });
+    let checks = 0;
+    const first = f.invoke({ checkPlan() { checks++; return green(); } });
+    assert.equal(checks, 1);
+    assert.equal(first.phase, limits.tokens === 3 ? 'review' : 'budget');
+    assert.equal(f.invoke().phase, 'budget');
+    assert.equal(f.invoke().phase, 'budget');
     assert.equal(f.calls().length, 1);
   }
   const f = reviewed(t, { behavior: repair + "if(req.role === 'Architect') reply.tokens = null;" });
@@ -246,10 +252,6 @@ test('planning replaces findings, reserves usage before checking and preserves c
     assert.equal(state.planningRepairs, 2);
     assert.equal(state.repairs, 0);
     assert.doesNotMatch(JSON.stringify([state, output]), /warning|log|tasks.md|artifact budget|third/);
-    if (pass) {
-      delete state.planningRepairs;
-      writeFileSync(f.file, JSON.stringify(state));
-    }
     assert.equal(f.invoke({ start: () => ({ failed: true }) }).phase, pass ? 'blocked' : 'planning-blocked');
     assert.deepEqual(f.calls().map(c => c.previous), [null, 'tasks.md:1\nproposal.md:2', 'artifact budget: large']);
     assert.ok(f.calls().every(c => c.remaining.repairs === 1));
@@ -291,4 +293,121 @@ test('planning caps and interrupted repairs stop durably', t => {
   assert.equal(state.planningRepairs, 1);
   writeFileSync(f.file, JSON.stringify({ ...state, planningRepairs: 3 }));
   assert.throws(f.invoke, /checkpoint/);
+});
+
+test('offline pilot charges actual overspend and never dispatches review', t => {
+  const f = reviewed(t, { limits: { repairs: 1, tokens: 500000, reviewerReserve: { tokens: 50000 } },
+    behavior: "reply.tokens = req.role === 'Architect' ? 154928 : 1006851; reply.costMicros = null;" });
+  const out = f.run();
+  assert.equal(out.phase, 'budget');
+  assert.deepEqual(out.usage, { tokens: 1161779, costMicros: null });
+  assert.deepEqual(out.byRole.Implementer, { attempts: 1, tokens: 1006851, costMicros: null });
+  assert.equal(out.byRole.Reviewer.attempts, 0);
+  assert.doesNotMatch(JSON.stringify(out), /PRIVATE/);
+  assert.deepEqual(f.run(), out);
+  assert.deepEqual(f.calls().map(c => c.remaining.tokens), [450000, 295072]);
+});
+
+test('cumulative role caps and unspent review reserve survive repairs and key reordering', t => {
+  const limits = { repairs: 1, tokens: 16, costMicros: 25, reviewerReserve: { tokens: 7, costMicros: 10 },
+    roles: { Architect: { tokens: 3 }, Implementer: { costMicros: 10 }, Reviewer: { tokens: 8 } } };
+  const f = reviewed(t, { limits, behavior: repair });
+  writeFileSync(f.config, JSON.stringify({ ...limits, roles: { Reviewer: { tokens: 9 } } }));
+  assert.throws(f.run, /Binding/);
+  writeFileSync(f.config, JSON.stringify({ ...limits, roles: Object.fromEntries(Object.entries(limits.roles).reverse()) }));
+  const out = f.run();
+  assert.equal(out.phase, 'verify');
+  assert.deepEqual(out.byRole.Reviewer, { attempts: 2, tokens: 6, costMicros: 10 });
+  assert.deepEqual(f.calls().map(c => [c.remaining.tokens, c.remaining.costMicros]),
+    [[3,15], [6,10], [8,15], [3,5], [4,5]]);
+  assert.deepEqual(f.run(), out);
+});
+
+test('role-only and global final caps override approval and allow exact consumption', t => {
+  for (const cap of [2, 3, 4]) {
+    const f = reviewed(t, { limits: { repairs: 0, roles: { Reviewer: { tokens: cap } } }, behavior: repair });
+    assert.equal(f.run().phase, cap === 2 ? 'budget' : 'verify');
+  }
+  for (const usage of ['null', '6']) {
+    const f = reviewed(t, { limits: { repairs: 0, costMicros: 15 },
+      behavior: repair + "if(req.role === 'Reviewer') reply.costMicros = " + usage });
+    const out = f.run();
+    assert.equal(out.phase, 'budget');
+    assert.equal(out.usage.costMicros, usage === 'null' ? null : 16);
+    assert.deepEqual(f.run(), out);
+    assert.equal(f.calls().length, 3);
+  }
+});
+
+test('role exhaustion and uncertain calls retain counts and confirmed totals', t => {
+  const f = fixture(t, { limits: { repairs: 0, roles: { Architect: { tokens: 6 } } } });
+  const out = f.invoke({ checkPlan: () => report('fix') });
+  assert.equal(out.phase, 'budget');
+  assert.deepEqual(out.byRole.Architect, { attempts: 2, tokens: 6, costMicros: 10 });
+  assert.deepEqual(f.invoke(), out);
+  const g = reviewed(t);
+  const uncertain = g.run();
+  assert.equal(uncertain.phase, 'uncertain');
+  assert.equal(uncertain.usage.tokens, 9);
+  assert.equal(uncertain.byRole.Reviewer.attempts, 1);
+  assert.deepEqual(g.run(), uncertain);
+  const h = fixture(t, { behavior: 'if(req.previous) process.exit(1);' });
+  assert.deepEqual(h.invoke({ checkPlan: () => report('fix') }).byRole.Architect,
+    { attempts: 2, tokens: 3, costMicros: 5 });
+});
+
+test('reject malformed budgets, impossible reserves and damaged role data', t => {
+  for (const extra of [{ roles: {} }, { roles: [] }, { roles: { Other: { tokens: 1 } } },
+    ...[null, {}, [], { tokens: 0 }, { tokens: 1.5 }, { costMicros: 2 ** 53 }, { other: 2 }]
+      .map(Architect => ({ roles: { Architect } })),
+    { reviewerReserve: { costMicros: 1 } }, { reviewerReserve: { tokens: 11 } },
+    { reviewerReserve: { tokens: 5 }, roles: { Reviewer: { tokens: 4 } } }]) {
+    assert.throws(fixture(t, { limits: { repairs: 0, tokens: 10, ...extra } }).invoke);
+  }
+  const f = fixture(t);
+  f.invoke();
+  const state = JSON.parse(readFileSync(f.file));
+  for (const patch of [{ attempts: 2 }, { tokens: 4 }, { summary: 'PRIVATE' }, { costMicros: null }]) {
+    const bad = structuredClone(state);
+    Object.assign(bad.byRole.Architect, patch);
+    writeFileSync(f.file, JSON.stringify(bad));
+    assert.throws(f.invoke);
+  }
+  delete state.byRole;
+  writeFileSync(f.file, JSON.stringify(state));
+  assert.throws(f.invoke, /Binding/);
+  delete state.planningRepairs;
+  const hash = data => createHash('sha256').update(data).digest('hex');
+  state.binding = hash(JSON.stringify(['demo', 'ticket:' + f.ticket, 'Standard', f.adapter,
+    hash(readFileSync(f.adapter)), { repairs: 1 }]));
+  writeFileSync(f.file, JSON.stringify(state));
+  const legacy = f.invoke({ start() { throw Error(); } });
+  assert.equal(legacy.byRole, null);
+  assert.equal(legacy.usage.tokens, 3);
+});
+
+test('a full review reserve stops before planning and resumes without a launch', t => {
+  for (const key of ['tokens', 'costMicros']) {
+    const f = fixture(t, { limits: { repairs: 0, [key]: 10, reviewerReserve: { [key]: 10 } } });
+    const out = f.invoke();
+    assert.equal(out.phase, 'budget');
+    assert.equal(out.byRole.Architect.attempts, 0);
+    assert.deepEqual(f.invoke(), out);
+    assert.equal(existsSync(join(f.cwd, 'calls')), false);
+  }
+});
+
+test('overflow keeps Tier 1 and capped stops while reporting only representable totals', t => {
+  for (const capped of [true, false]) {
+    const f = fixture(t, { limits: capped ? { repairs: 0, tokens: 10 } : { repairs: 0 },
+      behavior: 'if (req.previous) reply.tokens = Number.MAX_SAFE_INTEGER;' });
+    let checks = 0;
+    const out = f.invoke({ checkPlan: () => ++checks === 1 ? report('fix') : green() });
+    assert.equal(checks, 2);
+    assert.equal(out.phase, capped ? 'budget' : 'uncertain');
+    assert.deepEqual(out.usage, { tokens: null, costMicros: 10 });
+    assert.deepEqual(out.byRole.Architect, { attempts: 2, tokens: null, costMicros: 10 });
+    assert.deepEqual(f.invoke(), out);
+    assert.equal(f.calls().length, 2);
+  }
 });
