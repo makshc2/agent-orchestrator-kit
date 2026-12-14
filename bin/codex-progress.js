@@ -57,9 +57,14 @@ function* projectLedgers(cwd) {
 const counter = n => Number.isSafeInteger(n) && n >= 0;
 const rows = value => Array.isArray(value) ? value : [];
 
-function previousSnapshots(cwd, current, ids) {
-  const best = new Map();
-  function consider(change, point) {
+const threadPoint = point => typeof point?.sessionId === 'string';
+
+// Thread bases are keyed by thread id. Legacy bases predate thread accounting
+// and are keyed by session_id: the owning thread of such a counter is unknown.
+function previousSnapshots(cwd, current, threadIds, sessionIds) {
+  const threads = new Map();
+  const legacy = new Map();
+  function consider(best, ids, change, point) {
     if (!ids.has(point?.id) || !counter(point.totalTokens)) return;
     const prev = best.get(point.id);
     if (!prev || point.totalTokens > prev.totalTokens ||
@@ -70,15 +75,22 @@ function previousSnapshots(cwd, current, ids) {
   function visit(ledger) {
     const known = new Set();
     for (const point of rows(ledger.codexProgress)) {
-      consider(ledger.change, point);
+      if (threadPoint(point)) {
+        consider(threads, threadIds, ledger.change, point);
+        // Sticky: keeps the session base after the legacy key became a thread key.
+        consider(legacy, sessionIds, ledger.change, { id: point.sessionId, totalTokens: point.legacyBase });
+        continue;
+      }
+      consider(legacy, sessionIds, ledger.change, point);
       if (counter(point?.totalTokens)) known.add(point.id);
     }
     for (const session of rows(ledger.sessions)) {
       for (const [id, totalTokens] of Object.entries(session?.sourceTotals ?? {})) {
-        if (!ids.has(id) || known.has(id)) continue;
+        if (!sessionIds.has(id) || known.has(id)) continue;
+        if (typeof session.sourceSessions?.[id] === 'string') continue;
         const models = rows(session.byModel);
         const platforms = models.length ? models.map(row => row?.platform) : [session.platform];
-        if (platforms.every(p => p === 'codex')) consider(ledger.change, { id, totalTokens });
+        if (platforms.every(p => p === 'codex')) consider(legacy, sessionIds, ledger.change, { id, totalTokens });
         else if (new Set(platforms).size > 1 || platforms.some(p => !p)) {
           console.error('metrics: ambiguous legacy platform, skipped Codex baseline in', ledger.change);
         }
@@ -87,7 +99,7 @@ function previousSnapshots(cwd, current, ids) {
   }
   visit(current);
   for (const ledger of projectLedgers(cwd)) visit(ledger);
-  return best;
+  return { threads, legacy };
 }
 
 function warnOverlap(event) {
@@ -98,7 +110,7 @@ function markOverlap(metrics, point) {
   if (!point.at || !point.change || point.change === metrics.change) return;
   const events = metrics.codexOverlaps ??= [];
   const { id, at, totalTokens, delta } = point;
-  const event = { id, at, totalTokens, delta, first: point.change, second: metrics.change };
+  const event = { id, ...(threadPoint(point) ? { sessionId: point.sessionId } : {}), at, totalTokens, delta, first: point.change, second: metrics.change };
   if (!events.some(e => e.id === id && e.at === at && e.totalTokens === totalTokens)) events.push(event);
   warnOverlap(event);
 }
@@ -107,13 +119,20 @@ function increment(value, baseline) {
   return counter(value) && counter(baseline) && value >= baseline ? value - baseline : null;
 }
 
+const COMPONENTS = ['inputTokens', 'outputTokens', 'cacheReadTokens'];
+const progressKey = point => (threadPoint(point) ? 'thread:' : 'legacy:') + point?.id;
+
 // Called after the time-window and platform checks. Only the returned
 // contribution goes into byModel. sourceTotals keeps the absolute counter.
 export function attributeCodex(cwd, metrics, sources) {
   const codex = sources.filter(s => s.platform === 'codex');
   if (!codex.length) return sources;
-  const best = previousSnapshots(cwd, metrics, new Set(codex.map(s => s.id)));
-  const progress = new Map(rows(metrics.codexProgress).map(p => [p.id, p]));
+  const { threads, legacy } = previousSnapshots(
+    cwd, metrics,
+    new Set(codex.map(s => s.id)),
+    new Set(codex.map(s => s.threadKnown === true ? s.sessionId : s.id)),
+  );
+  const progress = new Map(rows(metrics.codexProgress).map(p => [progressKey(p), p]));
   const result = [];
   for (const source of sources) {
     if (source.platform !== 'codex') {
@@ -122,18 +141,39 @@ export function attributeCodex(cwd, metrics, sources) {
     }
     const { id, at, inputTokens, outputTokens, cacheReadTokens, totalTokens } = source;
     if (!counter(totalTokens)) continue;
-    const prev = best.get(id);
+    const known = source.threadKnown === true;
+    const own = threads.get(id);
+    const old = legacy.get(known ? source.sessionId : id);
+    let prev = known ? own : (own && (!old || own.totalTokens > old.totalTokens) ? own : old);
+    let point = { id, ...(known ? { sessionId: source.sessionId } : {}), at, inputTokens, outputTokens, cacheReadTokens, totalTokens };
+    let transition = false;
+    if (known && !own && old) {
+      const startedAt = Date.parse(source.startedAt);
+      const createdAfter = id !== source.sessionId && startedAt > Date.parse(old.at);
+      if (!createdAfter) {
+        transition = true;
+        prev = { totalTokens: Math.min(old.totalTokens, totalTokens) };
+        if (source.peak?.totalTokens > totalTokens) point = { ...point, ...source.peak };
+        point.legacyBase = old.totalTokens;
+      }
+    }
     const delta = totalTokens - (prev?.totalTokens ?? 0);
-    if (prev && delta <= 0) {
-      if (delta === 0 && at === prev.at) markOverlap(metrics, prev);
+    if (transition) {
+      console.error(`metrics: Codex thread ${id} starts from legacy session base ${old.totalTokens}, counter ${totalTokens}, credited ${delta}`);
+    }
+    if (prev && delta <= 0 && !transition) {
+      if (delta === 0 && at === prev.at && prev.delta > 0) markOverlap(metrics, prev);
       continue;
     }
-    const point = { id, at, inputTokens, outputTokens, cacheReadTokens, totalTokens, delta };
-    progress.set(id, point);
-    best.set(id, { ...point, change: metrics.change });
+    point.delta = delta;
+    if (known && counter(own?.legacyBase)) point.legacyBase = own.legacyBase;
+    progress.set(progressKey(point), point);
+    (known ? threads : legacy).set(point.id, { ...point, change: metrics.change });
+    // A zero-credit transition point is the base of the thread, not a contribution.
+    if (transition && !delta) continue;
     const contribution = { ...source, totalTokens: delta, cumulativeTotal: totalTokens };
-    for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens']) {
-      contribution[key] = increment(source[key], prev ? prev[key] : 0);
+    for (const key of COMPONENTS) {
+      contribution[key] = transition ? null : increment(source[key], prev ? prev[key] : 0);
     }
     const estimate = describeOpenAiCostEstimate(contribution);
     contribution.costUsd = null;

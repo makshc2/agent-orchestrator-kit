@@ -118,17 +118,25 @@ function components(row) {
 
 function replay(t, cli, legacy) {
   const shared = fixture(t, cli, [0, 1, 2], false);
-  const initial = shared.initial();
-  const session = legacy ? 2380050 : 77117276;
-  const model = legacy ? 78352738 : 77117276;
-  check(initial, session, model, { main: 77117276 }, session, model);
-  assert.deepEqual(components(initial.sessions[0]), legacy ? [2374125, 5925, 2135424, 2380050] : parent.slice(1));
-  assert.deepEqual(components(initial.sessions[0].byModel[0]), legacy ? [78196923, 155815, 77451520, 78352738] : parent.slice(1));
-  check(shared.growChild(), null, null, {}, session, model);
-
   const swapped = fixture(t, cli, [0, 2, 1], false);
-  const reordered = legacy ? 3 * first[4] : session;
-  check(swapped.initial(), reordered, model, { main: 77117276 }, reordered, model);
+  const initial = shared.initial();
+  if (legacy) {
+    // Historical expectations of 6048a24, kept verbatim.
+    check(initial, 2380050, 78352738, { main: 77117276 }, 2380050, 78352738);
+    assert.deepEqual(components(initial.sessions[0]), [2374125, 5925, 2135424, 2380050]);
+    assert.deepEqual(components(initial.sessions[0].byModel[0]), [78196923, 155815, 77451520, 78352738]);
+    check(shared.growChild(), null, null, {}, 2380050, 78352738);
+    check(swapped.initial(), 3 * first[4], 78352738, { main: 77117276 }, 3 * first[4], 78352738);
+  } else {
+    // Current CLI: every thread of the shared key is added, in either traversal order.
+    const threads = { main: 77117276, 'child-a': 442112, 'child-b': 793350 };
+    for (const metrics of [initial, swapped.initial()]) {
+      check(metrics, 78352738, 78352738, threads, 78352738, 78352738);
+      assert.deepEqual(components(metrics.sessions[0]), [78196923, 155815, 77451520, 78352738]);
+      assert.deepEqual(components(metrics.sessions[0].byModel[0]), [78196923, 155815, 77451520, 78352738]);
+    }
+    check(shared.growChild(), 100, 100, { 'child-b': 793450 }, 78352838, 78352838);
+  }
 
   const separate = fixture(t, cli, [0, 1, 2], true);
   check(separate.initial(), 78352738, 78352738, {

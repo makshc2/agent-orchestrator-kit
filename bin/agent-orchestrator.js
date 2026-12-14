@@ -2640,6 +2640,7 @@ function attachLeftoverSources(metrics, session, leftoverEnd, extra = {}) {
     session.sourceIds = [...new Set([...(session.sourceIds || []), ...incoming.map((source) => String(source.id))])];
     session.sourceTotals = { ...(session.sourceTotals || {}) };
     for (const source of incoming) session.sourceTotals[source.id] = Math.max(numOrNull(session.sourceTotals[source.id]) ?? 0, numOrNull(source.cumulativeTotal ?? source.totalTokens) ?? 0);
+    recordCodexSourceSessions(session, incoming);
     session.byModel = mergeModelRows(session.byModel, compactModelRows(delta));
     const uniqueModels = uniqueSourceModels(session.byModel);
     if (uniqueModels.length > 1) session.models = uniqueModels;
@@ -2652,6 +2653,14 @@ function attachLeftoverSources(metrics, session, leftoverEnd, extra = {}) {
   return incoming.filter((source) => !beforeIds.has(String(source.id))).length;
 }
 
+// Marks a Codex key as a thread and keeps its session_id for grouping.
+function recordCodexSourceSessions(session, sources) {
+  for (const source of sources) {
+    if (source.platform !== 'codex' || source.threadKnown !== true) continue;
+    session.sourceSessions = { ...(session.sourceSessions || {}), [source.id]: source.sessionId };
+  }
+}
+
 function applyCollectedSessionFields(session, sources, resolvedModel, opts, extra = {}) {
   const incoming = sources || [];
   const delta = compactCollectedDelta(session, incoming);
@@ -2660,6 +2669,7 @@ function applyCollectedSessionFields(session, sources, resolvedModel, opts, extr
   for (const source of incoming) {
     session.sourceTotals[source.id] = Math.max(numOrNull(session.sourceTotals[source.id]) ?? 0, numOrNull(source.cumulativeTotal ?? source.totalTokens) ?? 0);
   }
+  recordCodexSourceSessions(session, incoming);
   session.byModel = mergeModelRows(session.byModel, compactModelRows(delta));
   const uniqueModels = uniqueSourceModels(session.byModel);
   const fromAmp = ampThreadTotals(extra.ampThreads);
@@ -2758,9 +2768,11 @@ function metricsBackfillFile(filePath, changeName) {
     cursorConversationId: lastPlatform === 'cursor' ? last.threadId : undefined,
   });
   const overlaps = metrics.codexOverlaps?.length ?? 0;
+  const progress = JSON.stringify(metrics.codexProgress);
   const incoming = accountedSources(metrics, last, collected.sources, collected.ampThreads);
   if (!incoming.length) {
-    if (metrics.codexOverlaps?.length > overlaps) saveMetricsFile(filePath, metrics);
+    // A zero-credit transition base has no contribution but must survive.
+    if (metrics.codexOverlaps?.length > overlaps || JSON.stringify(metrics.codexProgress) !== progress) saveMetricsFile(filePath, metrics);
     return { filePath, added: 0 };
   }
   if (sessionSpendIsFrozen(last)) {

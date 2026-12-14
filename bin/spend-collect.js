@@ -855,24 +855,43 @@ function readJsonlObjects(filePath) {
   return rows;
 }
 
+function codexEventCounters(row) {
+  const info = row.payload.info;
+  const usage = info && typeof info === 'object' && info.total_token_usage && typeof info.total_token_usage === 'object'
+    ? info.total_token_usage
+    : {};
+  const inputTokens = numOrNull(usage.input_tokens);
+  const outputTokens = numOrNull(usage.output_tokens);
+  let totalTokens = numOrNull(usage.total_tokens);
+  if (totalTokens == null && (inputTokens != null || outputTokens != null)) totalTokens = (inputTokens ?? 0) + (outputTokens ?? 0);
+  return { totalTokens, inputTokens, outputTokens, cacheReadTokens: numOrNull(usage.cached_input_tokens) };
+}
+
 function codexSourceFromRollout(filePath, cwd, windowStart, windowEnd) {
   const rows = readJsonlObjects(filePath);
   if (!rows) return null;
-  let meta = null;
+  let metaRow = null;
   let model = null;
   let tokenEvent = null;
+  let peak = null;
   for (const row of rows) {
     if (row.type === 'session_meta' && row.payload && typeof row.payload === 'object') {
-      if (!meta) meta = row.payload;
+      // A forked child repeats the parent id in a second row: the first row names the thread.
+      if (!metaRow) metaRow = row;
     } else if (row.type === 'turn_context' && row.payload && typeof row.payload === 'object') {
       if (row.payload.model != null && row.payload.model !== '') model = String(row.payload.model);
     } else if (row.type === 'event_msg' && row.payload && row.payload.type === 'token_count') {
       tokenEvent = row;
+      const counters = codexEventCounters(row);
+      if (counters.totalTokens != null && (!peak || counters.totalTokens >= peak.totalTokens)) peak = counters;
     }
   }
+  const meta = metaRow && metaRow.payload;
   if (!meta || !pathsEqual(meta.cwd, cwd)) return null;
-  const id = meta.session_id;
-  if (id == null || id === '') return null;
+  const sessionId = meta.session_id;
+  if (sessionId == null || sessionId === '') return null;
+  const threadKnown = meta.id != null && meta.id !== '';
+  const id = threadKnown ? String(meta.id) : sessionId;
   if (!tokenEvent || !inWindow(tokenEvent.timestamp, windowStart, windowEnd)) return null;
   const info = tokenEvent.payload.info;
   const usage = info && typeof info === 'object' && info.total_token_usage && typeof info.total_token_usage === 'object'
@@ -902,6 +921,10 @@ function codexSourceFromRollout(filePath, cwd, windowStart, windowEnd) {
     costSource: described ? described.costSource : null,
   });
   if (explicitTotal != null) record.totalTokens = explicitTotal;
+  record.sessionId = String(sessionId);
+  record.threadKnown = threadKnown;
+  record.startedAt = metaRow.timestamp == null || metaRow.timestamp === '' ? null : metaRow.timestamp;
+  record.peak = peak;
   return record;
 }
 
@@ -918,12 +941,21 @@ function collectCodex({ cwd, windowStart, windowEnd, env, homedir, notes }) {
     notes.push('codex: cannot read sessions folder');
     return [];
   }
-  const sources = [];
+  const sources = new Map();
+  const duplicates = new Set();
   for (const filePath of files) {
     const record = codexSourceFromRollout(filePath, cwd, windowStart, windowEnd);
-    if (record) sources.push(record);
+    if (!record) continue;
+    const kept = sources.get(record.id);
+    if (kept) duplicates.add(record.id);
+    const total = numOrNull(record.totalTokens) ?? 0;
+    const keptTotal = kept ? numOrNull(kept.totalTokens) ?? 0 : null;
+    if (!kept || total > keptTotal || (total === keptTotal && parseTime(record.at) > parseTime(kept.at))) {
+      sources.set(record.id, record);
+    }
   }
-  return sources;
+  for (const id of duplicates) notes.push(`codex: duplicate thread id ${id}, kept the largest counter`);
+  return [...sources.values()];
 }
 
 function aggregate(sources) {

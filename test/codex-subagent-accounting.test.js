@@ -103,26 +103,27 @@ const PARENT = [31000, 20, 7750, 31020];
 const CHILD_A = [10000000, 3, 2500000, 10000003];
 const CHILD_B = [100000000, 5, 25000000, 100000005];
 
-test('Factory records the largest thread counter under the shared Codex session key', t => {
+test('Factory adds every Codex thread of a shared session', t => {
   const three = synthetic(t, [
     { id: 'shared', counter: PARENT }, { id: 'child-a', counter: CHILD_A }, { id: 'child-b', counter: CHILD_B },
   ]);
   assert.equal(three.spendSource, 'adapter');
-  assert.equal(three.totalTokens, 100000005);
-  assert.deepEqual(three.byModel.map(row => row.totalTokens), [100000005]);
-  assert.deepEqual(three.sourceTotals, { shared: 100000005 });
-  assert.equal(PARENT[3] + CHILD_A[3] + CHILD_B[3] - three.totalTokens, 10031023);
-  // Measured on the current CLI: the session mixes components of different threads.
-  assert.deepEqual(sessionComponents(three), [100000000, 22, 25000000, 100000005]);
-  assert.notEqual(three.inputTokens + three.outputTokens, three.totalTokens);
+  assert.equal(three.totalTokens, 110031028);
+  assert.deepEqual(three.byModel.map(row => row.totalTokens), [110031028]);
+  assert.deepEqual(three.sourceTotals, { shared: 31020, 'child-a': 10000003, 'child-b': 100000005 });
+  assert.deepEqual(three.sourceSessions, { shared: 'shared', 'child-a': 'shared', 'child-b': 'shared' });
+  assert.equal(PARENT[3] + CHILD_A[3] + CHILD_B[3] - three.totalTokens, 0);
+  // Every component is the sum of the three threads, never a difference between two of them.
+  assert.deepEqual(sessionComponents(three), [110031000, 28, 27507750, 110031028]);
+  assert.equal(three.inputTokens + three.outputTokens, three.totalTokens);
 
   const forked = synthetic(t, [
     { id: 'shared', counter: [7000, 7, 1750, 7007] }, { id: 'child-a', forked: true, counter: CHILD_A },
   ]);
-  assert.equal(forked.totalTokens, 10000003);
-  assert.deepEqual(forked.byModel.map(row => row.totalTokens), [10000003]);
-  assert.deepEqual(forked.sourceTotals, { shared: 10000003 });
-  assert.deepEqual(sessionComponents(forked), [10000000, 7, 2500000, 10000003]);
+  assert.equal(forked.totalTokens, 10007010);
+  assert.deepEqual(forked.byModel.map(row => row.totalTokens), [10007010]);
+  assert.deepEqual(forked.sourceTotals, { shared: 7007, 'child-a': 10000003 });
+  assert.deepEqual(sessionComponents(forked), [10007000, 10, 2501750, 10007010]);
 });
 
 test('the comparison tells independent, inclusive and inconsistent counters apart', () => {
@@ -368,20 +369,18 @@ async function liveControl(t, options) {
     cwd, timeout: 15000, stdio: 'pipe', env: { HOME: home, CODEX_HOME: codexHome, DO_NOT_TRACK: '1' },
   });
   const session = JSON.parse(readFileSync(join(cwd, 'openspec/changes/probe/metrics.json'), 'utf8')).sessions.at(-1);
-  const largest = rollouts.reduce((a, b) => (counters[b.id].total > counters[a.id].total ? b : a));
-  const ledgerTotal = sum(ledger).total;
+  const expected = sum(ledger);
+  const ledgerTotal = expected.total;
   assert.equal(session.spendSource, 'adapter');
-  assert.equal(session.totalTokens, counters[largest.id].total);
-  assert.deepEqual(session.byModel.map(row => row.totalTokens), [counters[largest.id].total]);
-  assert.deepEqual(session.sourceTotals, { [sessionId]: counters[largest.id].total });
+  assert.equal(session.totalTokens, ledgerTotal);
+  assert.equal(session.byModel.reduce((total, row) => total + row.totalTokens, 0), ledgerTotal);
+  assert.deepEqual(session.sourceTotals, Object.fromEntries(rollouts.map(rollout => [rollout.id, counters[rollout.id].total])));
   const remainder = ledgerTotal - session.totalTokens;
-  assert.equal(remainder, sum(ledger.filter(row => row.thread !== largest.id)).total);
-  if (!options.children) assert.equal(remainder, 0);
+  assert.equal(remainder, 0);
   const [input, output, cached] = sessionComponents(session);
-  const oneThread = rollouts.some(rollout => counters[rollout.id].input === input
-    && counters[rollout.id].output === output && counters[rollout.id].cached === cached);
+  assert.deepEqual([input, output, cached], [expected.input, expected.output, expected.cached]);
   t.diagnostic('Factory: ledger total ' + ledgerTotal + ', session ' + session.totalTokens + ', remainder ' + remainder
-    + ', session input/output/cached ' + [input, output, cached].join('/') + ', components of one thread: ' + oneThread);
+    + ', session input/output/cached ' + [input, output, cached].join('/'));
   return { ledger, parent, kids, counters, own, result, sessionId, waitSentAt: mock.state.waitSentAt };
 }
 

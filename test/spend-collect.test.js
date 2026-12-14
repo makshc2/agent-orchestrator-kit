@@ -1311,6 +1311,88 @@ test('codex rollout combined charge prices uncached input and cached input separ
   }
 });
 
+// One rollout per thread: the first session_meta row carries payload.id, a forked
+// child repeats the id of its parent in a second row.
+function writeCodexThread(codexHome, cwd, { name, sessionId = 'sess-shared', id, forkedFrom, totals }) {
+  const folder = join(codexHome, 'sessions', '2026', '12', '08');
+  mkdirSync(folder, { recursive: true });
+  const meta = (threadId) => ({
+    timestamp: '2026-08-29T11:30:00.000Z',
+    type: 'session_meta',
+    payload: { cwd, session_id: sessionId, ...(threadId == null ? {} : { id: threadId }) },
+  });
+  const lines = [
+    meta(id),
+    ...(forkedFrom ? [meta(forkedFrom)] : []),
+    { type: 'turn_context', payload: { model: 'gpt-5.4' } },
+    ...totals.map((total, index) => codexTokenCount(`2026-08-29T12:0${index}:00.000Z`, {
+      input_tokens: total - 10,
+      output_tokens: 10,
+      total_tokens: total,
+    })),
+  ];
+  writeFileSync(join(folder, name), `${lines.map((row) => JSON.stringify(row)).join('\n')}\n`);
+}
+
+function codexThreadFixture(prefix, threads) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  try {
+    const cwd = join(root, 'proj');
+    const codexHome = join(root, 'codex-home');
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(join(root, 'home'), { recursive: true });
+    for (const thread of threads) writeCodexThread(codexHome, cwd, thread);
+    const result = collectCodexFixture(root, cwd, codexHome);
+    result.sources.sort((a, b) => a.id.localeCompare(b.id));
+    return result;
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('collectCodex keys a source by the first session_meta payload.id', () => {
+  const { sources } = codexThreadFixture('aok-codex-thread-', [
+    { name: 'rollout-1.jsonl', id: 'sess-shared', totals: [100] },
+    { name: 'rollout-2.jsonl', id: 'child-a', totals: [40] },
+    { name: 'rollout-3.jsonl', id: 'child-b', forkedFrom: 'sess-shared', totals: [70] },
+  ]);
+  assert.deepEqual(sources.map((source) => [source.id, source.sessionId, source.threadKnown, source.totalTokens]), [
+    ['child-a', 'sess-shared', true, 40],
+    ['child-b', 'sess-shared', true, 70],
+    ['sess-shared', 'sess-shared', true, 100],
+  ]);
+  assert.equal(sources[0].startedAt, '2026-08-29T11:30:00.000Z');
+});
+
+test('collectCodex falls back to session_id without payload.id', () => {
+  const { sources, notes } = codexThreadFixture('aok-codex-legacy-key-', [
+    { name: 'rollout-1.jsonl', sessionId: 'sess-old', totals: [100] },
+  ]);
+  assert.deepEqual(sources.map((source) => [source.id, source.sessionId, source.threadKnown]), [
+    ['sess-old', 'sess-old', false],
+  ]);
+  assert.deepEqual(notes, []);
+});
+
+test('collectCodex collapses duplicate thread ids', () => {
+  const { sources, notes } = codexThreadFixture('aok-codex-duplicate-', [
+    { name: 'rollout-1.jsonl', id: 'child-a', totals: [40] },
+    { name: 'rollout-2.jsonl', id: 'child-a', totals: [70] },
+  ]);
+  assert.deepEqual(sources.map((source) => [source.id, source.totalTokens]), [['child-a', 70]]);
+  assert.deepEqual(notes, ['codex: duplicate thread id child-a, kept the largest counter']);
+});
+
+test('collectCodex exposes the peak counter of a rollout', () => {
+  const { sources } = codexThreadFixture('aok-codex-peak-', [
+    { name: 'rollout-1.jsonl', id: 'sess-shared', totals: [100, 90] },
+  ]);
+  assert.equal(sources.length, 1);
+  assert.equal(sources[0].totalTokens, 90);
+  assert.equal(sources[0].at, '2026-08-29T12:01:00.000Z');
+  assert.deepEqual(sources[0].peak, { totalTokens: 100, inputTokens: 90, outputTokens: 10, cacheReadTokens: null });
+});
+
 test('codex rollout token_count timestamp before the window excludes the file even when mtime is inside', () => {
   const root = mkdtempSync(join(tmpdir(), 'aok-codex-window-'));
   try {
