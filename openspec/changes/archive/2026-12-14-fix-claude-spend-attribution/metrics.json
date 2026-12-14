@@ -1,0 +1,223 @@
+{
+  "version": 2,
+  "change": "fix-claude-spend-attribution",
+  "createdAt": "2026-12-14T12:25:49.263Z",
+  "updatedAt": "2026-12-14T12:31:07.612Z",
+  "archivedAt": "2026-12-14T12:31:07.612Z",
+  "spend": {
+    "inputTokens": 1042544,
+    "outputTokens": 3307,
+    "totalTokens": 1045851,
+    "costUsd": null,
+    "costUsdEstimated": 0.2516,
+    "costUsdTotal": 0.2516,
+    "cacheReadTokens": 1038169,
+    "cacheCreationTokens": 4367
+  },
+  "spendByPlatform": {
+    "cursor": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    },
+    "claude": {
+      "inputTokens": 1042544,
+      "outputTokens": 3307,
+      "totalTokens": 1045851,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": 0.2516,
+      "costUsdTotal": 0.2516,
+      "cacheReadTokens": 1038169,
+      "cacheCreationTokens": 4367,
+      "source": "claude-jsonl"
+    },
+    "amp": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    },
+    "codex": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    }
+  },
+  "spendByModel": [
+    {
+      "model": "claude-sonnet-5-5",
+      "platform": "claude",
+      "inputTokens": 1042544,
+      "outputTokens": 3307,
+      "totalTokens": 1045851,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": 0.2516,
+      "costUsdTotal": 0.2516,
+      "cacheReadTokens": 1038169,
+      "cacheCreationTokens": 4367
+    }
+  ],
+  "totals": {
+    "sessions": 2,
+    "durationMs": 920,
+    "leadTimeMs": 318349,
+    "cloudSessions": 0
+  },
+  "phases": {
+    "apply": {
+      "sessions": 1,
+      "durationMs": 0,
+      "startedAt": "2026-12-14T12:25:49.263Z",
+      "endedAt": "2026-12-14T12:25:49.263Z",
+      "leadTimeMs": 0,
+      "inputTokens": 693436,
+      "outputTokens": 2923,
+      "totalTokens": 696359,
+      "costUsd": null,
+      "costUsdEstimated": 0.1749,
+      "costUsdTotal": 0.1749,
+      "cacheReadTokens": 690388,
+      "cacheCreationTokens": 3044,
+      "agents": [
+        "Implementer"
+      ],
+      "models": [
+        "claude-sonnet-5-5"
+      ]
+    },
+    "archive": {
+      "sessions": 1,
+      "durationMs": 920,
+      "startedAt": "2026-12-14T12:31:06.692Z",
+      "endedAt": "2026-12-14T12:31:07.612Z",
+      "leadTimeMs": 920,
+      "inputTokens": 349108,
+      "outputTokens": 384,
+      "totalTokens": 349492,
+      "costUsd": null,
+      "costUsdEstimated": 0.0767,
+      "costUsdTotal": 0.0767,
+      "cacheReadTokens": 347781,
+      "cacheCreationTokens": 1323,
+      "agents": [
+        "Archiver"
+      ],
+      "models": [
+        "claude-sonnet-5-5"
+      ]
+    }
+  },
+  "sessions": [
+    {
+      "startedAt": "2026-12-14T12:25:49.263Z",
+      "endedAt": "2026-12-14T12:25:49.263Z",
+      "durationMs": 0,
+      "role": "Implementer",
+      "phase": "apply",
+      "runtime": "local",
+      "agentId": "none",
+      "model": "claude-sonnet-5-5",
+      "platform": "claude",
+      "threadId": null,
+      "tasks": "9/9",
+      "sourceIds": [
+        "msg_011Ci1cchdLRFDN5jPByPPNa",
+        "msg_011Ci1cdoLuVYdrnT3xEWNFa"
+      ],
+      "sourceTotals": {
+        "msg_011Ci1cchdLRFDN5jPByPPNa": 347289,
+        "msg_011Ci1cdoLuVYdrnT3xEWNFa": 349070
+      },
+      "byModel": [
+        {
+          "model": "claude-sonnet-5-5",
+          "platform": "claude",
+          "inputTokens": 693436,
+          "outputTokens": 2923,
+          "totalTokens": 696359,
+          "costUsd": null,
+          "costUsdEstimated": 0.1749,
+          "cacheReadTokens": 690388,
+          "cacheCreationTokens": 3044,
+          "costSource": "api-estimate"
+        }
+      ],
+      "inputTokens": 693436,
+      "outputTokens": 2923,
+      "totalTokens": 696359,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": 0.1749,
+      "cacheReadTokens": 690388,
+      "cacheCreationTokens": 3044,
+      "spendSource": "adapter",
+      "costUsdTotal": 0.1749
+    },
+    {
+      "startedAt": "2026-12-14T12:31:06.692Z",
+      "endedAt": "2026-12-14T12:31:07.612Z",
+      "durationMs": 920,
+      "role": "Archiver",
+      "phase": "archive",
+      "runtime": "local",
+      "agentId": "none",
+      "model": "claude-sonnet-5-5",
+      "platform": "claude",
+      "threadId": null,
+      "tasks": "10/10",
+      "sourceIds": [
+        "msg_011Ci1d1eAs6ADhJRcLyNBfv"
+      ],
+      "sourceTotals": {
+        "msg_011Ci1d1eAs6ADhJRcLyNBfv": 349492
+      },
+      "byModel": [
+        {
+          "model": "claude-sonnet-5-5",
+          "platform": "claude",
+          "inputTokens": 349108,
+          "outputTokens": 384,
+          "totalTokens": 349492,
+          "costUsd": null,
+          "costUsdEstimated": 0.0767,
+          "cacheReadTokens": 347781,
+          "cacheCreationTokens": 1323,
+          "costSource": "api-estimate"
+        }
+      ],
+      "inputTokens": 349108,
+      "outputTokens": 384,
+      "totalTokens": 349492,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": 0.0767,
+      "cacheReadTokens": 347781,
+      "cacheCreationTokens": 1323,
+      "spendSource": "adapter",
+      "costUsdTotal": 0.0767
+    }
+  ],
+  "pending": null
+}

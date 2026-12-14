@@ -1,0 +1,13 @@
+- Change the pinned expectations first (1.1, 1.2) and confirm they fail on the current code. Name the failing assertion for each test.
+- Fix is attribution only: one project-wide set of Claude ids (all `metrics.json` under openspec/changes and openspec/changes/archive), applied in `collectClaude` after the cwd and window checks, via new options `existingClaudeSourceIds` and `claudeBlockedBy`. Do not touch windows, `LEFTOVER_GRACE_MS`, `collectWindowStart`, `existingSourceTotals`, Codex, Cursor or Amp.
+- First writer owns an overlapping row. A grown id is credited to nobody. No new ledger fields, no version bump, no rewrite of any existing metrics.json (`git diff --quiet -- openspec/changes/archive` must stay 0).
+- `projectLedgers` gets an optional `unreadable` array; without it Codex behaviour is byte-identical. ENOENT is silent, any other read or parse failure stops Claude collection for that run with a stderr note naming the folder.
+- Stderr note text is exact: `claude: N row(s) already counted by another change, skipped` (N counts distinct ids) and `claude: skipped, unreadable metrics.json in <folders>; repair it and run metrics <change> --collect`.
+- Test stand: capture stderr with spawnSync, HOME is always a temp dir, never read the real ~/.claude.
+- Lock test (1.2 f) is timing-based on one side only: it holds the lock 1200 ms, the real code waits, mutant N12 does not. Keep the 2500 ms lock timeout untouched.
+- Old mutant м1 stays killed, only by test (g) (own ledger, no note). Anchors in 3.1 must occur exactly once; check with grep -c.
+- Mutation sweeps run in a temp copy outside the repo and are deleted afterwards. Record measured fail sets, not predicted ones.
+- Leave 4.1 open until independent code review and a full Strict PASS. Run results go only to handoff.
+- Verify: `node --test test/claude-spend-attribution.test.js test/spend-collect.test.js`, then `node --test --test-concurrency=1 test/*.test.js` and `npx openspec validate fix-claude-spend-attribution --strict`.
+- A non-ENOENT walk error (for example EACCES on a directory) is not caught inside `projectSourceIds`: it reaches the existing try/catch in `runCollectSpend` (`collect: adapters failed`, no platform collects, exit 0). Keep it; do not add a catch-all.
+- N7 temp tree: copy `bin/` and `test/` only; tests that need `scripts/` or `openspec/` fail there for unrelated reasons. Judge N7 by «Claude project ids skip only Claude rows».
