@@ -38,7 +38,7 @@ function directories(root) {
   }
 }
 
-function* projectLedgers(cwd) {
+function* projectLedgers(cwd, unreadable) {
   const root = join(cwd, 'openspec', 'changes');
   for (const dir of directories(root)) {
     const folders = dir === 'archive' ? directories(join(root, dir)).map(name => join(dir, name)) : [dir];
@@ -48,10 +48,25 @@ function* projectLedgers(cwd) {
         if (!Array.isArray(data?.sessions)) throw new Error('invalid ledger');
         yield data;
       } catch (error) {
-        if (error.code !== 'ENOENT') console.error('metrics: skipped unreadable metrics.json in', folder);
+        if (error.code !== 'ENOENT') {
+          console.error('metrics: skipped unreadable metrics.json in', folder);
+          if (Array.isArray(unreadable)) unreadable.push(folder);
+        }
       }
     }
   }
+}
+
+export function projectSourceIds(cwd) {
+  const unreadable = [];
+  const ids = new Set();
+  for (const ledger of projectLedgers(cwd, unreadable)) {
+    for (const session of ledger.sessions) {
+      for (const id of rows(session?.sourceIds)) ids.add(String(id));
+      for (const id of Object.keys(session?.sourceTotals ?? {})) ids.add(String(id));
+    }
+  }
+  return { ids, unreadable };
 }
 
 const counter = n => Number.isSafeInteger(n) && n >= 0;

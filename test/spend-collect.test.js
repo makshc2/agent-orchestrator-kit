@@ -415,6 +415,45 @@ test('cursor without a hook usage file returns empty sources and a note', () => 
   rmSync(root, { recursive: true, force: true });
 });
 
+test('Claude project ids skip only Claude rows', () => {
+  const root = mkdtempSync(join(tmpdir(), 'aok-collect-claude-project-ids-'));
+  try {
+    const cwd = join(root, 'work');
+    const home = join(root, 'home');
+    const at = '2026-08-29T12:00:00.000Z';
+    mkdirSync(join(cwd, '.agents', 'spend'), { recursive: true });
+    writeClaudeJsonl(home, cwd, [{
+      type: 'assistant', cwd, timestamp: at,
+      message: { id: 'msg-1', role: 'assistant', model: 'claude-opus-4-7', usage: { input_tokens: 10, output_tokens: 5 } },
+    }]);
+    writeFileSync(join(cwd, '.agents', 'spend', 'cursor-usage.jsonl'), JSON.stringify({
+      id: 'msg-1', event: 'stop', model: 'cursor-grok-4.6-high-fast', inputTokens: 5, outputTokens: 5, at,
+    }) + '\n');
+    const collect = extra => collectSpend({
+      cwd,
+      env: { HOME: home, AMP_DATA_DIR: join(root, 'amp'), XDG_CONFIG_HOME: join(root, 'xdg') },
+      homedir: home,
+      windowStart: '2026-08-29T11:00:00.000Z',
+      windowEnd: '2026-08-29T13:00:00.000Z',
+      existingSourceIds: [],
+      ...extra,
+    });
+
+    const skipped = collect({ existingClaudeSourceIds: ['msg-1'] });
+    assert.equal(skipped.sources.filter((src) => src.platform === 'claude').length, 0);
+    const cursor = skipped.sources.filter((src) => src.platform === 'cursor');
+    assert.equal(cursor.length, 1);
+    assert.equal(cursor[0].id, 'msg-1');
+
+    const blocked = collect({ claudeBlockedBy: ['broken'] });
+    assert.equal(blocked.sources.filter((src) => src.platform === 'claude').length, 0);
+    assert.ok(blocked.notes.some((note) => note.includes('claude: skipped') && note.includes('broken')));
+    assert.equal(blocked.sources.filter((src) => src.platform === 'cursor').length, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('cursor hook jsonl: window, dedup, max record per repeated id, no-token rows skipped', () => {
   const root = mkdtempSync(join(tmpdir(), 'aok-collect-cursor-hook-'));
   const cwd = join(root, 'work');

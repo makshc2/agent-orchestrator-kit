@@ -8,7 +8,7 @@ import { fileURLToPath } from 'url';
 import { execSync, execFileSync } from 'child_process';
 import { reviewVerdicts } from './review-verdict.js';
 import { randomUUID } from 'node:crypto';
-import { attributeCodex, warnAttribution, withMetricsLock } from './codex-progress.js';
+import { attributeCodex, projectSourceIds, warnAttribution, withMetricsLock } from './codex-progress.js';
 import { collectSpend } from './spend-collect.js';
 import { describeClaudeCostEstimate } from './claude-cost-estimate.js';
 import { resolveRestoreClient, ampThreadIdFromEnv } from './session-client.js';
@@ -2528,13 +2528,18 @@ function accountedSources(metrics, session, sources = [], ampThreads, cwd = proc
 function runCollectSpend(metrics, windowStart, windowEnd, extra = {}) {
   let collected;
   try {
+    const cwd = extra.cwd || process.cwd();
+    const wantsClaude = !Array.isArray(extra.platforms) || extra.platforms.length === 0 || extra.platforms.includes('claude');
+    const project = wantsClaude ? projectSourceIds(cwd) : { ids: new Set(), unreadable: [] };
     collected = collectSpend({
-      cwd: extra.cwd || process.cwd(),
+      cwd,
       windowStart,
       windowEnd,
       deferCodexProgress: true,
       existingSourceIds: existingSourceIdSet(metrics),
       existingSourceTotals: existingSourceTotals(metrics),
+      existingClaudeSourceIds: project.ids,
+      claudeBlockedBy: project.unreadable,
       env: extra.env || process.env,
       homedir: extra.homedir || process.env.HOME,
       platforms: extra.platforms,

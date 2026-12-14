@@ -213,11 +213,16 @@ function isClaudeAssistant(row) {
   return false;
 }
 
-function collectClaude({ cwd, windowStart, windowEnd, existing, env, homedir, notes }) {
+function collectClaude({ cwd, windowStart, windowEnd, existing, existingClaudeIds, claudeBlockedBy, env, homedir, notes }) {
   const home = homedir || env.HOME || osHomedir();
   const encoded = encodeClaudeProjectDir(cwd);
   const projectDir = join(home, '.claude', 'projects', encoded);
   const sources = [];
+  if (claudeBlockedBy.length > 0) {
+    notes.push('claude: skipped, unreadable metrics.json in ' + claudeBlockedBy.join(', ') + '; repair it and run metrics <change> --collect');
+    return sources;
+  }
+  const shared = new Set();
   if (!existsSync(projectDir)) {
     notes.push('claude: project folder missing');
     return sources;
@@ -267,6 +272,7 @@ function collectClaude({ cwd, windowStart, windowEnd, existing, env, homedir, no
       if (existing.has(String(id))) continue;
       if (row.cwd !== cwd && !String(row.cwd || '').startsWith(`${cwd}${sep}`)) continue;
       if (!inWindow(row.timestamp, windowStart, windowEnd)) continue;
+      if (existingClaudeIds.has(String(id))) { shared.add(String(id)); continue; }
       const cacheReadTokens = numOrNull(usage.cache_read_input_tokens ?? usage.cacheReadInputTokens);
       const cacheCreationTokens = numOrNull(usage.cache_creation_input_tokens ?? usage.cacheCreationInputTokens);
       const described = describeClaudeCostEstimate({
@@ -300,6 +306,7 @@ function collectClaude({ cwd, windowStart, windowEnd, existing, env, homedir, no
       }
     }
   }
+  if (shared.size) notes.push('claude: ' + shared.size + ' row(s) already counted by another change, skipped');
   sources.push(...bestById.values());
   return sources;
 }
@@ -1015,6 +1022,14 @@ export function collectSpend(options = {}) {
   const existingSourceTotals = options.existingSourceTotals && typeof options.existingSourceTotals === 'object'
     ? options.existingSourceTotals
     : {};
+  const existingClaudeIds = new Set(
+    Array.isArray(options.existingClaudeSourceIds)
+      ? options.existingClaudeSourceIds.map(String)
+      : options.existingClaudeSourceIds instanceof Set
+        ? [...options.existingClaudeSourceIds].map(String)
+        : [],
+  );
+  const claudeBlockedBy = Array.isArray(options.claudeBlockedBy) ? options.claudeBlockedBy.map(String) : [];
   const windowStart = options.windowStart;
   const windowEnd = options.windowEnd;
   const notes = [];
@@ -1028,6 +1043,8 @@ export function collectSpend(options = {}) {
     windowStart,
     windowEnd,
     existing,
+    existingClaudeIds,
+    claudeBlockedBy,
     existingSources,
     existingSourceTotals,
     env,

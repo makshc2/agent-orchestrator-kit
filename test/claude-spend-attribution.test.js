@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import {
   appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync,
 } from 'node:fs';
@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
-// Only the mutation sweep of task 2.1 overrides this, with a temp copy of bin/.
+// Only the mutation sweep of the fix-claude-spend-attribution change overrides this with a temp copy of bin/.
 const cli = process.env.CLAUDE_ATTRIBUTION_CLI || join(repo, 'bin/agent-orchestrator.js');
 const utc = clock => '2026-12-14T' + clock + 'Z';
 
@@ -78,8 +78,11 @@ process.exit(0);
 `);
   chmodSync(npx, 0o755);
 
+  const childEnv = now => ({
+    HOME: home, PATH: bin + ':' + dirname(process.execPath) + ':/usr/bin:/bin', NOW: utc(now), DO_NOT_TRACK: '1',
+  });
   const stand = {
-    project, home, projectDir,
+    project, home, projectDir, stderr: '',
     change(name) {
       const dir = join(project, 'openspec/changes', name);
       if (!existsSync(dir)) {
@@ -99,22 +102,40 @@ process.exit(0);
         type: 'assistant', cwd, timestamp: utc(time), ...(requestId ? { requestId } : {}), ...extra, message,
       }) + '\n');
     },
+    // Keeps the stderr of the last command in `stand.stderr`; a non-zero exit throws with that stderr.
     run(args, now) {
-      return execFileSync(process.execPath, ['--import', pathToFileURL(clock).href, cli, ...args], {
-        cwd: project, timeout: 20000, stdio: 'pipe', encoding: 'utf8',
-        env: {
-          HOME: home, PATH: bin + ':' + dirname(process.execPath) + ':/usr/bin:/bin',
-          NOW: utc(now), DO_NOT_TRACK: '1',
-        },
+      const result = spawnSync(process.execPath, ['--import', pathToFileURL(clock).href, cli, ...args], {
+        cwd: project, timeout: 20000, env: childEnv(now), encoding: 'utf8',
+      });
+      stand.stderr = result.stderr ?? '';
+      if (result.error) throw result.error;
+      if (result.status !== 0) throw new Error('exit ' + result.status + ': ' + stand.stderr);
+      return result.stdout;
+    },
+    handoffArgs(name, startedAt) {
+      return [
+        'handoff', name, '--platform', 'claude', '--model', 'claude-sonnet-5-5', '--runtime', 'local',
+        '--closed-role', 'Implementer', '--done', 'probe', '--blocked', 'none', '--next-role', 'Archiver',
+        '--next-command', '/opsx:archive ' + name, ...(startedAt ? ['--started-at', utc(startedAt)] : []),
+      ];
+    },
+    // The same command as handoff, started without waiting; resolves with { status, stdout, stderr }.
+    spawnHandoff(name, now, startedAt) {
+      stand.change(name);
+      return new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ['--import', pathToFileURL(clock).href, cli, ...stand.handoffArgs(name, startedAt)], {
+          cwd: project, env: childEnv(now),
+        });
+        let stdout = ''; let stderr = '';
+        child.stdout.on('data', d => { stdout += d; });
+        child.stderr.on('data', d => { stderr += d; });
+        child.on('error', reject);
+        child.on('close', status => resolve({ status, stdout, stderr }));
       });
     },
     handoff(name, now, startedAt) {
       stand.change(name);
-      stand.run([
-        'handoff', name, '--platform', 'claude', '--model', 'claude-sonnet-5-5', '--runtime', 'local',
-        '--closed-role', 'Implementer', '--done', 'probe', '--blocked', 'none', '--next-role', 'Archiver',
-        '--next-command', '/opsx:archive ' + name, ...(startedAt ? ['--started-at', utc(startedAt)] : []),
-      ], now);
+      stand.run(stand.handoffArgs(name, startedAt), now);
       return stand.ledger(name);
     },
     archive(name, now) {
@@ -197,16 +218,17 @@ function membership(ledgers) {
 }
 const ledgerTotal = ledger => ledger.sessions.reduce((acc, s) => acc + (s.totalTokens ?? 0), 0);
 
-test('control 3a: double counts a row within the 120 s grace of the next change', t => {
+test('control 3a: a row within the 120 s grace of the next change is counted once, by the first change', t => {
   const s = stand(t);
   s.row(1, '10:09:45.000', 'm1');
   const a = s.handoff('a', '10:10:00.000', '10:00:00.000');
   const b = s.handoff('b', '10:20:00.000', '10:11:00.000');
   session(a.sessions[0], 'Implementer', [1], [1]);
-  session(b.sessions[0], 'Implementer', [1], [1]);
-  assert.deepEqual(membership({ a, b }), { m1: ['a', 'b'] });
-  // ledgers sum to 2 x w1 while the transcript holds w1 once
-  assert.equal(ledgerTotal(a) + ledgerTotal(b), 2222);
+  assert.deepEqual(membership({ a, b }), { m1: ['a'] });
+  emptySession(b.sessions[0]);
+  assert.match(s.stderr, /claude: 1 row\(s\) already counted by another change, skipped/);
+  // ledgers sum to w1, the weight of the transcript
+  assert.equal(ledgerTotal(a) + ledgerTotal(b), 1111);
   assert.equal(w(1), 1111);
 });
 
@@ -233,7 +255,7 @@ test('control 3b: a row after endedAt goes to the closed session, the next sessi
   assert.equal(ledgerTotal(ledger), 4443);
 });
 
-test('control 4: double counts a row when change b is archived while the window of change a is still open', t => {
+test('control 4: a row counted by the archive of b is not counted again by the open window of a', t => {
   const s = stand(t);
   const closed = s.handoff('b', '10:10:00.000', '10:00:00.000');
   emptySession(closed.sessions[0]);
@@ -247,11 +269,12 @@ test('control 4: double counts a row when change b is archived while the window 
   // the archive window of b is [10:30:00 - 120 s, 10:30:00]: m2 is in it, m1 (10:15) is not
   session(b.sessions[1], 'Archiver', [2], [2]);
   assert.equal(b.sessions[1].totalTokens, 2222);
-  session(a.sessions[0], 'Implementer', [1, 2], [1, 2]);
-  assert.equal(a.sessions[0].totalTokens, 3333);
-  // m2 is in both ledgers: the ledger of a does not see the ledger of b
-  assert.deepEqual(membership({ a, b }), { m1: ['a'], m2: ['a', 'b'] });
-  assert.equal(ledgerTotal(a) + ledgerTotal(b), 3333 + 2222);
+  // m2 is owned by the archive of b, so a keeps only m1
+  session(a.sessions[0], 'Implementer', [1], [1]);
+  assert.deepEqual(parts(a.sessions[0]), { input: 1110, output: 1, cacheRead: 1000, cacheWrite: 100, total: 1111 });
+  assert.equal(a.sessions[0].totalTokens, 1111);
+  assert.deepEqual(membership({ a, b }), { m1: ['a'], m2: ['b'] });
+  assert.equal(ledgerTotal(a) + ledgerTotal(b), 3333);
   assert.equal(w(1) + w(2), 3333);
 });
 
@@ -299,7 +322,7 @@ test('control 5: one id in several files and subagents counts once with the larg
   assert.equal(ledgerTotal(second), 68840);
 });
 
-test('control 5b: a restored id with a larger usage is not counted again by the second handoff, the only control that separates the existing filter in collectClaude from the one in collectSpend', t => {
+test('control 5b: a restored id with a larger usage is not counted again by the second handoff', t => {
   const s = stand(t);
   s.row(1, '10:02:00.000', 'm1');
   const first = s.handoff('a', '10:10:00.000', '10:00:00.000');
@@ -308,8 +331,7 @@ test('control 5b: a restored id with a larger usage is not counted again by the 
   s.row(4, '10:05:00.000', 'm1'); // the same id, now with usage w4
   const second = s.handoff('a', '10:20:00.000', '10:00:00.000');
   assert.equal(second.sessions.length, 2);
-  // Real CLI: collectClaude drops m1 through `existing`. Without that first filter (mutant m1)
-  // collectSpend would still see m1 with total 8884 > stored 1111 and let it through: [m1] 8884.
+  // The second session is empty and m1 is not returned.
   emptySession(second.sessions[1]);
   assert.equal(ledgerTotal(second), 1111);
   assert.deepEqual(membership({ a: second }), { m1: ['a'] });
@@ -354,32 +376,26 @@ function serial(t, order) {
   return out;
 }
 
-test('control 7: serial archives within 120 s attribute the same Claude rows to every change', t => {
+test('control 7: serial archives within 120 s attribute every Claude row once, to the first archive', t => {
   const ledgers = serial(t, ['x', 'y', 'z', 'w', 'v']);
   const archiver = name => ledgers[name].sessions.find(x => x.role === 'Archiver');
-  for (const name of ['x', 'y', 'z']) {
-    session(archiver(name), 'Archiver', [1, 2, 3], [1, 2, 3]);
-    assert.deepEqual(parts(archiver(name)), { input: 7770, output: 6, cacheRead: 7000, cacheWrite: 700, total: 7776 });
-  }
-  session(archiver('w'), 'Archiver', [2, 3], [2, 3]); // window 10:20:31.000 is already after m1
-  assert.equal(archiver('w').totalTokens, 6665);
-  emptySession(archiver('v')); // window 10:22:00.000 is after every row
+  session(archiver('x'), 'Archiver', [1, 2, 3], [1, 2, 3]);
+  assert.deepEqual(parts(archiver('x')), { input: 7770, output: 6, cacheRead: 7000, cacheWrite: 700, total: 7776 });
+  for (const name of ['y', 'z', 'w', 'v']) emptySession(archiver(name));
   // w5 at 10:00:00 lies after the Implementer endedAt 09:30 and before every archive window: nobody's
-  assert.deepEqual(membership(ledgers), {
-    m1: ['x', 'y', 'z'], m2: ['x', 'y', 'z', 'w'], m3: ['x', 'y', 'z', 'w'],
-  });
-  const xyz = ['x', 'y', 'z'].reduce((acc, name) => acc + archiver(name).totalTokens, 0);
-  assert.equal(xyz, 23328);
+  assert.deepEqual(membership(ledgers), { m1: ['x'], m2: ['x'], m3: ['x'] });
+  const all = ['x', 'y', 'z', 'w', 'v'].reduce((acc, name) => acc + archiver(name).totalTokens, 0);
+  assert.equal(all, 7776);
   assert.equal(w(1) + w(2) + w(3), 7776);
-  assert.equal(xyz - 7776, 2 * 7776);
 });
 
-test('control 7: the sourceIds of every Archiver do not depend on the order of the archives', t => {
+test('control 7: the first archive in time owns the rows, whatever the change names', t => {
   const straight = serial(t, ['x', 'y', 'z', 'w', 'v']);
   const reversed = serial(t, ['z', 'y', 'x', 'w', 'v']);
-  for (const name of ['x', 'y', 'z', 'w', 'v']) {
-    const pick = ledger => ledger.sessions.find(x => x.role === 'Archiver').sourceIds;
-    assert.deepEqual(pick(reversed[name]), pick(straight[name]), name);
+  for (const [order, ledgers] of [[['x', 'y', 'z', 'w', 'v'], straight], [['z', 'y', 'x', 'w', 'v'], reversed]]) {
+    const slots = order.map(name => ledgers[name].sessions.find(x => x.role === 'Archiver').sourceIds);
+    assert.deepEqual(slots[0], ['m1', 'm2', 'm3'], order.join());
+    for (const slot of slots.slice(1)) assert.deepEqual(slot, [], order.join());
   }
 });
 
@@ -451,6 +467,193 @@ test('control 8d: the archive-start sweep adds only rows up to 120 s after ended
   assert.equal(archiver.endedAt, utc('10:50:00.000'));
   emptySession(archiver);
   assert.deepEqual(membership({ a: ledger }), { m1: ['a'] });
+});
+
+// ---- Attribution across changes: backfill, leftover, grown ids, old ledgers, unreadable ledgers, lock ----
+
+const NOTE = /claude: 1 row\(s\) already counted by another change, skipped/;
+const writeJson = (path, data) => {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, typeof data === 'string' ? data : JSON.stringify(data));
+};
+const ledgerPath = (s, name) => join(s.project, 'openspec/changes', name, 'metrics.json');
+
+test('control 8e: metrics --collect backfill skips a row already counted by another change', t => {
+  const s = zeroDuration(t);
+  const b = s.handoff('b', '10:35:00.000', '10:25:00.000');
+  session(b.sessions[0], 'Implementer', [3], [3]);
+  assert.equal(b.sessions[0].totalTokens, 4443);
+  const { out, ledger: a } = s.collect('a', '10:40:00.000');
+  assert.equal(collected(out), '2');
+  assert.equal(a.sessions.length, 1);
+  session(a.sessions[0], 'Implementer', [1, 2], [1, 2]);
+  assert.deepEqual(parts(a.sessions[0]), { input: 3330, output: 3, cacheRead: 3000, cacheWrite: 300, total: 3333 });
+  assert.equal(a.sessions[0].totalTokens, 3333);
+  assert.deepEqual(membership({ a, b }), { m1: ['a'], m2: ['a'], m3: ['b'] });
+});
+
+test('leftover of the closed session skips a row counted by another change', t => {
+  const s = stand(t);
+  const first = s.handoff('a', '10:10:00.000', '10:00:00.000');
+  emptySession(first.sessions[0]);
+  s.row(1, '10:11:00.000', 'm1');
+  const b = s.handoff('b', '10:20:00.000', '10:10:30.000');
+  session(b.sessions[0], 'Implementer', [1], [1]);
+  assert.equal(b.sessions[0].totalTokens, 1111);
+  const a = s.handoff('a', '10:30:00.000', '10:20:00.000');
+  assert.equal(a.sessions.length, 2);
+  emptySession(a.sessions[0]);
+  emptySession(a.sessions[1]);
+  assert.deepEqual(membership({ a, b }), { m1: ['b'] });
+  assert.equal(ledgerTotal(a) + ledgerTotal(b), 1111);
+});
+
+test('an id that grew after it was counted is credited to nobody', t => {
+  const s = stand(t);
+  s.row(1, '10:02:00.000', 'm1');
+  const a = s.handoff('a', '10:10:00.000', '10:00:00.000');
+  session(a.sessions[0], 'Implementer', [1], [1]);
+  assert.equal(a.sessions[0].totalTokens, 1111);
+  const before = readFileSync(ledgerPath(s, 'a'), 'utf8');
+  s.row(4, '10:05:00.000', 'm1'); // the same id, now with usage w4
+  const b = s.handoff('b', '10:20:00.000', '10:00:00.000');
+  assert.equal(b.sessions.length, 1);
+  emptySession(b.sessions[0]);
+  assert.equal(readFileSync(ledgerPath(s, 'a'), 'utf8'), before);
+  assert.equal(ledgerTotal(a) + ledgerTotal(b), 1111);
+  assert.match(s.stderr, NOTE);
+});
+
+test('ids from ledgers written before the fix are never credited again and the files stay byte-identical', t => {
+  const s = stand(t);
+  const old = name => join(s.project, 'openspec/changes/archive/2026-12-01-' + name, 'metrics.json');
+  for (const name of ['old-a', 'old-b']) {
+    writeJson(old(name), {
+      version: 2, change: name,
+      sessions: [{ role: 'Archiver', platform: 'claude', sourceIds: ['m1', 'm2'], sourceTotals: { m1: 1111, m2: 2222 } }],
+    });
+  }
+  const texts = ['old-a', 'old-b'].map(name => readFileSync(old(name), 'utf8'));
+  s.row(1, '10:05:00.000', 'm1');
+  s.row(2, '10:06:00.000', 'm2');
+  s.row(3, '10:07:00.000', 'm3');
+  const c = s.handoff('c', '10:10:00.000', '10:00:00.000');
+  session(c.sessions[0], 'Implementer', [3], [3]);
+  assert.equal(c.sessions[0].totalTokens, 4443);
+  assert.deepEqual(['old-a', 'old-b'].map(name => readFileSync(old(name), 'utf8')), texts);
+  assert.match(s.stderr, /2 row\(s\) already counted by another change/);
+});
+
+test('an unreadable sibling ledger stops Claude collection and a repair plus metrics --collect recovers the row', t => {
+  const s = stand(t);
+  s.change('plain'); // no ledger: ENOENT is not an error
+  s.change('broken');
+  writeJson(ledgerPath(s, 'broken'), '{not json');
+  s.row(1, '10:02:00.000', 'm1');
+  const a = s.handoff('a', '10:10:00.000', '10:00:00.000'); // exit code 0, or run() throws
+  emptySession(a.sessions[0]);
+  assert.match(s.stderr, /claude: skipped/);
+  assert.match(s.stderr, /broken/);
+  writeJson(ledgerPath(s, 'broken'), '{"version":2,"change":"broken","sessions":[]}');
+  const { out, ledger } = s.collect('a', '10:20:00.000');
+  assert.equal(collected(out), '1');
+  session(ledger.sessions[0], 'Implementer', [1], [1]);
+  assert.equal(ledger.sessions[0].totalTokens, 1111);
+
+  // a directory without a ledger alone does not stop collection
+  const second = stand(t);
+  second.change('plain');
+  second.row(1, '10:02:00.000', 'm1');
+  const plain = second.handoff('a', '10:10:00.000', '10:00:00.000');
+  session(plain.sessions[0], 'Implementer', [1], [1]);
+  assert.equal(plain.sessions[0].totalTokens, 1111);
+});
+
+test('a collection waits for the metrics lock and then sees the ledger written meanwhile', async t => {
+  const s = stand(t);
+  s.row(1, '10:05:00.000', 'm1');
+  s.change('b');
+  const lock = join(s.project, '.agents/.hook-state/metrics.lock');
+  mkdirSync(lock, { recursive: true });
+  const child = s.spawnHandoff('b', '10:10:00.000', '10:00:00.000');
+  await new Promise(r => setTimeout(r, 1200));
+  assert.equal(existsSync(ledgerPath(s, 'b')), false);
+  mkdirSync(join(s.project, 'openspec/changes/a'), { recursive: true });
+  const written = JSON.stringify({
+    version: 2, change: 'a',
+    sessions: [{ role: 'Implementer', platform: 'claude', sourceIds: ['m1'], sourceTotals: { m1: 1111 } }],
+  });
+  writeFileSync(ledgerPath(s, 'a'), written);
+  rmSync(lock, { recursive: true });
+  const result = await child;
+  assert.equal(result.status, 0, result.stderr);
+  emptySession(s.ledger('b').sessions[0]);
+  assert.equal(readFileSync(ledgerPath(s, 'a'), 'utf8'), written);
+});
+
+test('an id in the own ledger is skipped silently', t => {
+  const s = stand(t);
+  s.row(1, '10:02:00.000', 'm1');
+  const first = s.handoff('a', '10:10:00.000', '10:00:00.000');
+  session(first.sessions[0], 'Implementer', [1], [1]);
+  const second = s.handoff('a', '10:20:00.000', '10:00:00.000');
+  assert.equal(second.sessions.length, 2);
+  emptySession(second.sessions[1]);
+  assert.doesNotMatch(s.stderr, /already counted by another change/);
+});
+
+test('a Cursor session does not read project ledgers', t => {
+  const s = stand(t);
+  s.change('broken');
+  writeJson(ledgerPath(s, 'broken'), '{not json');
+  s.change('k');
+  s.run([
+    'handoff', 'k', '--platform', 'cursor', '--model', 'claude-sonnet-5-5', '--runtime', 'local',
+    '--closed-role', 'Implementer', '--done', 'probe', '--blocked', 'none', '--next-role', 'Archiver',
+    '--next-command', '/opsx:archive k', '--started-at', utc('10:00:00.000'),
+  ], '10:10:00.000');
+  assert.doesNotMatch(s.stderr, /skipped unreadable/);
+});
+
+// A sibling ledger that carries its ids in only one of the two fields.
+function siblingWithIds(s, fields) {
+  s.change('sib');
+  writeJson(ledgerPath(s, 'sib'), {
+    version: 2, change: 'sib', sessions: [{ role: 'Archiver', platform: 'claude', ...fields }],
+  });
+}
+
+test('a sibling ledger that lists its ids only in sourceTotals still owns them', t => {
+  const s = stand(t);
+  siblingWithIds(s, { sourceTotals: { m1: 1111 } });
+  s.row(1, '10:02:00.000', 'm1');
+  s.row(2, '10:03:00.000', 'm2');
+  const c = s.handoff('c', '10:10:00.000', '10:00:00.000');
+  session(c.sessions[0], 'Implementer', [2], [2]);
+  assert.match(s.stderr, NOTE);
+});
+
+test('a sibling ledger that lists its ids only in sourceIds still owns them', t => {
+  const s = stand(t);
+  siblingWithIds(s, { sourceIds: ['m1'] });
+  s.row(1, '10:02:00.000', 'm1');
+  s.row(2, '10:03:00.000', 'm2');
+  const c = s.handoff('c', '10:10:00.000', '10:00:00.000');
+  session(c.sessions[0], 'Implementer', [2], [2]);
+  assert.match(s.stderr, NOTE);
+});
+
+test('the already-counted note counts only rows that passed the cwd and window checks', t => {
+  const s = stand(t);
+  siblingWithIds(s, { sourceIds: ['m1', 'm2', 'm3', 'm5'] });
+  s.row(1, '10:02:00.000', 'm1'); // in window, shared: the only one counted by the note
+  s.row(2, '10:30:00.000', 'm2'); // after the window end, shared
+  s.row(3, '10:03:00.000', 'm3', { cwd: '/elsewhere/project' }); // foreign cwd, shared
+  s.row(5, '09:00:00.000', 'm5'); // before the window start, shared
+  s.row(4, '10:04:00.000', 'm4');
+  const c = s.handoff('c', '10:10:00.000', '10:00:00.000');
+  session(c.sessions[0], 'Implementer', [4], [4]);
+  assert.match(s.stderr, /claude: 1 row\(s\) already counted by another change, skipped/);
 });
 
 // ---- The five archived ledgers, read only ----
