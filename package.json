@@ -38,6 +38,8 @@
     "scripts/factory.mjs",
     "scripts/factory-workflow.mjs",
     "scripts/factory-triage.mjs",
+    "scripts/factory-status.mjs",
+    "scripts/factory-agents.mjs",
     "templates/",
     "!templates/.cursor",
     "profiles/",

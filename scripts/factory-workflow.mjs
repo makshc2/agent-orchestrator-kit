@@ -4,6 +4,9 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { triage, tiers } from './factory-triage.mjs';
+import {
+  SCRIPT_PREFIX, clearHold, closeStale, factoryStatus, guardLive, markRunning, operatorFor, readHold,
+} from './factory-status.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const positive = value => Number.isSafeInteger(value) && value > 0;
@@ -106,6 +109,8 @@ export function workflow([action, name, ...args], {
       || (action === 'intake' || action === 'triage' ? args.length !== 1 : args.length && !reviewed)) {
     throw Error('Expected intake NAME FILE.json, triage NAME FILE.json, start NAME, verify NAME [--reviewed] or resume NAME');
   }
+  // Operator text always names a runnable command, also when the script is called directly.
+  const shown = commandPrefix || SCRIPT_PREFIX;
   const dir = join(cwd, '.agents/factory/workflows');
   const file = join(dir, name + '.json');
   const factoryFile = join(dir, '..', name + '.json');
@@ -115,18 +120,29 @@ export function workflow([action, name, ...args], {
     return {
       ...found.assessment, effective: prior && tiers.indexOf(prior.tier) > tiers.indexOf(found.tier) ? prior.tier : found.tier, current: prior?.tier ?? null,
       wouldRaise: Boolean(prior) && tiers.indexOf(found.tier) > tiers.indexOf(prior.tier), saved: false,
+      operator: factoryStatus(cwd, name, { prefix: shown }),
     };
   }
   const state = action === 'intake' ? intake(load(resolve(cwd, args[0])), prior) : prior;
   if (!state) throw Error('Run intake first');
+  guardLive(cwd, name, shown);
   prepareStore?.(cwd);
+  const hold = readHold(cwd, name);
+  if (hold && action !== 'intake' && action !== 'resume') {
+    throw Error('Operator ' + hold + ' is active; ' + shown + 'resume ' + name + ' lifts it');
+  }
+  if (action === 'resume') closeStale(cwd, name);
   const quick = state.tier === 'Quick';
   const strict = state.tier === 'Strict';
   const launch = commandPrefix + 'verify ' + name + (strict ? ' --reviewed' : '');
 
-  function finish(phase, next, failed = false) {
+  // Closes the call record of this verify once; a no-op for every other command.
+  let settle = () => {};
+
+  function finish(phase, next, failed = false, why) {
     state.phase = phase;
     save(file, state);
+    settle();
     const { tier, reason, attempts, budget } = state;
     const result = { tier, reason, attempts, budget, phase, next, failed };
     if (state.triage) {
@@ -136,6 +152,8 @@ export function workflow([action, name, ...args], {
         result.retriage = 'Task files exceed declared scope; repeat intake with updated facts';
       }
     }
+    if (hold && action === 'resume') clearHold(cwd, name);
+    result.operator = factoryStatus(cwd, name, { prefix: shown, reason: why });
     return result;
   }
 
@@ -149,7 +167,7 @@ export function workflow([action, name, ...args], {
     const tasks = taskStatus(cwd, name);
     if (tasks === 'done') return finish('human-pr', 'Human PR review');
     if (tasks === 'pending') return finish('verified', 'Complete remaining tasks and ' + commandPrefix + 'resume ' + name);
-    return finish('inspect', 'Inspect missing tasks', true);
+    return finish('inspect', 'Inspect missing tasks', true, 'tasks-missing');
   }
 
   if (state !== prior) {
@@ -175,7 +193,7 @@ export function workflow([action, name, ...args], {
     return finish('proposal', '/opsx:propose ' + name);
   }
   const record = existsSync(factoryFile) ? load(factoryFile) : null;
-  if (!sameRun(state, record)) return finish('inspect', 'Check plan and repeat ' + commandPrefix + 'start ' + name, true);
+  if (!sameRun(state, record)) return finish('inspect', 'Check plan and repeat ' + commandPrefix + 'start ' + name, true, 'plan-changed');
 
   // A reservation belongs only to the very next invocation on this run.
   const interrupted = state.reservation !== undefined;
@@ -186,15 +204,15 @@ export function workflow([action, name, ...args], {
     return completion();
   }
   if (interrupted && state.attempts >= state.budget) {
-    return finish('exhausted', 'Inspect interrupted verification and exhausted budget', true);
+    return finish('exhausted', 'Inspect interrupted verification and exhausted budget', true, 'interrupted-exhausted');
   }
   if (interrupted && action !== 'verify') {
-    return finish('inspect', 'Inspect interrupted verification before another explicit ' + launch, true);
+    return finish('inspect', 'Inspect interrupted verification before another explicit ' + launch, true, 'interrupted');
   }
   delete state.success;
   if (state.attempts >= state.budget) return finish('exhausted', 'Review exhausted verification budget', true);
   if (taskStatus(cwd, name) !== 'pending') {
-    return finish('inspect', 'Restore a pending task and verify the active plan', true);
+    return finish('inspect', 'Restore a pending task and verify the active plan', true, 'no-pending-task');
   }
   if (action !== 'verify') {
     return state.attempts === 0 || action === 'start'
@@ -202,18 +220,29 @@ export function workflow([action, name, ...args], {
       : finish('retry', 'Inspect evidence before ' + launch);
   }
   if (strict && !reviewed) throw Error('Strict requires independent review and --reviewed');
-  state.attempts++;
-  state.reservation = record.attempts;
-  state.phase = 'verifying';
-  save(file, state);
-  const result = execute(['verify', name]);
-  const expectedAttempt = state.reservation + 1;
-  delete state.reservation;
-  if (!sameRun(state, result) || result.attempts !== expectedAttempt || !result.passed || !fresh()) {
-    return finish('failed', 'Inspect factory evidence and ' + commandPrefix + 'resume ' + name, true);
+  // The record of this call exists before the attempt is reserved; another unclosed call refuses here.
+  const end = markRunning(cwd, name, 'verify', shown);
+  // The record stays open until the result is saved, so status never shows a finished check as interrupted.
+  settle = () => {
+    settle = () => {};
+    end();
+  };
+  try {
+    state.attempts++;
+    state.reservation = record.attempts;
+    state.phase = 'verifying';
+    save(file, state);
+    const result = execute(['verify', name]);
+    const expectedAttempt = state.reservation + 1;
+    delete state.reservation;
+    if (!sameRun(state, result) || result.attempts !== expectedAttempt || !result.passed || !fresh()) {
+      return finish('failed', 'Inspect factory evidence and ' + commandPrefix + 'resume ' + name, true);
+    }
+    state.success = result.attempts;
+    return completion();
+  } finally {
+    settle();
   }
-  state.success = result.attempts;
-  return completion();
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -222,9 +251,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     if ((args[0] === 'intake' || args[0] === 'triage') && args[2]) args[2] = resolve(args[2]);
     const result = workflow(args);
     console.log(JSON.stringify(result));
+    console.error(result.operator.line);
     if (result.failed) process.exitCode = 1;
   } catch (error) {
     console.error(error.message);
+    console.error(operatorFor(root, process.argv[3], { prefix: SCRIPT_PREFIX }).line);
     process.exitCode = 1;
   }
 }

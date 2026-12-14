@@ -7,6 +7,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'url';
 import { execSync, execFileSync } from 'child_process';
 import { reviewVerdicts } from './review-verdict.js';
+import {
+  INSTALLED_PREFIX as FACTORY_PREFIX, holdFactory, intakeDone, operatorFor, statusReport, usageLine, validName,
+} from '../scripts/factory-status.mjs';
 import { randomUUID } from 'node:crypto';
 import { attributeCodex, projectSourceIds, warnAttribution, withMetricsLock } from './codex-progress.js';
 import { collectSpend } from './spend-collect.js';
@@ -5520,20 +5523,30 @@ function prepareFactoryStore(cwd) {
   }
 }
 
+// Commander shares one output configuration, so the usage line is limited to Factory commands other than report.
+program.configureOutput({
+  outputError: (text, write) => write(process.argv[2] === 'factory' && process.argv[3] !== 'report' ? text + usageLine() + '\n' : text),
+});
 const factoryCommand = program.command('factory').description('Run the local Factory workflow in this project');
+// Every refusal ends with the line that states running or stopped, the phase and the required action.
+function refuse(name, message) {
+  console.error(message);
+  console.error(operatorFor(process.cwd(), name, { prefix: FACTORY_PREFIX }).line);
+  process.exitCode = 1;
+}
 
 async function runWorkflow(...args) {
   try {
     const { workflow } = await import('../scripts/factory-workflow.mjs');
     const result = workflow(args, {
-      cwd: process.cwd(), prepareStore: prepareFactoryStore, commandPrefix: 'npx agent-orchestrator-kit factory ',
+      cwd: process.cwd(), prepareStore: prepareFactoryStore, commandPrefix: FACTORY_PREFIX,
     });
     console.log(JSON.stringify(result));
+    console.error(result.operator.line);
     if (result.failed) process.exitCode = 1;
   } catch (error) {
     // JSON.parse diagnostics can include private ticket or checkpoint text.
-    console.error(error instanceof SyntaxError ? 'Invalid Factory JSON' : error.message);
-    process.exitCode = 1;
+    refuse(args[1], error instanceof SyntaxError ? 'Invalid Factory JSON' : error.message);
   }
 }
 
@@ -5556,6 +5569,77 @@ factoryCommand.command('resume <name>').allowExcessArguments(false)
 evidenceOptions(factoryCommand.command('report <name>').allowExcessArguments(false)
   .description('Read PR evidence without running checks or changing state'))
   .action((name, opts) => printEvidence({ ...opts, change: name }));
+factoryCommand.command('status <name>').allowExcessArguments(false)
+  .description('Show whether anything is running, the phase and the required operator action without changing state')
+  .option('--json', 'machine-readable status')
+  .action((name, opts) => {
+    if (!validName(name)) return refuse(name, 'Invalid name');
+    const report = statusReport(process.cwd(), name, { prefix: FACTORY_PREFIX });
+    console.log(opts.json ? JSON.stringify(report) : report.operator.line);
+  });
+factoryCommand.command('watch <name>').allowExcessArguments(false)
+  .description('Follow an in-flight Factory call by polling status until no call is proven to be running')
+  .option('--interval <seconds>', 'polling interval', '2')
+  .option('--timeout <seconds>', 'stop watching after this long', '3600')
+  .action(async (name, opts) => {
+    const interval = Number(opts.interval);
+    const timeout = Number(opts.timeout);
+    if (!validName(name) || !(interval > 0 && interval <= 3600) || !(timeout > 0 && timeout <= 86400)) {
+      return refuse(name, 'Invalid name, interval or timeout');
+    }
+    const deadline = Date.now() + timeout * 1000;
+    let last;
+    for (;;) {
+      const status = operatorFor(process.cwd(), name, { prefix: FACTORY_PREFIX });
+      if (status.line !== last) console.log(last = status.line);
+      if (status.running !== true) return;
+      if (Date.now() >= deadline) {
+        console.error('Watch timed out while a Factory call is still running');
+        process.exitCode = 1;
+        return;
+      }
+      await new Promise(done => setTimeout(done, interval * 1000));
+    }
+  });
+factoryCommand.command('run <name>').allowExcessArguments(false)
+  .description('Run Architect, Implementer and Reviewer for Standard or Strict through a trusted local adapter')
+  .requiredOption('--adapter <file>', 'trusted adapter module (.mjs)')
+  .requiredOption('--limits <file>', 'limits JSON')
+  .action(async (name, opts) => {
+    const cwd = process.cwd();
+    const { refusedRun, runAgents } = await import('../scripts/factory-agents.mjs');
+    const { workflow } = await import('../scripts/factory-workflow.mjs');
+    let output;
+    try {
+      output = runAgents(['run', name, resolve(cwd, opts.adapter), resolve(cwd, opts.limits)], {
+        cwd, commandPrefix: FACTORY_PREFIX,
+        start: (args, options) => workflow(args, { ...options, prepareStore: prepareFactoryStore, commandPrefix: FACTORY_PREFIX }),
+      });
+    } catch {
+      // Adapter and checkpoint diagnostics can include private text.
+      output = refusedRun(cwd, name, FACTORY_PREFIX);
+    }
+    console.log(JSON.stringify(output));
+    console.error(output.operator.line);
+    if (!['review', 'verify'].includes(output.phase)) process.exitCode = 1;
+  });
+for (const kind of ['pause', 'stop']) {
+  factoryCommand.command(kind + ' <name>').allowExcessArguments(false)
+    .description('Record an operator ' + kind + ': no further launch until resume; the in-flight call is not interrupted')
+    .action(name => {
+      const cwd = process.cwd();
+      try {
+        if (!validName(name)) throw Error('Invalid name');
+        if (!intakeDone(cwd, name)) throw Error('Run intake first');
+        prepareFactoryStore(cwd);
+        const held = holdFactory(cwd, name, kind, { prefix: FACTORY_PREFIX });
+        console.log(JSON.stringify(held));
+        console.error(held.operator.line);
+      } catch (error) {
+        refuse(name, error.message);
+      }
+    });
+}
 
 hooksCommand
   .command('complete')

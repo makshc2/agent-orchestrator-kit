@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { workflow } from './factory-workflow.mjs';
+import { SCRIPT_PREFIX, markRunning, operatorFor, readHold, validName } from './factory-status.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -75,7 +76,7 @@ function validateBreakdown(run, limits) {
   if (meters.some(k => total[k] !== run.usage[k])
       || data.Architect.attempts !== (beforeLaunch ? 0 : run.planningRepairs + 1)
       || r > i || i - r > 1 || i < run.repairs || i - run.repairs > 1
-      || (['review', 'planning-blocked'].includes(run.phase) && i !== 0)
+      || (['review', 'planning', 'planning-blocked'].includes(run.phase) && i !== 0)
       || (run.phase === 'verify' && (!r || r !== i))) throw Error('Invalid checkpoint');
 }
 
@@ -87,7 +88,7 @@ function save(file, state) {
 
 function loadRun(file, binding, limits) {
   const run = read(file);
-  const phases = ['uncertain', 'review', 'Implementer', 'Reviewer', 'budget', 'blocked', 'planning-blocked', 'verify'];
+  const phases = ['uncertain', 'planning', 'review', 'Implementer', 'Reviewer', 'budget', 'blocked', 'planning-blocked', 'verify'];
   if (!phases.includes(run?.phase) || !count(run.repairs) || run.repairs > limits.repairs
       || (run.planningRepairs !== undefined && (!count(run.planningRepairs) || run.planningRepairs > 2))
       || !run.usage || Object.keys(run.usage).length !== 2
@@ -102,7 +103,9 @@ function loadRun(file, binding, limits) {
     return run;
   }
   if (run.reserved !== undefined || !text(run.previous, 4096)) throw Error('Invalid checkpoint');
-  if (run.phase === 'review' || run.phase === 'planning-blocked') {
+  // A held plan repair can continue only while a planning repair is left.
+  if (run.phase === 'planning' && !(run.planningRepairs < 2)) throw Error('Invalid planning checkpoint');
+  if (['review', 'planning', 'planning-blocked'].includes(run.phase)) {
     if (run.plan || run.repairs || run.implementer) throw Error('Invalid planning checkpoint');
   } else if (run.phase !== 'budget' && (!text(run.plan?.digest, 128)
       || !count(run.plan.startedAt) || !text(run.implementer, 128))) {
@@ -213,10 +216,10 @@ function advance(run, role, reply, limits) {
   return 'Implementer';
 }
 
-function handoff(run, name, tier) {
+function handoff(run, name, tier, prefix = SCRIPT_PREFIX) {
   const next = {
     review: '/opsx:review ' + name,
-    verify: 'node scripts/factory-workflow.mjs verify ' + name + (tier === 'Strict' ? ' --reviewed' : ''),
+    verify: prefix + 'verify ' + name + (tier === 'Strict' ? ' --reviewed' : ''),
     uncertain: 'Inspect reserved launch without replay',
     'planning-blocked': 'Inspect local Tier 1 validation and planning attempts',
     blocked: 'Inspect reviewer identity or exhausted repair allowance',
@@ -225,7 +228,9 @@ function handoff(run, name, tier) {
   return result(run.phase, run, next[run.phase]);
 }
 
-export function runAgents(argv, { cwd = root, timeout = 300000, start = workflow, checkPlan = checkTier1 } = {}) {
+function conduct(argv, {
+  cwd = root, timeout = 300000, start = workflow, checkPlan = checkTier1, commandPrefix = SCRIPT_PREFIX,
+} = {}) {
   const [command, name, adapter, config] = argv;
   if (argv.length !== 4 || command !== 'run' || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name)
       || name.length > 100 || name === 'archive' || !isAbsolute(adapter) || !adapter.endsWith('.mjs')) {
@@ -255,7 +260,26 @@ export function runAgents(argv, { cwd = root, timeout = 300000, start = workflow
   mkdirSync(join(dir, 'agents'), { recursive: true, mode: 0o700 });
 
   let feedback;
-  while (['Architect', 'review', 'Implementer', 'Reviewer'].includes(run.phase)) {
+  while (['Architect', 'planning', 'review', 'Implementer', 'Reviewer'].includes(run.phase)) {
+    if (readHold(cwd, name)) {
+      // A pending plan repair becomes a checkpoint that can continue, not an uncertain reservation.
+      if (feedback) {
+        run.phase = 'planning';
+        save(file, run);
+      }
+      return result('held', run, 'Lift the operator hold with ' + commandPrefix + 'resume ' + name);
+    }
+    if (run.phase === 'planning') {
+      // Findings are never stored, so the local check runs again before the next repair.
+      feedback = planningFeedback(checkPlan, cwd, name);
+      if (!feedback) {
+        run.previous = feedback === '' ? 'Planning check passed after an operator hold' : 'Planning check failed';
+        run.phase = feedback === '' ? 'review' : 'planning-blocked';
+        save(file, run);
+        break;
+      }
+      run.phase = 'Architect';
+    }
     const role = run.phase === 'review' ? 'Implementer' : run.phase;
     const remaining = allowance(limits, run, role);
     if (!remaining) {
@@ -302,7 +326,7 @@ export function runAgents(argv, { cwd = root, timeout = 300000, start = workflow
         run.phase = 'budget';
         run.previous = 'Budget stop';
       } else if (overflow.size) {
-        return handoff(run, name, tier);
+        return handoff(run, name, tier, commandPrefix);
       } else if (role === 'Architect') {
         run.previous = feedback === '' ? reply.summary : 'Planning check failed';
         if (feedback && run.planningRepairs < 2) {
@@ -319,20 +343,55 @@ export function runAgents(argv, { cwd = root, timeout = 300000, start = workflow
       delete run.reserved;
       save(file, run);
     } catch {
-      return handoff(loadRun(file, binding, limits), name, tier);
+      return handoff(loadRun(file, binding, limits), name, tier, commandPrefix);
     }
     if (run.phase === 'review') break;
   }
-  return handoff(run, name, tier);
+  return handoff(run, name, tier, commandPrefix);
+}
+
+export function runAgents(argv, options = {}) {
+  const cwd = options.cwd ?? root;
+  const prefix = options.commandPrefix ?? SCRIPT_PREFIX;
+  const name = argv[1];
+  const known = validName(name) && existsSync(join(cwd, '.agents/factory/workflows', name + '.json'));
+  let end = () => {};
+  try {
+    if (known) end = markRunning(cwd, name, 'run', prefix);
+  } catch (error) {
+    // Only the call-record refusal is shown: it carries no private text and names the way out.
+    if (error.refusal !== true) throw error;
+    return blockedRun(cwd, name, prefix, error.message);
+  }
+  let output;
+  try {
+    output = conduct(argv, options);
+  } finally {
+    end();
+  }
+  const agentsNext = output.phase === 'blocked' ? output.next : undefined;
+  return { ...output, operator: operatorFor(cwd, name, { prefix, agentsNext }) };
+}
+
+// A refused run still tells the operator what is running and what to do.
+export function blockedRun(cwd, name, prefix = SCRIPT_PREFIX, why = 'Check intake, adapter, limits and checkpoint') {
+  return { ...result('blocked', null, why), operator: operatorFor(cwd, name, { prefix }) };
+}
+
+// A run that threw: the line repeats the fixed reason, never the private diagnostic.
+export function refusedRun(cwd, name, prefix = SCRIPT_PREFIX) {
+  const output = blockedRun(cwd, name, prefix);
+  return { ...output, operator: operatorFor(cwd, name, { prefix, refused: output.next }) };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  let output;
   try {
-    const output = runAgents(process.argv.slice(2));
-    console.log(JSON.stringify(output));
-    if (!['review', 'verify'].includes(output.phase)) process.exitCode = 1;
+    output = runAgents(process.argv.slice(2));
   } catch {
-    console.log(JSON.stringify(result('blocked', null, 'Check intake, adapter, limits and checkpoint')));
-    process.exitCode = 1;
+    output = refusedRun(root, process.argv[3]);
   }
+  console.log(JSON.stringify(output));
+  console.error(output.operator.line);
+  if (!['review', 'verify'].includes(output.phase)) process.exitCode = 1;
 }

@@ -31,7 +31,7 @@ test('offline packed Factory operates in a separate consumer without kit sources
   const cli = (args, status) => run(process.execPath, [entry, ...args], status);
   run('git', ['init', '-q']);
   const help = cli(['factory', '--help']);
-  for (const op of ['intake', 'start', 'verify', 'resume', 'report']) assert.ok(help.includes(op), help);
+  for (const op of ['intake', 'start', 'verify', 'resume', 'report', 'status', 'watch', 'run', 'pause', 'stop']) assert.ok(help.includes(op), help);
   const kit = join(dir, 'node_modules/agent-orchestrator-kit');
   const snapshot = () => readdirSync(kit, { recursive: true, withFileTypes: true })
     .filter(file => file.isFile()).map(file => {
@@ -79,6 +79,8 @@ test('offline packed Factory operates in a separate consumer without kit sources
     ['start', 'demo', '--reviewed'], ['verify', 'demo', 'extra'], ['report', 'demo', '--other']]) {
     factory(args, 1);
   }
+  assert.match(factory(['status', 'demo']), /^Factory demo: STOPPED \(nothing is running\) \| phase: none .*factory intake demo FILE\.json\n$/);
+  factory(['pause', 'demo'], 1);
   assert.equal(run('git', ['status', '--porcelain']), '');
   assert.ok(!existsSync(join(cwd, '.agents/factory')));
   assert.equal(count(), 0);
@@ -93,11 +95,27 @@ test('offline packed Factory operates in a separate consumer without kit sources
   assert.equal(readFileSync(join(cwd, '.gitignore'), 'utf8'), '*.log\n.agents/factory/\n');
   factory(['start', 'demo'], 1);
   assert.equal(count(), 0);
+  put('../adapter.mjs', "console.log(JSON.stringify({ agent: 'planner', summary: 'PRIVATE plan', tokens: 1, costMicros: 1 }))");
+  put('../limits.json', '{"repairs":1}');
+  const planned = result(['run', 'demo', '--adapter', '../adapter.mjs', '--limits', '../limits.json']);
+  assert.deepEqual([planned.phase, planned.operator.phase, planned.operator.running], ['review', 'agents:review', false]);
+  assert.ok(!JSON.stringify(planned).includes('PRIVATE'));
+  const refused = result(['run', 'demo', '--adapter', '../missing.mjs', '--limits', '../limits.json'], 1);
+  assert.deepEqual([refused.phase, refused.operator.phase], ['blocked', 'agents:review']);
   put(change + '/review.md', 'Verdict: APPROVE\n## Previous findings\nnone\n');
+  assert.equal(result(['stop', 'demo']).hold, 'stop');
+  factory(['start', 'demo'], 1);
+  assert.equal(JSON.parse(factory(['status', 'demo', '--json'])).hold, 'stop');
+  assert.match(result(['resume', 'demo']).operator.operatorAction,
+    /^\/opsx:review demo, then npx agent-orchestrator-kit factory run demo --adapter ADAPTER\.mjs --limits LIMITS\.json /);
   assert.equal(result(['start', 'demo']).phase, 'apply');
-  for (const file of [state, '.agents/factory/demo.json']) run('git', ['check-ignore', file]);
+  for (const file of [state, '.agents/factory/demo.json', '.agents/factory/holds/demo.json', '.agents/factory/running/demo.json']) {
+    run('git', ['check-ignore', file]);
+  }
   const verified = result(['verify', 'demo']);
   assert.equal(verified.phase, 'verified');
+  assert.deepEqual([verified.operator.running, verified.operator.phase, verified.operator.operatorAction],
+    [false, 'verified', 'Complete the remaining tasks, then npx agent-orchestrator-kit factory resume demo']);
   assert.match(verified.next, /npx agent-orchestrator-kit factory resume demo/);
   put(change + '/tasks.md', tasks.replace('[ ]', '[x]'));
   assert.equal(result(['resume', 'demo']).phase, 'human-pr');
