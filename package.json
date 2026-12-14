@@ -37,6 +37,7 @@
     "bin/",
     "scripts/factory.mjs",
     "scripts/factory-workflow.mjs",
+    "scripts/factory-triage.mjs",
     "templates/",
     "!templates/.cursor",
     "profiles/",

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { workflow } from '../scripts/factory-workflow.mjs';
@@ -207,4 +208,172 @@ test('relative intake and default start use the consumer context', t => {
   assert.equal(result.phase, 'proposal');
   assert.equal(result.next, '/opsx:propose demo');
   assert.throws(() => workflow(['start', 'demo'], { cwd }), /Failed gate/);
+});
+
+test('intake records triage and keeps description out of triage', t => {
+  const { intake, checkpoint } = fixture(t);
+  const result = intake({ ticket: undefined, description: 'PRIVATE migration plan', paths: ['bin/a.js'], files: 3 });
+  assert.equal(result.tier, 'Standard');
+  assert.equal(result.triage.recommended, 'Standard');
+  assert.equal(result.triage.source, 'recommended');
+  assert.equal(result.triage.revision, 1);
+  assert.deepEqual(result.triage.signals.paths, ['bin/a.js']);
+  const found = result.triage.reasons.map(r => r.code);
+  assert.ok(found.includes('sensitive-path:bin/'));
+  assert.ok(found.includes('risk-keyword:migration'));
+  assert.ok(!JSON.stringify(result).includes('PRIVATE'));
+  const state = JSON.parse(readFileSync(checkpoint));
+  assert.equal(state.identity, 'description:PRIVATE migration plan');
+  assert.ok(!JSON.stringify(state.triage).includes('PRIVATE'));
+  assert.ok(!JSON.stringify({ ...state, identity: undefined }).includes('PRIVATE'));
+});
+
+test('operator tier can only raise', t => {
+  const { intake, checkpoint } = fixture(t);
+  assert.throws(() => intake({ files: 4, tier: 'Quick' }), /Operator tier is below the triage recommendation/);
+  assert.equal(existsSync(checkpoint), false);
+  assert.throws(() => intake({ files: 4, tier: 'Bogus' }), /Invalid tier/);
+  const raised = intake({ files: 4, tier: 'Strict' });
+  assert.equal(raised.tier, 'Strict');
+  assert.equal(raised.reason, 'operator-tier');
+  assert.equal(raised.triage.source, 'operator');
+});
+
+test('triage preview never writes', t => {
+  const { cwd, intake, invoke, checkpoint, deps } = fixture(t);
+  const digest = () => createHash('sha256').update(readFileSync(checkpoint)).digest('hex');
+  const request = (name, patch) => {
+    const file = join(cwd, name);
+    writeFileSync(file, JSON.stringify({
+      ticket: 'KIT-1', files: 4, quick: true, local: true, knownCheck: true, highRisk: false, ...patch,
+    }));
+    return file;
+  };
+  assert.equal(intake({ budget: 3 }).tier, 'Quick');
+  const before = digest();
+  const preview = invoke('triage', request('preview.json', {}));
+  assert.equal(preview.saved, false);
+  assert.equal(preview.current, 'Quick');
+  assert.equal(preview.effective, 'Standard');
+  assert.equal(preview.wouldRaise, true);
+  assert.equal(preview.recommended, 'Standard');
+  assert.equal(digest(), before);
+  const fresh = workflow(['triage', 'fresh', request('fresh.json', {})], deps);
+  assert.equal(fresh.current, null);
+  assert.equal(fresh.wouldRaise, false);
+  assert.equal(existsSync(join(cwd, '.agents/factory/workflows/fresh.json')), false);
+  assert.throws(() => invoke('triage', request('budget.json', { budget: 4 })), /budget/);
+  assert.equal(digest(), before);
+});
+
+test('legacy state without triage gains none unless raised', t => {
+  const { cwd, intake, checkpoint } = fixture(t);
+  mkdirSync(join(cwd, '.agents/factory/workflows'), { recursive: true });
+  const legacy = { identity: 'ticket:KIT-1', budget: 2, tier: 'Standard', reason: 'standard-scope', attempts: 0, phase: 'proposal' };
+  writeFileSync(checkpoint, JSON.stringify(legacy, null, 2) + '\n');
+  const result = intake({ files: 4 });
+  assert.equal('triage' in result, false);
+  assert.deepEqual(JSON.parse(readFileSync(checkpoint, 'utf8')), legacy);
+  const raised = intake({ highRisk: true });
+  assert.equal(raised.tier, 'Strict');
+  assert.equal(raised.triage.revision, 1);
+  assert.equal(raised.attempts, 0);
+  assert.equal(raised.budget, 2);
+});
+
+test('repeat intake refreshes triage without changing tier', t => {
+  const { intake } = fixture(t);
+  const first = intake({ budget: 3, files: 3, paths: ['bin/a.js'] });
+  assert.equal(first.tier, 'Standard');
+  assert.equal(first.triage.signals.files, 3);
+  assert.equal(first.triage.revision, 1);
+  const grown = intake({ files: 5, paths: ['bin/a.js'] });
+  assert.equal(grown.tier, 'Standard');
+  assert.equal(grown.budget, 3);
+  assert.equal(grown.attempts, 0);
+  assert.equal(grown.triage.signals.files, 5);
+  assert.equal(grown.triage.revision, 2);
+  assert.equal(intake({ files: 5, paths: ['bin/a.js'] }).triage.revision, 2);
+  const smaller = intake({ files: 3, paths: [] });
+  assert.equal(smaller.tier, 'Standard');
+  assert.equal(smaller.triage.recommended, 'Quick');
+  assert.equal(smaller.triage.effective, 'Standard');
+  assert.equal(smaller.triage.revision, 3);
+  assert.equal(smaller.budget, 3);
+});
+
+test('retriage warns on task files beyond declared scope', t => {
+  const { intake, invoke, tasks, checkpoint } = conductor(t, { quick: false });
+  tasks('- [ ] 1.1 a');
+  const calm = invoke('resume');
+  assert.equal('retriage' in calm, false);
+  tasks('- [ ] 1.1 a\n  Files: a.js, new file: b.js, `c.js`, openspec/changes/demo/tasks.md\n  Do: x');
+  assert.equal('retriage' in invoke('resume'), false);
+  const wide = '- [ ] 1.1 a\n  Files: a.js, b.js, c.js, d.js\n  Files: new file: e.js';
+  tasks(wide);
+  const warned = invoke('resume');
+  assert.match(warned.retriage, /Task files exceed declared scope/);
+  assert.equal(warned.phase, calm.phase);
+  assert.equal(warned.next, calm.next);
+  intake({ quick: false, files: 5 });
+  assert.equal('retriage' in invoke('resume'), false);
+  const legacy = { identity: 'ticket:KIT-1', budget: 2, tier: 'Standard', reason: 'standard-scope', attempts: 0, phase: 'proposal' };
+  writeFileSync(checkpoint, JSON.stringify(legacy, null, 2) + '\n');
+  assert.equal('retriage' in invoke('resume'), false);
+});
+
+test('triage preview effective tier is never below the current tier', t => {
+  const { cwd, intake, invoke } = fixture(t);
+  assert.equal(intake({ highRisk: true }).tier, 'Strict');
+  const request = join(cwd, 'preview.json');
+  writeFileSync(request, JSON.stringify({ ticket: 'KIT-1', files: 2, quick: true, local: true, knownCheck: true, highRisk: false }));
+  const preview = invoke('triage', request);
+  assert.equal(preview.recommended, 'Quick');
+  assert.equal(preview.current, 'Strict');
+  assert.equal(preview.effective, 'Strict');
+  assert.equal(preview.wouldRaise, false);
+});
+
+test('malformed triage in state does not break finish', t => {
+  const { intake, invoke, checkpoint } = fixture(t);
+  intake({ quick: false });
+  for (const bad of [{}, null, 'x', { signals: null }]) {
+    const state = JSON.parse(readFileSync(checkpoint, 'utf8'));
+    state.triage = bad;
+    writeFileSync(checkpoint, JSON.stringify(state, null, 2) + '\n');
+    const result = invoke('resume');
+    assert.equal('retriage' in result, false);
+  }
+});
+
+test('non-integer triage signals.files does not break finish', t => {
+  const { intake, invoke, checkpoint } = fixture(t);
+  intake({ quick: false });
+  for (const files of ['3', 1.5, -1]) {
+    const state = JSON.parse(readFileSync(checkpoint, 'utf8'));
+    state.triage.signals.files = files;
+    writeFileSync(checkpoint, JSON.stringify(state, null, 2) + '\n');
+    assert.doesNotThrow(() => invoke('resume'));
+  }
+});
+
+test('repeat intake with explicit same tier marks source operator', t => {
+  const { intake } = fixture(t);
+  const first = intake({ files: 4 });
+  assert.equal(first.tier, 'Standard');
+  assert.equal(first.triage.source, 'recommended');
+  const again = intake({ files: 4, tier: 'Standard' });
+  assert.equal(again.tier, 'Standard');
+  assert.equal(again.triage.source, 'operator');
+});
+
+test('retriage ignores a non-safe-integer declared files', t => {
+  const { invoke, tasks, checkpoint } = conductor(t, { quick: false });
+  tasks('- [ ] 1.1 a\n  Files: a.js, b.js, c.js, d.js, e.js\n');
+  for (const files of ['3', 1.5, null]) {
+    const state = JSON.parse(readFileSync(checkpoint, 'utf8'));
+    state.triage.signals.files = files;
+    writeFileSync(checkpoint, JSON.stringify(state, null, 2) + '\n');
+    assert.equal('retriage' in invoke('resume'), false, String(files));
+  }
 });

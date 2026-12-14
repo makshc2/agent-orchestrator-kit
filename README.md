@@ -180,6 +180,8 @@ npx agent-orchestrator-kit factory intake "$name" "$ticket"
 
 Follow the returned `/opsx:propose` action, then get independent specification review. Include design, tasks, delta specs, review with APPROVE and apply notes. For Quick, follow `/opsx:quick` and its existing hook verification flow instead. Mark high-risk work with `highRisk: true` to select Strict.
 
+**Triage before launch.** Run `npx agent-orchestrator-kit factory triage "$name" "$ticket"` before intake to see the recommended mode (Quick, Standard or Strict), the ordered reasons, the signals used and the data you did not provide (`unknown`). The command saves nothing. The request accepts optional `paths` (touched files), `risks`, `dependencies` and `tier`. Paths under `bin/`, `scripts/`, `templates/`, `profiles/`, `openspec/specs/`, `.github/` or `package.json` require at least Standard, six or more files with such a path, or a declared risk such as `security`, require Strict. A `tier` you set can only be equal to or higher than the recommendation. Intake stores the assessment under `triage` in the workflow state, and a repeated intake refreshes it without changing the tier, budget, identity or attempts. When `tasks.md` lists more distinct `Files:` paths (paths under `openspec/changes/` are ignored) than the declared `files`, workflow output carries `retriage`; it is an advisory that can be a false positive, and repeating intake with updated facts clears it only when the new `files` is at least the number of counted `Files:` paths. The tier is never lowered after intake.
+
 ```sh
 npx agent-orchestrator-kit factory start "$name"
 # Apply the reviewed plan. Leave the final task unchecked.

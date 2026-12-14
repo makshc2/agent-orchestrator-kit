@@ -3,13 +3,13 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { triage, tiers } from './factory-triage.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const tiers = ['Quick', 'Standard', 'Strict'];
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const load = path => JSON.parse(readFileSync(path, 'utf8'));
 
-function intake(input, prior) {
+function assess(input, prior) {
   const { description, ticket, files, quick, local, knownCheck, highRisk } = input;
   const budget = input.budget === undefined ? prior?.budget ?? 2 : input.budget;
   if ((ticket === undefined && description === undefined)
@@ -22,10 +22,40 @@ function intake(input, prior) {
   if (prior && (prior.identity !== identity || prior.budget !== budget)) {
     throw Error('Cannot change ticket identity or budget');
   }
-  const tier = highRisk ? 'Strict' : quick && local && knownCheck && files <= 3 ? 'Quick' : 'Standard';
-  if (prior && tiers.indexOf(tier) <= tiers.indexOf(prior.tier)) return prior;
-  const reason = highRisk ? 'high-risk' : tier === 'Quick' ? 'small-local-known-check' : 'standard-scope';
-  return { identity, budget, tier, reason, attempts: prior?.attempts ?? 0 };
+  const assessment = triage(input);
+  const chosen = input.tier;
+  if (chosen !== undefined && !tiers.includes(chosen)) throw Error('Invalid tier');
+  if (chosen !== undefined && tiers.indexOf(chosen) < tiers.indexOf(assessment.recommended)) {
+    throw Error('Operator tier is below the triage recommendation');
+  }
+  return { identity, budget, chosen, assessment, tier: chosen ?? assessment.recommended };
+}
+
+function intake(input, prior) {
+  const { identity, budget, chosen, assessment, tier } = assess(input, prior);
+  if (prior && tiers.indexOf(tier) <= tiers.indexOf(prior.tier)) {
+    if (prior.triage) {
+      const next = {
+        recommended: assessment.recommended, effective: prior.tier,
+        source: chosen === undefined ? prior.triage.source : 'operator',
+        reasons: assessment.reasons, signals: assessment.signals, unknown: assessment.unknown,
+      };
+      const { revision, ...old } = prior.triage;
+      if (JSON.stringify(old) !== JSON.stringify(next)) prior.triage = { ...next, revision: revision + 1 };
+    }
+    return prior;
+  }
+  const reason = input.highRisk ? 'high-risk'
+    : chosen !== undefined && chosen !== assessment.recommended ? 'operator-tier'
+      : tier === 'Strict' ? 'triage-strict' : tier === 'Quick' ? 'small-local-known-check' : 'standard-scope';
+  return {
+    identity, budget, tier, reason, attempts: prior?.attempts ?? 0,
+    triage: {
+      recommended: assessment.recommended, effective: tier, source: chosen === undefined ? 'recommended' : 'operator',
+      reasons: assessment.reasons, signals: assessment.signals, unknown: assessment.unknown,
+      revision: (prior?.triage?.revision ?? 0) + 1,
+    },
+  };
 }
 
 function save(file, state) {
@@ -48,6 +78,19 @@ function taskStatus(cwd, name) {
   return tasks.some(task => task[1] === ' ') ? 'pending' : 'done';
 }
 
+function taskPaths(cwd, name) {
+  const path = join(cwd, 'openspec/changes', name, 'tasks.md');
+  if (!existsSync(path)) return 0;
+  const found = new Set();
+  for (const line of readFileSync(path, 'utf8').matchAll(/^[ \t]*Files:[ \t]*(.+)$/gm)) {
+    for (const item of line[1].split(',')) {
+      const entry = item.trim().replace(/^new file:\s*/i, '').replace(/`/g, '').trim();
+      if (entry && !entry.startsWith('openspec/changes/')) found.add(entry);
+    }
+  }
+  return found.size;
+}
+
 function sameRun(state, record) {
   return Boolean(record && state.run && state.run.digest === record.digest
     && state.run.startedAt === record.startedAt);
@@ -59,14 +102,21 @@ export function workflow([action, name, ...args], {
 } = {}) {
   if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name ?? '') || name.length > 100 || name === 'archive') throw Error('Invalid name');
   const reviewed = action === 'verify' && args.length === 1 && args[0] === '--reviewed';
-  if (!['intake', 'start', 'verify', 'resume'].includes(action)
-      || (action === 'intake' ? args.length !== 1 : args.length && !reviewed)) {
-    throw Error('Expected intake NAME FILE.json, start NAME, verify NAME [--reviewed] or resume NAME');
+  if (!['intake', 'triage', 'start', 'verify', 'resume'].includes(action)
+      || (action === 'intake' || action === 'triage' ? args.length !== 1 : args.length && !reviewed)) {
+    throw Error('Expected intake NAME FILE.json, triage NAME FILE.json, start NAME, verify NAME [--reviewed] or resume NAME');
   }
   const dir = join(cwd, '.agents/factory/workflows');
   const file = join(dir, name + '.json');
   const factoryFile = join(dir, '..', name + '.json');
   const prior = existsSync(file) ? load(file) : null;
+  if (action === 'triage') {
+    const found = assess(load(resolve(cwd, args[0])), prior);
+    return {
+      ...found.assessment, effective: prior && tiers.indexOf(prior.tier) > tiers.indexOf(found.tier) ? prior.tier : found.tier, current: prior?.tier ?? null,
+      wouldRaise: Boolean(prior) && tiers.indexOf(found.tier) > tiers.indexOf(prior.tier), saved: false,
+    };
+  }
   const state = action === 'intake' ? intake(load(resolve(cwd, args[0])), prior) : prior;
   if (!state) throw Error('Run intake first');
   prepareStore?.(cwd);
@@ -78,7 +128,15 @@ export function workflow([action, name, ...args], {
     state.phase = phase;
     save(file, state);
     const { tier, reason, attempts, budget } = state;
-    return { tier, reason, attempts, budget, phase, next, failed };
+    const result = { tier, reason, attempts, budget, phase, next, failed };
+    if (state.triage) {
+      result.triage = state.triage;
+      const declared = state.triage.signals?.files;
+      if (Number.isSafeInteger(declared) && taskPaths(cwd, name) > declared) {
+        result.retriage = 'Task files exceed declared scope; repeat intake with updated facts';
+      }
+    }
+    return result;
   }
 
   function fresh() {
@@ -161,7 +219,7 @@ export function workflow([action, name, ...args], {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const args = process.argv.slice(2);
-    if (args[0] === 'intake' && args[2]) args[2] = resolve(args[2]);
+    if ((args[0] === 'intake' || args[0] === 'triage') && args[2]) args[2] = resolve(args[2]);
     const result = workflow(args);
     console.log(JSON.stringify(result));
     if (result.failed) process.exitCode = 1;

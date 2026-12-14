@@ -5540,6 +5540,9 @@ async function runWorkflow(...args) {
 factoryCommand.command('intake <name> <file>').allowExcessArguments(false)
   .description('Route a JSON ticket to Quick, Standard or Strict')
   .action((name, file) => runWorkflow('intake', name, file));
+factoryCommand.command('triage <name> <file>').allowExcessArguments(false)
+  .description('Show the recommended Quick, Standard or Strict mode with reasons without saving state')
+  .action((name, file) => runWorkflow('triage', name, file));
 factoryCommand.command('start <name>').allowExcessArguments(false)
   .description('Check the approved plan before implementation')
   .action(name => runWorkflow('start', name));
