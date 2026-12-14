@@ -7,6 +7,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'url';
 import { execSync, execFileSync } from 'child_process';
 import { reviewVerdicts } from './review-verdict.js';
+import { randomUUID } from 'node:crypto';
+import { attributeCodex, warnAttribution, withMetricsLock } from './codex-progress.js';
 import { collectSpend } from './spend-collect.js';
 import { describeClaudeCostEstimate } from './claude-cost-estimate.js';
 import { resolveRestoreClient, ampThreadIdFromEnv } from './session-client.js';
@@ -1983,11 +1985,30 @@ function loadMetricsFile(filePath, changeName, nowIso) {
   });
 }
 
+function metricsWriter(action, enabled = () => true) {
+  return (name, opts) => {
+    if (!enabled(opts)) return action(name, opts);
+    try {
+      return withMetricsLock(process.cwd(), () => action(name, opts));
+    } catch (error) {
+      if (error.code !== 'METRICS_BUSY') throw error;
+      console.error(error.message);
+      process.exitCode = 1;
+    }
+  };
+}
+
 function saveMetricsFile(filePath, metrics) {
   mkdirSync(dirname(filePath), { recursive: true });
   const out = normalizeMetricsV2({ ...metrics });
   delete out.timezone;
-  writeFileSync(filePath, `${JSON.stringify(out, null, 2)}\n`);
+  const temp = `${filePath}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temp, `${JSON.stringify(out, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+    renameSync(temp, filePath);
+  } finally {
+    rmSync(temp, { force: true });
+  }
 }
 
 function numOrNull(value) {
@@ -2307,17 +2328,12 @@ function mergeModelRows(current, incoming) {
   return [...merged.values()];
 }
 
-function compactCollectedDelta(session, sources, priorTotals) {
+function compactCollectedDelta(session, sources) {
   const adjusted = [];
-  const prior = priorTotals && typeof priorTotals === 'object' && !Array.isArray(priorTotals) ? priorTotals : null;
   for (const source of sources || []) {
     if (!source || source.id == null) continue;
-    const sessionPrevious = numOrNull(session.sourceTotals && session.sourceTotals[source.id]);
-    // A new persist session has empty sourceTotals. Codex ids are cumulative, so the
-    // previous total lives on an earlier session until this one stores the new total.
-    const previous = sessionPrevious == null && source.platform === 'codex'
-      ? numOrNull(prior && prior[source.id])
-      : sessionPrevious;
+    // Codex was already reduced against the project history.
+    const previous = source.platform === 'codex' ? null : numOrNull(session.sourceTotals?.[source.id]);
     const next = numOrNull(source.totalTokens);
     if (previous == null || next == null) {
       adjusted.push(source);
@@ -2331,49 +2347,9 @@ function compactCollectedDelta(session, sources, priorTotals) {
       const value = numOrNull(copy[field]);
       if (value != null) copy[field] = field.includes('Usd') ? roundUsd4(value * ratio) : Math.round(value * ratio);
     }
-    if (source.platform === 'codex') {
-      const cache = numOrNull(copy.cacheReadTokens);
-      if (cache != null) copy.cacheReadTokens = Math.round(cache * ratio);
-    }
     adjusted.push(copy);
   }
   return adjusted;
-}
-
-function sourcesForSessionSpend(session, incoming, delta) {
-  let hasCodex = false;
-  for (const source of incoming || []) {
-    if (source && source.platform === 'codex') {
-      hasCodex = true;
-      break;
-    }
-  }
-  if (!hasCodex) return incoming;
-  const scaledById = new Map();
-  for (const row of delta || []) {
-    if (row && row.platform === 'codex' && row.id != null) scaledById.set(String(row.id), row);
-  }
-  const totals = session && session.sourceTotals;
-  const out = [];
-  for (const source of incoming || []) {
-    if (!source || source.platform !== 'codex') {
-      out.push(source);
-      continue;
-    }
-    const id = String(source.id);
-    const had = Boolean(
-      totals
-      && typeof totals === 'object'
-      && (Object.hasOwn(totals, source.id) || Object.hasOwn(totals, id)),
-    );
-    if (had) {
-      out.push(source);
-      continue;
-    }
-    const scaled = scaledById.get(id);
-    if (scaled) out.push(scaled);
-  }
-  return out;
 }
 
 function rankSources(sources) {
@@ -2536,6 +2512,19 @@ function printCollectNotes(notes) {
   for (const note of notes || []) console.error(`metrics: ${note}`);
 }
 
+function accountedSources(metrics, session, sources = [], ampThreads, cwd = process.cwd()) {
+  if (!sources.some(row => row.platform === 'codex')) return sources;
+  const amp = ampThreadTotals(ampThreads);
+  const hasUsage = [amp.inputTokens, amp.outputTokens, amp.totalTokens, amp.cacheReadTokens, amp.costUsd]
+    .some(value => value != null);
+  const platform = session.platform || primaryPlatformFromSources(sources);
+  if (hasUsage || (platform === 'amp' && amp.models.length)) {
+    console.error('metrics: deferred Codex collection because Amp usage takes priority');
+    return sources.filter(row => row.platform !== 'codex');
+  }
+  return attributeCodex(cwd, metrics, sources);
+}
+
 function runCollectSpend(metrics, windowStart, windowEnd, extra = {}) {
   let collected;
   try {
@@ -2543,6 +2532,7 @@ function runCollectSpend(metrics, windowStart, windowEnd, extra = {}) {
       cwd: extra.cwd || process.cwd(),
       windowStart,
       windowEnd,
+      deferCodexProgress: true,
       existingSourceIds: existingSourceIdSet(metrics),
       existingSourceTotals: existingSourceTotals(metrics),
       env: extra.env || process.env,
@@ -2641,24 +2631,22 @@ function attachLeftoverSources(metrics, session, leftoverEnd, extra = {}) {
       return true;
     });
   }
+  const ampThreads = Array.isArray(extra.ampThreads) ? extra.ampThreads : collected.ampThreads;
+  incoming = accountedSources(metrics, session, incoming, ampThreads, extra.cwd);
   if (!incoming.length) return 0;
-  const priorSourceTotals = existingSourceTotals(metrics);
   const beforeIds = new Set(session.sourceIds || []);
   if (sessionSpendIsFrozen(session)) {
-    const delta = compactCollectedDelta(session, incoming, priorSourceTotals);
+    const delta = compactCollectedDelta(session, incoming);
     session.sourceIds = [...new Set([...(session.sourceIds || []), ...incoming.map((source) => String(source.id))])];
     session.sourceTotals = { ...(session.sourceTotals || {}) };
-    for (const source of incoming) session.sourceTotals[source.id] = Math.max(numOrNull(session.sourceTotals[source.id]) ?? 0, numOrNull(source.totalTokens) ?? 0);
+    for (const source of incoming) session.sourceTotals[source.id] = Math.max(numOrNull(session.sourceTotals[source.id]) ?? 0, numOrNull(source.cumulativeTotal ?? source.totalTokens) ?? 0);
     session.byModel = mergeModelRows(session.byModel, compactModelRows(delta));
     const uniqueModels = uniqueSourceModels(session.byModel);
     if (uniqueModels.length > 1) session.models = uniqueModels;
   } else {
     const priorCost = numOrNull(session.costUsd);
     const priorSource = session.spendSource;
-    applyCollectedSessionFields(session, incoming, session.model, {}, {
-      ampThreads: Array.isArray(extra.ampThreads) ? extra.ampThreads : collected.ampThreads,
-      priorSourceTotals,
-    });
+    applyCollectedSessionFields(session, incoming, session.model, {}, { ampThreads });
     resyncLeftoverSessionSpend(session, priorCost, priorSource);
   }
   return incoming.filter((source) => !beforeIds.has(String(source.id))).length;
@@ -2666,12 +2654,11 @@ function attachLeftoverSources(metrics, session, leftoverEnd, extra = {}) {
 
 function applyCollectedSessionFields(session, sources, resolvedModel, opts, extra = {}) {
   const incoming = sources || [];
-  const delta = compactCollectedDelta(session, incoming, extra.priorSourceTotals);
-  const spendSources = sourcesForSessionSpend(session, incoming, delta);
+  const delta = compactCollectedDelta(session, incoming);
   session.sourceIds = [...new Set([...(session.sourceIds || []), ...incoming.map((source) => String(source.id))])];
   session.sourceTotals = { ...(session.sourceTotals || {}) };
   for (const source of incoming) {
-    session.sourceTotals[source.id] = Math.max(numOrNull(session.sourceTotals[source.id]) ?? 0, numOrNull(source.totalTokens) ?? 0);
+    session.sourceTotals[source.id] = Math.max(numOrNull(session.sourceTotals[source.id]) ?? 0, numOrNull(source.cumulativeTotal ?? source.totalTokens) ?? 0);
   }
   session.byModel = mergeModelRows(session.byModel, compactModelRows(delta));
   const uniqueModels = uniqueSourceModels(session.byModel);
@@ -2689,7 +2676,7 @@ function applyCollectedSessionFields(session, sources, resolvedModel, opts, extr
       || null;
   }
   if (!session.platform) session.platform = primaryPlatformFromSources(incoming) || null;
-  const spend = resolveSessionSpend(opts, spendSources, extra);
+  const spend = resolveSessionSpend(opts, incoming, extra);
   session.inputTokens = spend.inputTokens;
   session.outputTokens = spend.outputTokens;
   session.totalTokens = spend.totalTokens;
@@ -2770,15 +2757,18 @@ function metricsBackfillFile(filePath, changeName) {
     ampCli: lastPlatform === 'amp',
     cursorConversationId: lastPlatform === 'cursor' ? last.threadId : undefined,
   });
-  const incoming = collected.sources || [];
-  if (!incoming.length) return { filePath, added: 0 };
-  const priorSourceTotals = existingSourceTotals(metrics);
+  const overlaps = metrics.codexOverlaps?.length ?? 0;
+  const incoming = accountedSources(metrics, last, collected.sources, collected.ampThreads);
+  if (!incoming.length) {
+    if (metrics.codexOverlaps?.length > overlaps) saveMetricsFile(filePath, metrics);
+    return { filePath, added: 0 };
+  }
   if (sessionSpendIsFrozen(last)) {
-    applyCollectedSessionFields(last, incoming, last.model, { inputTokens: last.inputTokens, outputTokens: last.outputTokens, totalTokens: last.totalTokens, costUsd: last.costUsd, ampCredits: last.ampCredits }, { ampThreads: collected.ampThreads, priorSourceTotals });
+    applyCollectedSessionFields(last, incoming, last.model, { inputTokens: last.inputTokens, outputTokens: last.outputTokens, totalTokens: last.totalTokens, costUsd: last.costUsd, ampCredits: last.ampCredits }, { ampThreads: collected.ampThreads });
   } else {
     const priorCost = numOrNull(last.costUsd);
     const priorSource = last.spendSource;
-    applyCollectedSessionFields(last, incoming, last.model, {}, { ampThreads: collected.ampThreads, priorSourceTotals });
+    applyCollectedSessionFields(last, incoming, last.model, {}, { ampThreads: collected.ampThreads });
     resyncLeftoverSessionSpend(last, priorCost, priorSource);
   }
   metrics.updatedAt = nowIso;
@@ -3055,10 +3045,8 @@ function metricsRecordSessionEnd(projectDir, fields, opts = {}) {
     cacheCreationTokens: null,
     spendSource: 'unreported',
   };
-  applyCollectedSessionFields(session, collected.sources || [], resolvedModel, opts, {
-    ...collected,
-    priorSourceTotals: existingSourceTotals(metrics),
-  });
+  const incoming = accountedSources(metrics, session, collected.sources, collected.ampThreads);
+  applyCollectedSessionFields(session, incoming, resolvedModel, opts, collected);
   annotateSessionInvariants(session, metrics);
   metrics.sessions.push(session);
   metrics.pending = null;
@@ -3126,10 +3114,8 @@ function metricsFinalizeArchive(targetDir, changeName, opts = {}) {
     cacheCreationTokens: null,
     spendSource: 'unreported',
   };
-  applyCollectedSessionFields(session, collected.sources || [], resolvedModel, opts, {
-    ...collected,
-    priorSourceTotals: existingSourceTotals(metrics),
-  });
+  const incoming = accountedSources(metrics, session, collected.sources, collected.ampThreads);
+  applyCollectedSessionFields(session, incoming, resolvedModel, opts, collected);
   metrics.archivedAt = nowIso;
   annotateSessionInvariants(session, metrics, { print: false });
   metrics.sessions.push(session);
@@ -5051,7 +5037,7 @@ program
   .option('--total-tokens <n>', 'Total tokens spent in the Archiver session (default: input + output)')
   .option('--cost-usd <usd>', 'Cost of the Archiver session in USD')
   .option('--collect', 'Collect all spend adapters (default: locked Cursor/Amp/Claude client only)', false)
-  .action((name, opts) => {
+  .action(metricsWriter((name, opts) => {
     const projectDir = process.cwd();
     const fail = (msg) => {
       console.error(msg);
@@ -5260,7 +5246,7 @@ program
       for (const line of renderMetricsSummary(archivedMetrics)) console.log(line);
     } catch {}
     log.ok(`archived ${name}`);
-  });
+  }));
 
 program
   .command('hooks-setup')
@@ -5989,7 +5975,7 @@ program
   .option('--cost-usd <usd>', 'Cost of this session in USD')
   .option('--no-metrics', 'Skip recording this session into metrics.json')
   .option('--collect', 'Additionally collect local spend adapters', false)
-  .action((changeName, opts) => {
+  .action(metricsWriter((changeName, opts) => {
     const projectDir = process.cwd();
     const resolved = resolveHandoffChange(projectDir, changeName);
     if (!resolved) {
@@ -6222,7 +6208,7 @@ program
       ),
     );
     process.stdout.write(`${prompt}\n`);
-  });
+  }, opts => opts.metrics !== false));
 
 program
   .command('checkpoint [change-name]')
@@ -6331,7 +6317,7 @@ program
   .option('--summary-json', 'Print compact aggregate JSON for dashboards', false)
   .option('--migrate', 'Rewrite metrics.json using the current schema without recomputing numbers', false)
   .option('--collect', 'Backfill the last session from local spend adapters without adding a new session', false)
-  .action((changeName, opts) => {
+  .action(metricsWriter((changeName, opts) => {
     const projectDir = process.cwd();
     let name = changeName;
     let collectedAlready = false;
@@ -6386,6 +6372,7 @@ program
     }
 
     const metrics = loadMetricsFile(filePath, name, nowUtcIso());
+    warnAttribution(projectDir, metrics);
     if (opts.migrate) {
       saveMetricsFile(filePath, metrics);
       if (!opts.json && !opts.summaryJson) {
@@ -6417,7 +6404,7 @@ program
     log.title(`metrics  ${name}${archived ? '  (archived)' : ''}`);
     console.log(`file:      ${filePath.replace(`${projectDir}/`, '')}`);
     for (const line of renderMetricsSummary(metrics)) console.log(line);
-  });
+  }, opts => opts.collect || opts.migrate));
 
 function isDirectCliRun() {
   const entry = process.argv[1];

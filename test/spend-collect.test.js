@@ -1124,7 +1124,7 @@ function codexTokenCount(timestamp, usage, lastOutput = 13) {
   };
 }
 
-function collectCodexFixture(root, cwd, codexHome) {
+function collectCodexFixture(root, cwd, codexHome, options = {}) {
   const home = join(root, 'home');
   return collectSpend({
     cwd,
@@ -1138,6 +1138,7 @@ function collectCodexFixture(root, cwd, codexHome) {
     platforms: ['codex'],
     windowStart: '2026-08-29T11:00:00.000Z',
     windowEnd: '2026-08-29T13:00:00.000Z',
+    ...options,
   });
 }
 
@@ -1174,6 +1175,9 @@ test('codex rollout cumulative total uses the last token_count', () => {
     assert.equal(result.sources.length, 1);
     const source = result.sources[0];
     assert.equal(source.id, 'sess-1');
+    const prior = { existingSourceIds: ['sess-1'], existingSourceTotals: { 'sess-1': 200 } };
+    assert.deepEqual(collectCodexFixture(root, cwd, codexHome, prior).sources, []);
+    assert.deepEqual(collectCodexFixture(root, cwd, codexHome, { ...prior, deferCodexProgress: true }).sources, [source]);
     assert.equal(source.platform, 'codex');
     assert.equal(source.model, 'gpt-5.4');
     assert.equal(source.inputTokens, 100);

@@ -1,0 +1,162 @@
+import { mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { describeOpenAiCostEstimate } from './openai-cost-estimate.js';
+
+// All cooperating CLI writers share the same critical section, including
+// nested collection and moves between active and archived changes.
+export function withMetricsLock(projectDir, action, timeoutMs = 2500) {
+  const dir = join(projectDir, '.agents', '.hook-state');
+  mkdirSync(dir, { recursive: true });
+  const lock = join(dir, 'metrics.lock');
+  const deadline = performance.now() + timeoutMs;
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try {
+      mkdirSync(lock);
+      break;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      if (performance.now() >= deadline) {
+        throw Object.assign(new Error('Metrics lock busy. Retry after the writer releases .agents/.hook-state/metrics.lock'), { code: 'METRICS_BUSY' });
+      }
+      Atomics.wait(wait, 0, 0, 25);
+    }
+  }
+  try {
+    return action();
+  } finally {
+    rmSync(lock, { recursive: true });
+  }
+}
+
+function directories(root) {
+  try {
+    return readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name);
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+function* projectLedgers(cwd) {
+  const root = join(cwd, 'openspec', 'changes');
+  for (const dir of directories(root)) {
+    const folders = dir === 'archive' ? directories(join(root, dir)).map(name => join(dir, name)) : [dir];
+    for (const folder of folders) {
+      try {
+        const data = JSON.parse(readFileSync(join(root, folder, 'metrics.json'), 'utf8'));
+        if (!Array.isArray(data?.sessions)) throw new Error('invalid ledger');
+        yield data;
+      } catch (error) {
+        if (error.code !== 'ENOENT') console.error('metrics: skipped unreadable metrics.json in', folder);
+      }
+    }
+  }
+}
+
+const counter = n => Number.isSafeInteger(n) && n >= 0;
+const rows = value => Array.isArray(value) ? value : [];
+
+function previousSnapshots(cwd, current, ids) {
+  const best = new Map();
+  function consider(change, point) {
+    if (!ids.has(point?.id) || !counter(point.totalTokens)) return;
+    const prev = best.get(point.id);
+    if (!prev || point.totalTokens > prev.totalTokens ||
+        (point.totalTokens === prev.totalTokens && point.at && !prev.at)) {
+      best.set(point.id, { ...point, change });
+    }
+  }
+  function visit(ledger) {
+    const known = new Set();
+    for (const point of rows(ledger.codexProgress)) {
+      consider(ledger.change, point);
+      if (counter(point?.totalTokens)) known.add(point.id);
+    }
+    for (const session of rows(ledger.sessions)) {
+      for (const [id, totalTokens] of Object.entries(session?.sourceTotals ?? {})) {
+        if (!ids.has(id) || known.has(id)) continue;
+        const models = rows(session.byModel);
+        const platforms = models.length ? models.map(row => row?.platform) : [session.platform];
+        if (platforms.every(p => p === 'codex')) consider(ledger.change, { id, totalTokens });
+        else if (new Set(platforms).size > 1 || platforms.some(p => !p)) {
+          console.error('metrics: ambiguous legacy platform, skipped Codex baseline in', ledger.change);
+        }
+      }
+    }
+  }
+  visit(current);
+  for (const ledger of projectLedgers(cwd)) visit(ledger);
+  return best;
+}
+
+function warnOverlap(event) {
+  console.error(`metrics: shared Codex increment ${event.delta} (${event.first}, ${event.second}), owner change and role unknown`);
+}
+
+function markOverlap(metrics, point) {
+  if (!point.at || !point.change || point.change === metrics.change) return;
+  const events = metrics.codexOverlaps ??= [];
+  const { id, at, totalTokens, delta } = point;
+  const event = { id, at, totalTokens, delta, first: point.change, second: metrics.change };
+  if (!events.some(e => e.id === id && e.at === at && e.totalTokens === totalTokens)) events.push(event);
+  warnOverlap(event);
+}
+
+function increment(value, baseline) {
+  return counter(value) && counter(baseline) && value >= baseline ? value - baseline : null;
+}
+
+// Called after the time-window and platform checks. Only the returned
+// contribution goes into byModel. sourceTotals keeps the absolute counter.
+export function attributeCodex(cwd, metrics, sources) {
+  const codex = sources.filter(s => s.platform === 'codex');
+  if (!codex.length) return sources;
+  const best = previousSnapshots(cwd, metrics, new Set(codex.map(s => s.id)));
+  const progress = new Map(rows(metrics.codexProgress).map(p => [p.id, p]));
+  const result = [];
+  for (const source of sources) {
+    if (source.platform !== 'codex') {
+      result.push(source);
+      continue;
+    }
+    const { id, at, inputTokens, outputTokens, cacheReadTokens, totalTokens } = source;
+    if (!counter(totalTokens)) continue;
+    const prev = best.get(id);
+    const delta = totalTokens - (prev?.totalTokens ?? 0);
+    if (prev && delta <= 0) {
+      if (delta === 0 && at === prev.at) markOverlap(metrics, prev);
+      continue;
+    }
+    const point = { id, at, inputTokens, outputTokens, cacheReadTokens, totalTokens, delta };
+    progress.set(id, point);
+    best.set(id, { ...point, change: metrics.change });
+    const contribution = { ...source, totalTokens: delta, cumulativeTotal: totalTokens };
+    for (const key of ['inputTokens', 'outputTokens', 'cacheReadTokens']) {
+      contribution[key] = increment(source[key], prev ? prev[key] : 0);
+    }
+    const estimate = describeOpenAiCostEstimate(contribution);
+    contribution.costUsd = null;
+    contribution.costUsdEstimated = estimate?.usd ?? null;
+    contribution.costSource = estimate?.costSource ?? null;
+    result.push(contribution);
+  }
+  if (progress.size) metrics.codexProgress = [...progress.values()];
+  return result;
+}
+
+export function warnAttribution(cwd, metrics) {
+  for (const session of metrics.sessions) {
+    const models = rows(session.byModel);
+    if (!counter(session.totalTokens) || !models.length || !models.every(r => counter(r?.totalTokens))) continue;
+    const total = models.reduce((sum, row) => sum + row.totalTokens, 0);
+    if (total !== session.totalTokens) {
+      console.error(`metrics: ${session.role} (${session.spendSource}) session=${session.totalTokens} byModel=${total}`);
+    }
+  }
+  for (const ledger of projectLedgers(cwd)) {
+    for (const event of rows(ledger.codexOverlaps)) {
+      if (event?.first === metrics.change || event?.second === metrics.change) warnOverlap(event);
+    }
+  }
+}

@@ -1053,6 +1053,7 @@ export function collectSpend(options = {}) {
     }
   }
   sources = sources.filter((source) => {
+    if (options.deferCodexProgress && source?.platform === 'codex') return true;
     if (!source || !existing.has(String(source.id))) return true;
     if (!Object.hasOwn(existingSourceTotals, source.id)) return false;
     return (numOrNull(source.totalTokens) ?? 0) > (numOrNull(existingSourceTotals[source.id]) ?? 0);
