@@ -126,10 +126,13 @@ export function dispatchProvider(route, request, { cwd = process.cwd(), timeout 
     const { agent, summary, tokens, costMicros, verdict } = reply;
     // The conductor accounts for a completed review before checking its verdict.
     const response = { agent, summary, tokens, costMicros };
-    if (route.provider === 'grok' && Number.isSafeInteger(reply.inputTokens) && reply.inputTokens >= 0
+    if (['codex', 'grok'].includes(route.provider) && Number.isSafeInteger(reply.inputTokens) && reply.inputTokens >= 0
         && Number.isSafeInteger(reply.outputTokens) && reply.outputTokens >= 0 && reply.inputTokens + reply.outputTokens === tokens) {
       response.inputTokens = reply.inputTokens;
       response.outputTokens = reply.outputTokens;
+      if (Number.isSafeInteger(reply.cacheReadTokens) && reply.cacheReadTokens >= 0 && reply.cacheReadTokens <= reply.inputTokens) {
+        response.cacheReadTokens = reply.cacheReadTokens;
+      }
     }
     if (review && ['APPROVE', 'REQUEST CHANGES'].includes(verdict)) response.verdict = verdict;
     return response;

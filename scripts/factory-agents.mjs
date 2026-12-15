@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { allowance, checkBudget, effectiveLimits, normalizeLimits, validateCharges } from './factory-task-budget.mjs';
+import { advisoryBudget, allowance, checkBudget, effectiveLimits, normalizeLimits, raisedTokenLimits, validateCharges } from './factory-task-budget.mjs';
 import { workflow } from './factory-workflow.mjs';
 import { executorLabel, openJournal } from './factory-live.mjs';
 import { dispatchProvider, loadProviders } from './factory-providers.mjs';
@@ -67,6 +67,12 @@ function loadRun(run, { binding, limits, snapshot, budget }) {
   if (run.byRole !== undefined) validateBreakdown(run, limits);
   else if (limits.roles || limits.reviewerReserve) throw Error('Invalid legacy checkpoint');
   if (run.binding !== binding) throw Error('Binding changed');
+  if (run.budgetResume !== undefined && (!snapshot || run.phase !== 'budget'
+      || !['review', 'Implementer', 'Reviewer', 'verify'].includes(run.budgetResume))) throw Error('Invalid budget stop');
+  if (['Implementer', 'Reviewer', 'verify'].includes(run.budgetResume)
+      && (!text(run.plan?.digest, 128) || !count(run.plan.startedAt) || !text(run.implementer, 128))) {
+    throw Error('Invalid budget stop plan');
+  }
   if (snapshot) {
     validateCharges(run, snapshot);
     if (!isDeepStrictEqual(run.taskBudget.originalLimits, budget.originalLimits)) throw Error('Binding changed');
@@ -184,7 +190,7 @@ function handoff(run, name, tier, prefix = SCRIPT_PREFIX) {
 
 function conduct(argv, {
   cwd = root, timeout = 300000, start = workflow, checkPlan = checkTier1, commandPrefix = SCRIPT_PREFIX, journal = null,
-  providers = false, now = () => performance.now(),
+  providers = false, raiseTokens, now = () => performance.now(),
 } = {}) {
   const [command, name, adapter, config] = argv;
   if (argv.length !== 4 || command !== 'run' || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name)
@@ -221,12 +227,12 @@ function conduct(argv, {
     };
   }
   const context = inspect();
-  const { intake: { identity, tier, phase }, snapshot, map, budget, limits, binding } = context;
-  const timeLimit = snapshot?.calculation.limits.timeMs;
+  const { intake: { identity, tier, phase }, snapshot, map, budget, binding } = context;
+  const timeLimit = advisoryBudget(snapshot) ? Infinity : snapshot?.calculation.limits.timeMs;
   const state = saved === undefined ? null : loadRun(saved, context);
   if (state && (state.providers === true) !== providers) throw Error('Provider mode changed');
   if (!state && phase !== 'proposal') throw Error('Expected proposal intake');
-  note(() => journal?.start(limits, providers ? 'adapter' : executorLabel(adapter)));
+  const limits = state?.taskBudget?.effectiveLimits ?? context.limits;
   const run = state ?? {
     ...(providers && { providers: true }),
     ...(budget && { taskBudget: { ...budget, charges: [] }, timeMs: 0 }),
@@ -245,6 +251,42 @@ function conduct(argv, {
     previous = body;
   }
 
+  function approvedStart() {
+    const gate = start(['start', name], { cwd });
+    const plan = read(intakeFile).run;
+    if (gate.failed || gate.phase !== 'apply' || !plan?.digest || !count(plan.startedAt)) throw Error('Check reviewed workflow start');
+    if (run.plan && (run.plan.digest !== plan.digest || run.plan.startedAt !== plan.startedAt)) throw Error('Inspect changed plan');
+    return { digest: plan.digest, startedAt: plan.startedAt };
+  }
+
+  if (raiseTokens !== undefined) {
+    const legacyPlan = phase === 'proposal' && run.byRole?.Architect.attempts > 0 && !run.byRole.Implementer.attempts;
+    const next = run.budgetResume ?? (legacyPlan ? 'review' : null);
+    if (!snapshot || run.phase !== 'budget' || !next || readHold(cwd, name)) {
+      throw Error('Token increase requires a recoverable budget stop');
+    }
+    const raised = raisedTokenLimits(budget.originalLimits, snapshot, raiseTokens, limits);
+    const { raisedTokens, tokenRaises, ...accounting } = run.taskBudget;
+    const increases = tokenRaises ?? (raisedTokens === undefined ? [] : [{ after: run.planningRepairs + 1, tokens: raisedTokens }]);
+    run.taskBudget = { ...accounting, tokenRaises: [...increases, { after: accounting.charges.length, tokens: raiseTokens }], effectiveLimits: raised };
+    run.phase = next;
+    delete run.budgetResume;
+    run.previous = next === 'review' ? 'Plan recovered after an explicit token increase' : run.previous;
+    validateCharges(run, snapshot);
+    const needed = next === 'review' ? ['Implementer', 'Reviewer'] : next === 'verify' ? [] : [next];
+    if (needed.some(role => !allowance(raised, run, role)) || (needed.length && !(run.timeMs < timeLimit))) {
+      throw Error('Invalid taskBudget');
+    }
+    if ((next === 'review' && planningFeedback(checkPlan, cwd, name, null) !== '') || inspect().binding !== binding) {
+      throw Error('Token increase requires a valid plan and unchanged inputs');
+    }
+    if (next !== 'review') approvedStart();
+    note(() => journal?.start(raised, providers ? 'adapter' : executorLabel(adapter)));
+    save();
+    return handoff(run, name, tier, commandPrefix);
+  }
+
+  note(() => journal?.start(limits, providers ? 'adapter' : executorLabel(adapter)));
   let feedback;
   while (['Architect', 'planning', 'review', 'Implementer', 'Reviewer'].includes(run.phase)) {
     if (readHold(cwd, name)) {
@@ -269,26 +311,19 @@ function conduct(argv, {
     const role = run.phase === 'review' ? 'Implementer' : run.phase;
     const remaining = allowance(limits, run, role);
     if (!remaining || (budget && (run.timeMs === null || run.timeMs >= timeLimit))) {
+      if (budget && role !== 'Architect' && count(limits.tokens) && count(run.usage.tokens)
+          && count(run.timeMs) && run.timeMs < timeLimit) run.budgetResume = run.phase;
       run.phase = 'budget';
       run.previous ??= 'Budget stop';
       save();
       break;
     }
     if (role !== 'Architect') {
-      let gate;
       try {
-        gate = start(['start', name], { cwd });
+        run.plan = approvedStart();
       } catch {
-        return result('blocked', run, 'Check specification review and workflow start');
-      }
-      const plan = read(intakeFile).run;
-      if (gate.failed || gate.phase !== 'apply' || !plan?.digest || !count(plan.startedAt)) {
         return result('blocked', run, 'Check reviewed workflow start');
       }
-      if (run.plan && (run.plan.digest !== plan.digest || run.plan.startedAt !== plan.startedAt)) {
-        return result('blocked', run, 'Inspect changed plan before continuing');
-      }
-      run.plan = { digest: plan.digest, startedAt: plan.startedAt };
     }
     if (inspect().binding !== binding) throw Error('Binding changed');
     // Only a durable, validated reply can clear this reservation.
@@ -321,14 +356,22 @@ function conduct(argv, {
       run.usage = account(run.usage, reply, overflow);
       if (row) Object.assign(row, account(row, reply, overflow));
       save();
-      note(() => journal?.callClosed({ total: reply.tokens, in: reply.inputTokens ?? null, out: reply.outputTokens ?? null }));
+      note(() => journal?.callClosed({
+        total: reply.tokens, in: reply.inputTokens ?? null, out: reply.outputTokens ?? null, cached: reply.cacheReadTokens,
+      }));
       recorded = true;
       if (role === 'Architect') feedback = planningFeedback(checkPlan, cwd, name, journal);
-      if ((budget && (run.timeMs === null || run.timeMs > timeLimit))
+      const tokenStop = remaining.tokens !== undefined && (reply.tokens === null || reply.tokens > remaining.tokens);
+      const otherStop = (budget && (run.timeMs === null || run.timeMs > timeLimit))
           || (budget && role === 'Reviewer' && reply.verdict === 'REQUEST CHANGES' && !remaining.repairs)
-          || meters.some(k => remaining[k] !== undefined && (reply[k] === null || reply[k] > remaining[k]))) {
+          || (remaining.costMicros !== undefined && (reply.costMicros === null || reply.costMicros > remaining.costMicros));
+      if (tokenStop || otherStop) {
+        const usable = !reply.usageOnly && !overflow.size && (role !== 'Reviewer' || ['APPROVE', 'REQUEST CHANGES'].includes(reply.verdict));
+        const resume = budget && usable && tokenStop && !otherStop && count(run.usage.tokens)
+          ? role === 'Architect' ? (feedback === '' ? 'review' : null) : advance(run, role, reply, limits) : null;
+        if (resume && resume !== 'blocked') run.budgetResume = resume;
         run.phase = 'budget';
-        run.previous = 'Budget stop';
+        run.previous = run.budgetResume ? reply.summary : 'Budget stop';
       } else if (providers && reply.usageOnly) {
         throw Error('Invalid reviewer response');
       } else if (overflow.size) {

@@ -119,7 +119,8 @@ test('CLI uses a fresh ephemeral read-only reviewer, clean JSON and private tran
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stderr, '');
   assert.deepEqual(JSON.parse(result.stdout), {
-    agent: 'session-0', tokens: 9, costMicros: null, summary: 'fix greeting', verdict: 'REQUEST CHANGES',
+    agent: 'session-0', tokens: 9, costMicros: null, inputTokens: 7, outputTokens: 2, cacheReadTokens: 3,
+    summary: 'fix greeting', verdict: 'REQUEST CHANGES',
   });
   const [{ argv, schema }] = f.calls();
   assert.deepEqual(argv.slice(0, 8), ['--ask-for-approval', 'never', 'exec', '--ephemeral', '--json',

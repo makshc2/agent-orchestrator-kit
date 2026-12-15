@@ -5639,10 +5639,14 @@ factoryCommand.command('run <name>').allowExcessArguments(false)
   .description('Run Architect, Implementer and Reviewer for Standard or Strict with one adapter or a provider map')
   .option('--adapter <file>', 'trusted adapter module (.mjs)')
   .option('--providers <file>', 'trusted role-to-provider map (JSON)')
+  .option('--raise-tokens <total>', 'increase the total token limit after a recoverable budget stop')
   .requiredOption('--limits <file>', 'limits JSON')
   .action(async (name, opts, command) => {
     if (Boolean(opts.adapter) === Boolean(opts.providers) || opts.adapter === '' || opts.providers === '') {
       command.error('error: supply exactly one of --adapter FILE or --providers FILE');
+    }
+    if (opts.raiseTokens !== undefined && (!/^[1-9]\d*$/.test(opts.raiseTokens) || !Number.isSafeInteger(Number(opts.raiseTokens)))) {
+      command.error('error: --raise-tokens requires a positive safe integer');
     }
     const cwd = process.cwd();
     const { refusedRun, runAgents } = await import('../scripts/factory-agents.mjs');
@@ -5651,6 +5655,7 @@ factoryCommand.command('run <name>').allowExcessArguments(false)
     try {
       output = runAgents(['run', name, resolve(cwd, opts.providers ?? opts.adapter), resolve(cwd, opts.limits)], {
         cwd, commandPrefix: FACTORY_PREFIX, providers: opts.providers !== undefined,
+        raiseTokens: opts.raiseTokens === undefined ? undefined : Number(opts.raiseTokens),
         start: (args, options) => workflow(args, { ...options, prepareStore: prepareFactoryStore, commandPrefix: FACTORY_PREFIX }),
       });
     } catch {
@@ -5659,7 +5664,8 @@ factoryCommand.command('run <name>').allowExcessArguments(false)
     }
     console.log(JSON.stringify(output));
     console.error(output.operator.line);
-    if (!['review', 'verify'].includes(output.phase)) process.exitCode = 1;
+    const accepted = opts.raiseTokens === undefined ? ['review', 'verify'] : ['review', 'verify', 'Implementer', 'Reviewer'];
+    if (!accepted.includes(output.phase)) process.exitCode = 1;
   });
 for (const kind of ['pause', 'stop']) {
   factoryCommand.command(kind + ' <name>').allowExcessArguments(false)

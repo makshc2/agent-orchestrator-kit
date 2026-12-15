@@ -75,7 +75,12 @@ function persist(cwd, name, state) {
 const exact = (value, keys) => plain(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 
 function validTokens(tokens) {
-  if (!exact(tokens, ['in', 'out', 'total', 'state'])) return false;
+  const keys = ['in', 'out', 'total', 'state'];
+  if (plain(tokens) && Object.hasOwn(tokens, 'cached')) {
+    if (tokens.state !== 'reported' || !count(tokens.in) || !count(tokens.cached) || tokens.cached > tokens.in) return false;
+    keys.push('cached');
+  }
+  if (!exact(tokens, keys)) return false;
   if (!['pending', 'reported', 'absent', 'unknown'].includes(tokens.state)) return false;
   if (tokens.state !== 'reported') return [tokens.in, tokens.out, tokens.total].every(value => value === null);
   if (!count(tokens.total)) return false;
@@ -182,7 +187,7 @@ export function openJournal(cwd, name, runId) {
       state.calls = state.calls.slice(-MAX_CALLS);
       flush();
     }),
-    callClosed: guard(({ total, in: input, out } = {}) => {
+    callClosed: guard(({ total, in: input, out, cached } = {}) => {
       const call = last();
       if (!call) return;
       const at = Date.now();
@@ -191,7 +196,8 @@ export function openJournal(cwd, name, runId) {
       call.action = 'result-recorded';
       call.endedAt = call.lastEventAt = at;
       call.tokens = reported
-        ? { in: split ? input : null, out: split ? out : null, total, state: 'reported' }
+        ? { in: split ? input : null, out: split ? out : null, total, state: 'reported',
+          ...(split && count(cached) && cached <= input && { cached }) }
         : { in: null, out: null, total: null, state: 'absent' };
       flush();
     }),
@@ -282,7 +288,8 @@ function tokenText(tokens, proven) {
   if (tokens.state === 'absent') return 'not reported by executor';
   if (tokens.state === 'unknown') return 'unknown (result not recorded)';
   if (tokens.in === null) return 'in not reported, out not reported, total ' + tokens.total;
-  return tokens.in + '/' + tokens.out + '/' + tokens.total;
+  return tokens.in + '/' + tokens.out + '/' + tokens.total
+    + (tokens.cached === undefined ? '' : ' (cached input: ' + tokens.cached + ')');
 }
 
 function budgetText(label, meter, pending) {
@@ -304,6 +311,10 @@ export function liveView({ live, run = null, call, now, name, taskBudget }) {
     return key + ': ' + (used ?? 'unknown') + '/' + cap + ' used, ' + (remaining ?? 'unknown') + ' left';
   });
   const state = taskBudget.state === 'pending' ? 'pending (before this call)' : taskBudget.state;
+  if (taskBudget.mode === 'advisory') {
+    parts.push('token/time target: advisory');
+    if (taskBudget.exceeded.length) parts.push('target exceeded: ' + taskBudget.exceeded.join(', '));
+  }
   view.lines.push(head + state + ' | ' + parts.join(' | '));
   return view;
 }

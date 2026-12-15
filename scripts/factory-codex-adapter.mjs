@@ -79,6 +79,7 @@ function telemetry(jsonl) {
   let agent;
   let completed = false;
   let tokens = null;
+  let breakdown;
   for (const line of jsonl.trim().split(/\r?\n/)) {
     const event = JSON.parse(line);
     check(text(event?.type, 128) && event.type !== 'error' && event.type !== 'turn.failed');
@@ -89,15 +90,17 @@ function telemetry(jsonl) {
       check(agent && !completed);
       completed = true;
       if (event.usage != null) {
-        const { input_tokens: input, output_tokens: output } = event.usage;
+        const { input_tokens: input, output_tokens: output, cached_input_tokens: cached } = event.usage;
         // Cached input is already included in input_tokens.
         check(count(input) && count(output) && count(input + output));
         tokens = input + output;
+        breakdown = { inputTokens: input, outputTokens: output,
+          ...(count(cached) && cached <= input && { cacheReadTokens: cached }) };
       }
     }
   }
   check(completed);
-  return { agent, tokens, costMicros: null };
+  return { agent, tokens, costMicros: null, ...breakdown };
 }
 
 export function executeCodex(request, { cwd = process.cwd(), timeout = 240000, env = process.env, deferVerdict = false } = {}) {

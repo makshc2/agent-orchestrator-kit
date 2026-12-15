@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
-import { checkBudget, validateCharges } from './factory-task-budget.mjs';
+import { advisoryBudget, checkBudget, validateCharges } from './factory-task-budget.mjs';
 
 export const INSTALLED_PREFIX = 'npx agent-orchestrator-kit factory ';
 export const SCRIPT_PREFIX = 'node scripts/factory-workflow.mjs ';
@@ -65,7 +65,9 @@ export const AGENT_PHASES = {
   review: ['Architect planning (Tier 1 passed)', c => '/opsx:review ' + c.name + ', then ' + rerun(c)],
   Implementer: ['Reviewer (changes requested)', rerun],
   Reviewer: ['Implementer', rerun],
-  budget: ['role run (stopped at a usage limit)', (c, x) => terminal(c, 'a usage limit is reached or cannot be evaluated', x.manual)],
+  budget: ['role run (stopped at a usage limit)', (c, x) => x.recoverable
+    ? 'Approve a higher total token limit with ' + c.run + ' --raise-tokens TOTAL, or continue by hand: ' + x.manual
+    : terminal(c, 'a usage limit is reached or cannot be evaluated', x.manual)],
   blocked: ['Reviewer (blocked)', (c, x) => terminal(c, 'the reviewer identity matched the implementer or the repair allowance is spent', x.manual)],
   'planning-blocked': ['Architect planning (Tier 1 failed)', (c, x) => terminal(c, 'planning failed Tier 1 (check with ' + c.gate + ')', x.manual)],
   verify: ['Reviewer (APPROVE)', c => c.verify],
@@ -99,7 +101,8 @@ export function operatorStatus({
   const reviewedStart = useAgents && key === 'review' && workflow.phase === 'apply';
   const by = WORKFLOW_PHASES[workflow.phase][1](c, {});
   const finished = reviewedStart ? WORKFLOW_PHASES.apply[0] : table[key][0];
-  const row = reviewedStart ? rerun(c) + ', or continue by hand: ' + by : table[key][1](c, { reason, role, manual: by });
+  const recoverable = useAgents && ['review', 'Implementer', 'Reviewer', 'verify'].includes(agents.budgetResume);
+  const row = reviewedStart ? rerun(c) + ', or continue by hand: ' + by : table[key][1](c, { reason, role, manual: by, recoverable });
   const phase = useAgents ? 'agents:' + (key === 'uncertain' && role !== 'role' ? role : key) : key;
   const inFlight = key === (useAgents ? 'uncertain' : 'verifying');
   const pidText = Number.isSafeInteger(pid) ? ' (pid ' + pid + ')' : '';
@@ -400,10 +403,17 @@ function taskBudgetStatus({ workflow, agents, call }, running) {
     < AGENT_ROLES.reduce((sum, role) => sum + agents.byRole[role].attempts, 0);
   const pending = outstanding && call === 'alive' && running?.command === 'run';
   const state = !agents ? 'provisional' : pending ? 'pending' : outstanding ? 'unknown' : 'recorded';
+  const advisory = advisoryBudget(snapshot);
+  const tokens = meter(advisory ? limits.tokens : effective.tokens, state === 'unknown' ? null : agents ? agents.usage.tokens : 0);
+  const timeMs = meter(limits.timeMs, state === 'unknown' ? null : agents ? agents.timeMs : 0);
   return {
     state,
-    tokens: meter(effective.tokens, state === 'unknown' ? null : agents ? agents.usage.tokens : 0),
-    timeMs: meter(limits.timeMs, state === 'unknown' ? null : agents ? agents.timeMs : 0),
+    ...(advisory && {
+      mode: 'advisory',
+      tokenLimit: agents ? effective.tokens ?? null : null,
+      exceeded: Object.entries({ tokens, timeMs }).filter(([, meter]) => meter.used > meter.cap).map(([key]) => key),
+    }),
+    tokens, timeMs,
     repairs: meter(effective.repairs, agents ? agents.repairs : 0),
     verify: meter(limits.verify, workflow.attempts),
   };

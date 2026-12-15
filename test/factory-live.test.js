@@ -215,6 +215,7 @@ test('1.1(3) readLive reports absent, unreadable and ok without throwing', t => 
   bad('action enum', withCall({ action: 'PRIVATE' }));
   bad('executor enum', withCall({ executor: 'PRIVATE' }));
   bad('token sum', withCall({ tokens: { in: 1, out: 1, total: 3, state: 'reported' } }));
+  bad('cached input above input', withCall({ tokens: { in: 1, out: 2, total: 3, cached: 3, state: 'reported' } }));
   bad('token state', withCall({ tokens: { in: null, out: null, total: null, state: 'PRIVATE' } }));
   bad('final enum', JSON.stringify({ ...JSON.parse(good), final: { phase: 'PRIVATE', at: 1 } }));
   bad('version', JSON.stringify({ ...JSON.parse(good), version: 2 }));
@@ -327,6 +328,7 @@ test('1.1(5) liveView shows only what is proven and everything else as unknown',
   assert.match(text(split), /4/);
   assert.match(text(split), /5/);
   assert.match(text(split), /9/);
+  assert.match(text(closed({ in: 4, out: 5, total: 9, cached: 3, state: 'reported' })), /4\/5\/9 \(cached input: 3\)/);
   assert.match(text(closed({ in: null, out: null, total: null, state: 'unknown' })), /unknown \(result not recorded\)/);
 
   const done = { action: 'result-recorded', endedAt: NOW - 5000, tokens: { in: null, out: null, total: 9, state: 'reported' } };
