@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const repo = fileURLToPath(new URL('../', import.meta.url));
-// Only the mutation sweep of the fix-claude-spend-attribution change overrides this with a temp copy of bin/.
+// Mutation checks can point the stand at a temporary copy of the CLI.
 const cli = process.env.CLAUDE_ATTRIBUTION_CLI || join(repo, 'bin/agent-orchestrator.js');
 const utc = clock => '2026-12-14T' + clock + 'Z';
 
@@ -467,6 +467,81 @@ test('control 8d: the archive-start sweep adds only rows up to 120 s after ended
   assert.equal(archiver.endedAt, utc('10:50:00.000'));
   emptySession(archiver);
   assert.deepEqual(membership({ a: ledger }), { m1: ['a'] });
+});
+
+function leftoverStand(t) {
+  const s = stand(t);
+  const first = s.handoff('a', '10:00:00.000', '09:55:00.000');
+  const [closed] = first.sessions;
+  emptySession(closed);
+  assert.equal(closed.startedAt, utc('09:55:00.000'));
+  assert.equal(closed.endedAt, utc('10:00:00.000'));
+  assert.equal(closed.threadId, null);
+  assert.equal(first.pending, null);
+  // Append only after closing, one millisecond either side of each boundary and exactly on it.
+  s.row(1, '09:59:59.999', 'm1');
+  s.row(2, '10:00:00.000', 'm2');
+  s.row(3, '10:00:00.001', 'm3');
+  s.row(4, '10:01:59.999', 'm4');
+  s.row(5, '10:02:00.000', 'm5');
+  s.row(6, '10:02:00.001', 'm6');
+  return s;
+}
+
+function leftoverOwners(ledger, ...owners) {
+  assert.equal(ledger.sessions.length, owners.length);
+  assert.equal(ledger.sessions[0].endedAt, utc('10:00:00.000'));
+  assert.deepEqual({
+    sourceTotals: ledger.sessions.map(s => s.sourceTotals),
+    totalTokens: ledger.spend.totalTokens,
+  }, {
+    sourceTotals: owners.map(rows => Object.fromEntries(rows.map(i => ['m' + i, w(i)]))),
+    totalTokens: expectParts(owners.flat()).total,
+  });
+  ledger.sessions.forEach((s, i) => {
+    const rows = owners[i];
+    if (rows.length) session(s, 'Implementer', rows, rows);
+    else emptySession(s);
+  });
+  const allIds = ledger.sessions.flatMap(s => s.sourceIds);
+  assert.equal(new Set(allIds).size, allIds.length);
+}
+
+for (const [mode, start, previous, current] of [
+  ['--started-at', '10:15:00.000', [2, 3, 4, 5], []],
+  ['--restore', '10:15:00.000', [2, 3, 4, 5], []],
+  // At 10:01:59.999 the current session's 120 s grace reaches back to m1.
+  ['--restore', '10:01:59.999', [2, 3], [1, 4, 5, 6]],
+  ['--restore', '10:02:00.000', [2, 3, 4], [5, 6]],
+  ['--restore', '10:02:00.001', [2, 3, 4, 5], [6]],
+]) {
+  test(`Claude leftover handoff with ${mode} at ${start}`, t => {
+    const s = leftoverStand(t);
+    if (mode === '--restore') {
+      s.run(['handoff', 'a', '--restore', '--platform', 'claude'], start);
+      assert.equal(s.ledger('a').pending.startedAt, utc(start));
+    }
+    const ledger = s.handoff('a', '10:16:00.000', mode === '--started-at' ? start : undefined);
+    const second = ledger.sessions[1];
+    assert.equal(second.role, 'Implementer');
+    assert.equal(second.startedAt, utc(start));
+    assert.equal(second.endedAt, utc('10:16:00.000'));
+    leftoverOwners(ledger, previous, current);
+
+    const repeat = s.handoff('a', '10:17:00.000');
+    leftoverOwners(repeat, previous, current, []);
+    assert.equal(repeat.sessions[2].endedAt, utc('10:17:00.000'));
+  });
+}
+
+test('Claude leftover archive at 10:15 includes m2 through m5 in the closed Implementer', t => {
+  const s = leftoverStand(t);
+  const ledger = s.archive('a', '10:15:00.000');
+  const archiver = ledger.sessions[1];
+  assert.equal(archiver.role, 'Archiver');
+  assert.equal(archiver.startedAt, utc('10:15:00.000'));
+  assert.equal(archiver.endedAt, utc('10:15:00.000'));
+  leftoverOwners(ledger, [2, 3, 4, 5], []);
 });
 
 // ---- Attribution across changes: backfill, leftover, grown ids, old ledgers, unreadable ledgers, lock ----

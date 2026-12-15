@@ -2171,11 +2171,11 @@ function leftoverGraceEnd(endedAt) {
 
 function sessionLeftoverEnd(session, pendingStartedAt) {
   const pending = isoOrNull(pendingStartedAt);
-  const grace = leftoverGraceEnd(session && session.endedAt);
-  if (session && session.threadId) return pending || grace;
-  if (!pending) return grace;
-  if (!grace) return pending;
-  return earlierTimestamp(pending, grace);
+  const grace = leftoverGraceEnd(session?.endedAt);
+  if (pending && (session?.threadId || !grace || parseFlexibleIso(pending) <= parseFlexibleIso(grace))) {
+    return { leftoverEnd: pending, exclusiveEnd: true };
+  }
+  return { leftoverEnd: grace, exclusiveEnd: false };
 }
 
 function leftoverTimestampInWindow(at, windowStart, leftoverEnd, exclusiveEnd) {
@@ -2999,9 +2999,9 @@ function metricsRecordSessionEnd(projectDir, fields, opts = {}) {
   const nowIso = nowUtcIso();
   const metrics = loadMetricsFile(filePath, fields.changeName, nowIso);
   const lastClosed = (metrics.sessions || [])[(metrics.sessions || []).length - 1];
-  const leftoverEnd = sessionLeftoverEnd(lastClosed, metrics.pending && metrics.pending.startedAt);
+  const { leftoverEnd, exclusiveEnd } = sessionLeftoverEnd(lastClosed, metrics.pending?.startedAt);
   attachLeftoverSources(metrics, lastClosed, leftoverEnd, {
-    exclusiveEnd: Boolean(metrics.pending && metrics.pending.startedAt),
+    exclusiveEnd,
     collect: opts.collect === true,
   });
   const explicitStartedAt = isoOrNull(opts.startedAt);
@@ -3169,9 +3169,9 @@ function metricsPrepareArchiveStart(changeRoot, changeName, client = {}, extra =
     };
   }
   const previous = lastNonArchiverSession(metrics.sessions);
-  const leftoverEnd = sessionLeftoverEnd(previous, metrics.pending && metrics.pending.startedAt);
+  const { leftoverEnd, exclusiveEnd } = sessionLeftoverEnd(previous, metrics.pending?.startedAt);
   attachLeftoverSources(metrics, previous, leftoverEnd, {
-    exclusiveEnd: true,
+    exclusiveEnd,
     collect: extra.collect === true,
   });
   metrics.updatedAt = nowIso;

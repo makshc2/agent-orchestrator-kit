@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "change": "fix-claude-leftover-boundaries",
+  "seq": 5,
+  "savedAt": "2026-12-15T15:36:43.357Z",
+  "role": "Implementer",
+  "done": "Незалежне рев’ю і Strict full PASS отримано до останньої позначки, tests: 1083/1083.",
+  "blocked": "",
+  "next": "Виконати factory resume і звірити покриття вимог.",
+  "task": "3.1",
+  "decisions": [],
+  "snapshot": {
+    "tasks": {
+      "total": 4,
+      "done": 4
+    },
+    "review": "APPROVE",
+    "head": "938d8506fb48f57377188e863371f613375e75e1",
+    "handoffSha256": "e5479f28e9bb7738ffe08c7b759d2f3cf7da48c8548a95baa7f4d0bce6cfa1a9"
+  },
+  "contentDigest": "e56f10213f8ffc917e815c22eb9891cd908b4e6563dfb9f67006cdcb8c2a3179",
+  "digest": "e062174e9cc2d6dd2c21554537902d336ed8f4a9d0c93e38a317991d3aa43dd5"
+}
