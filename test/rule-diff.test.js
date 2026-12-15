@@ -158,7 +158,12 @@ test('injected read failures and timeouts keep independent complete pairs', asyn
 
 test('real timeout limit kills the call', async (t) => {
   const r = repo(t);
-  const res = await runGit(['hash-object', '--stdin'], { cwd: r.dir, limits: { ...LIMITS, timeoutMs: 0 } });
+  // Keep Git waiting on a real ref lock so a fast command cannot beat the timer.
+  const head = r.commit();
+  r.write('.git/refs/heads/busy.lock', '');
+  const res = await runGit(['-c', 'core.filesRefLockTimeout=5000', 'update-ref', 'refs/heads/busy', head], {
+    cwd: r.dir, limits: { ...LIMITS, timeoutMs: 50 },
+  });
   assert.equal(res.ok, false);
   assert.equal(res.reason, 'timeout');
 });

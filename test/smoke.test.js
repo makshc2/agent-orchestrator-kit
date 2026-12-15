@@ -2325,12 +2325,7 @@ function installOpenspecStub(dir) {
 }
 
 function runCliStub(dir, args) {
-  return execSync(`node "${CLI}" ${args}`, {
-    cwd: dir,
-    stdio: 'pipe',
-    encoding: 'utf-8',
-    env: isolatedEnv(dir),
-  });
+  return cliExec(dir, args);
 }
 
 const CONTRACT_TASKS = `# Tasks
