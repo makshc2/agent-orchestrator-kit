@@ -1,9 +1,9 @@
 {
   "version": 2,
-  "change": "add-factory-live-journal",
-  "createdAt": "2026-12-15T11:35:47.743Z",
-  "updatedAt": "2026-12-15T11:35:47.743Z",
-  "archivedAt": null,
+  "change": "speed-up-factory-verifier-tests",
+  "createdAt": "2026-12-15T11:39:25.508Z",
+  "updatedAt": "2026-12-15T11:39:25.508Z",
+  "archivedAt": "2026-12-15T11:39:25.508Z",
   "spend": {
     "inputTokens": null,
     "outputTokens": null,
@@ -86,11 +86,11 @@
     "cloudSessions": 0
   },
   "phases": {
-    "apply": {
+    "archive": {
       "sessions": 1,
       "durationMs": 0,
-      "startedAt": "2026-12-15T11:35:47.743Z",
-      "endedAt": "2026-12-15T11:35:47.743Z",
+      "startedAt": "2026-12-15T11:39:25.508Z",
+      "endedAt": "2026-12-15T11:39:25.508Z",
       "leadTimeMs": 0,
       "inputTokens": null,
       "outputTokens": null,
@@ -101,7 +101,7 @@
       "cacheReadTokens": null,
       "cacheCreationTokens": null,
       "agents": [
-        "Implementer"
+        "Archiver"
       ],
       "models": [
         "gpt-6"
@@ -110,17 +110,17 @@
   },
   "sessions": [
     {
-      "startedAt": "2026-12-15T11:35:47.743Z",
-      "endedAt": "2026-12-15T11:35:47.743Z",
+      "startedAt": "2026-12-15T11:39:25.508Z",
+      "endedAt": "2026-12-15T11:39:25.508Z",
       "durationMs": 0,
-      "role": "Implementer",
-      "phase": "apply",
+      "role": "Archiver",
+      "phase": "archive",
       "runtime": "local",
       "agentId": "none",
       "model": "gpt-6",
       "platform": "codex",
-      "threadId": null,
-      "tasks": "4/4",
+      "threadId": "01a27971-b278-74c1-b105-def12c5de478",
+      "tasks": "2/2",
       "sourceIds": [],
       "sourceTotals": {},
       "byModel": [],
