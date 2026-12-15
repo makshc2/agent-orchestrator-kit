@@ -219,7 +219,12 @@ function collectClaude({ cwd, windowStart, windowEnd, existing, existingClaudeId
   const projectDir = join(home, '.claude', 'projects', encoded);
   const sources = [];
   if (claudeBlockedBy.length > 0) {
-    notes.push('claude: skipped, unreadable metrics.json in ' + claudeBlockedBy.join(', ') + '; repair it and run metrics <change> --collect');
+    const denied = claudeBlockedBy.find(path => path === 'openspec/changes' || path === 'openspec/changes/archive');
+    if (denied) {
+      notes.push(`claude: skipped, EACCES listing ${denied}. Restore access and run metrics NAME --collect`);
+    } else {
+      notes.push('claude: skipped, unreadable metrics.json in ' + claudeBlockedBy.join(', ') + '; repair it and run metrics <change> --collect');
+    }
     return sources;
   }
   const shared = new Set();

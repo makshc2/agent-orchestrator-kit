@@ -1,5 +1,5 @@
 import { mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { describeOpenAiCostEstimate } from './openai-cost-estimate.js';
 
 // All cooperating CLI writers share the same critical section, including
@@ -29,47 +29,64 @@ export function withMetricsLock(projectDir, action, timeoutMs = 2500) {
   }
 }
 
-function directories(root) {
-  try {
-    return readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name);
-  } catch (error) {
-    if (error.code === 'ENOENT') return [];
-    throw error;
+// Each caller needs to know whether its own scan saw all directories.
+// An unreadable individual file is a separate, Claude-only collection barrier.
+function projectLedgers(cwd, visit, { unreadable, target } = {}) {
+  const changes = 'openspec/changes';
+  const root = join(cwd, changes);
+  let denied;
+  let sawTarget = false;
+  function directories(folder) {
+    let entries;
+    try {
+      entries = readdirSync(join(cwd, folder), { withFileTypes: true });
+    } catch (error) {
+      if (error.code === 'ENOENT') return [];
+      if (error.code !== 'EACCES') throw error;
+      denied = folder;
+      return [];
+    }
+    return entries.filter(entry => entry.isDirectory()).map(entry => entry.name);
   }
-}
-
-function* projectLedgers(cwd, unreadable, visit) {
-  const root = join(cwd, 'openspec', 'changes');
-  for (const dir of directories(root)) {
-    const folders = dir === 'archive' ? directories(join(root, dir)).map(name => join(dir, name)) : [dir];
-    for (const folder of folders) {
-      const filePath = join(root, folder, 'metrics.json');
-      let data;
-      try {
-        data = JSON.parse(readFileSync(filePath, 'utf8'));
-        if (!Array.isArray(data?.sessions)) throw new Error('invalid ledger');
-      } catch (error) {
-        if (error.code !== 'ENOENT') {
-          console.error('metrics: skipped unreadable metrics.json in', folder);
-          if (Array.isArray(unreadable)) unreadable.push(folder);
-        }
-        continue;
+  function read(filePath) {
+    if (filePath === target) sawTarget = true;
+    let data;
+    try {
+      data = JSON.parse(readFileSync(filePath, 'utf8'));
+      if (!Array.isArray(data?.sessions)) throw new Error('invalid ledger');
+    } catch (error) {
+      if (error.code !== 'ENOENT') {
+        const folder = relative(root, dirname(filePath));
+        console.error('metrics: skipped unreadable metrics.json in', folder);
+        unreadable?.push(folder);
       }
-      visit?.(data, filePath);
-      yield data;
+      return;
+    }
+    visit(data, filePath);
+  }
+  for (const dir of directories(changes)) {
+    if (dir === 'archive') {
+      for (const name of directories(changes + '/archive')) read(join(root, dir, name, 'metrics.json'));
+    } else {
+      read(join(root, dir, 'metrics.json'));
     }
   }
+  // Listing can fail while a known path remains readable. Inspect the raw
+  // target for warnings, since the display ledger has already normalized v1.
+  if (denied && target && !sawTarget) read(target);
+  return denied;
 }
 
 export function projectSourceIds(cwd) {
   const unreadable = [];
   const ids = new Set();
-  for (const ledger of projectLedgers(cwd, unreadable)) {
+  const denied = projectLedgers(cwd, ledger => {
     for (const session of ledger.sessions) {
       for (const id of rows(session?.sourceIds)) ids.add(String(id));
       for (const id of Object.keys(session?.sourceTotals ?? {})) ids.add(String(id));
     }
-  }
+  }, { unreadable });
+  if (denied) unreadable.push(denied);
   return { ids, unreadable };
 }
 
@@ -117,8 +134,8 @@ function previousSnapshots(cwd, current, threadIds, sessionIds) {
     }
   }
   visit(current);
-  for (const ledger of projectLedgers(cwd)) visit(ledger);
-  return { threads, legacy };
+  const denied = projectLedgers(cwd, visit);
+  return { threads, legacy, denied };
 }
 
 function warnOverlap(event) {
@@ -146,11 +163,15 @@ const progressKey = point => (threadPoint(point) ? 'thread:' : 'legacy:') + poin
 export function attributeCodex(cwd, metrics, sources) {
   const codex = sources.filter(s => s.platform === 'codex');
   if (!codex.length) return sources;
-  const { threads, legacy } = previousSnapshots(
+  const { threads, legacy, denied } = previousSnapshots(
     cwd, metrics,
     new Set(codex.map(s => s.id)),
     new Set(codex.map(s => s.threadKnown === true ? s.sessionId : s.id)),
   );
+  if (denied) {
+    console.error(`metrics: Codex deferred, EACCES listing ${denied}. Restore access and run metrics NAME --collect`);
+    return sources.filter(source => source.platform !== 'codex');
+  }
   const progress = new Map(rows(metrics.codexProgress).map(p => [progressKey(p), p]));
   const result = [];
   for (const source of sources) {
@@ -261,10 +282,14 @@ export function warnAttribution(cwd, metrics, filePath) {
       }
     }
   }
-  for (const ledger of projectLedgers(cwd, undefined, inspectHistory)) {
+  const denied = projectLedgers(cwd, (ledger, path) => {
+    inspectHistory(ledger, path);
     for (const event of rows(ledger.codexOverlaps)) {
       if (event?.first === metrics.change || event?.second === metrics.change) warnOverlap(event);
     }
+  }, { target: filePath });
+  if (denied) {
+    console.error(`metrics: incomplete project history, EACCES listing ${denied}`);
   }
   if (legacyCodex) {
     console.error('metrics: Codex historical tokens and derived estimates may be unreliable (legacy source format)');

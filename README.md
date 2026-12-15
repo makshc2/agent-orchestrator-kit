@@ -1254,6 +1254,10 @@ Schema v2 stores compact `sourceIds`, `sourceTotals`, and `byModel` per session 
 
 These checks use compact v2 adapter records with unambiguous platform evidence. Missing or unreadable records can hide overlaps. A silent read does not certify the totals.
 
+**Directory access.** If the CLI can read the named ledger but cannot list `openspec/changes` or `openspec/changes/archive` (`EACCES`), it reports incomplete history on stderr. Both `--json` and `--summary-json` still produce a single JSON document, including with `--collect`.
+
+Cursor and Amp can still contribute. Claude skips collection if it cannot check for duplicate rows. Codex defers its increment if its own scan cannot establish the previous maximum. A single unreadable sibling file blocks only Claude. Restore access and run `npx agent-orchestrator-kit metrics NAME --collect` while the affected session is still the latest one. Only records still available within its collection window can be recovered.
+
 - **`session.model`** — source product id wins when any collected source has a model; `--model` / `AOK_MODEL` apply only when sources have no model. Never a Closed role.
 - **Session start** — `handoff --restore` writes a `pending` marker (`startedAt`, expected role).
 - **Session end** — `handoff <name>` closes the pending session. Its collect lower bound is `--started-at` or `pending.startedAt` minus 120 seconds; without either it is the previous `endedAt`, or `createdAt` for the first session, with no open-ended scan. Amp usage totals and fresh Cost are authoritative; Claude JSONL is deduplicated by `message.id` across every `metrics.json` of the project copy (active changes and the archive): the first ledger written owns a row and later changes skip it with a stderr note. Collection includes subagents and accepts cwd descendants; an unreadable sibling ledger stops Claude collection for that run. Claude uses a versioned Anthropic list-price estimate with cache split; Amp without Cost uses the same model table or the $3/$15 fallback. Estimates never enter billed `costUsd`.

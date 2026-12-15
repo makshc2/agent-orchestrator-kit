@@ -6507,7 +6507,7 @@ program
         process.exitCode = 1;
         return;
       }
-      if (!opts.json) log.ok(`collect: ${result.added} new source(s) on last session`);
+      if (!opts.json && !opts.summaryJson) log.ok(`collect: ${result.added} new source(s) on last session`);
     }
 
     const { filePath, archived, missing } = resolveMetricsFile(projectDir, name);
