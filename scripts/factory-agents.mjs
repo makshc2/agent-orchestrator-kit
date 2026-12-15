@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { workflow } from './factory-workflow.mjs';
+import { executorLabel, openJournal } from './factory-live.mjs';
 import { SCRIPT_PREFIX, markRunning, operatorFor, readHold, validName } from './factory-status.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -12,6 +13,14 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const text = (value, max) => typeof value === 'string' && value.trim().length > 0 && value.length <= max;
 const meters = ['tokens', 'costMicros'];
+
+function note(action) {
+  try {
+    action();
+  } catch {
+    return;
+  }
+}
 
 const roles = ['Architect', 'Implementer', 'Reviewer'];
 
@@ -229,7 +238,7 @@ function handoff(run, name, tier, prefix = SCRIPT_PREFIX) {
 }
 
 function conduct(argv, {
-  cwd = root, timeout = 300000, start = workflow, checkPlan = checkTier1, commandPrefix = SCRIPT_PREFIX,
+  cwd = root, timeout = 300000, start = workflow, checkPlan = checkTier1, commandPrefix = SCRIPT_PREFIX, journal = null,
 } = {}) {
   const [command, name, adapter, config] = argv;
   if (argv.length !== 4 || command !== 'run' || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name)
@@ -242,6 +251,7 @@ function conduct(argv, {
   const { identity, tier, phase } = read(intakeFile);
   if (!['Standard', 'Strict'].includes(tier) || !text(identity, 65536)) throw Error('Invalid intake');
   const limits = limitsFrom(config);
+  note(() => journal?.start(limits, executorLabel(adapter)));
   // Bind the report format so stripping a new breakdown cannot imitate a legacy run.
   const legacy = existsSync(file) && read(file)?.byRole === undefined;
   const fingerprint = () => {
@@ -312,6 +322,8 @@ function conduct(argv, {
     const row = run.byRole?.[role];
     if (row && !count(++row.attempts)) throw Error('Attempt overflow');
     save(file, run);
+    note(() => journal?.callOpen(role, run.phase));
+    let recorded = false;
     try {
       const reply = dispatch(cwd, adapter, {
         name, identity, tier, role, changeDir: join(cwd, 'openspec/changes', name),
@@ -321,7 +333,16 @@ function conduct(argv, {
       run.usage = account(run.usage, reply, overflow);
       if (row) Object.assign(row, account(row, reply, overflow));
       save(file, run);
-      if (role === 'Architect') feedback = planningFeedback(checkPlan, cwd, name);
+      note(() => journal?.callClosed({ total: reply.tokens, in: reply.inputTokens ?? null, out: reply.outputTokens ?? null }));
+      recorded = true;
+      if (role === 'Architect') {
+        note(() => journal?.checkOpen());
+        try {
+          feedback = planningFeedback(checkPlan, cwd, name);
+        } finally {
+          note(() => journal?.checkClosed());
+        }
+      }
       if (meters.some(k => remaining[k] !== undefined && (reply[k] === null || reply[k] > remaining[k]))) {
         run.phase = 'budget';
         run.previous = 'Budget stop';
@@ -343,6 +364,7 @@ function conduct(argv, {
       delete run.reserved;
       save(file, run);
     } catch {
+      if (!recorded) note(() => journal?.callUnknown());
       return handoff(loadRun(file, binding, limits), name, tier, commandPrefix);
     }
     if (run.phase === 'review') break;
@@ -363,9 +385,11 @@ export function runAgents(argv, options = {}) {
     if (error.refusal !== true) throw error;
     return blockedRun(cwd, name, prefix, error.message);
   }
+  const journal = openJournal(cwd, name, end.id ?? randomUUID());
   let output;
   try {
-    output = conduct(argv, options);
+    output = conduct(argv, { ...options, journal });
+    note(() => journal.finish(output.phase));
   } finally {
     end();
   }

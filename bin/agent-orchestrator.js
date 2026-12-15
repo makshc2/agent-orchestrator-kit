@@ -8,8 +8,9 @@ import { fileURLToPath } from 'url';
 import { execSync, execFileSync } from 'child_process';
 import { reviewVerdicts } from './review-verdict.js';
 import {
-  INSTALLED_PREFIX as FACTORY_PREFIX, holdFactory, intakeDone, operatorFor, statusReport, usageLine, validName,
+  INSTALLED_PREFIX as FACTORY_PREFIX, callInfo, holdFactory, intakeDone, operatorFor, statusReport, usageLine, validName,
 } from '../scripts/factory-status.mjs';
+import { liveView, readLive } from '../scripts/factory-live.mjs';
 import { randomUUID } from 'node:crypto';
 import { attributeCodex, projectSourceIds, warnAttribution, withMetricsLock } from './codex-progress.js';
 import { collectSpend } from './spend-collect.js';
@@ -5569,18 +5570,42 @@ factoryCommand.command('resume <name>').allowExcessArguments(false)
 evidenceOptions(factoryCommand.command('report <name>').allowExcessArguments(false)
   .description('Read PR evidence without running checks or changing state'))
   .action((name, opts) => printEvidence({ ...opts, change: name }));
+function liveFor(name, agents) {
+  let call = 'unknown';
+  try {
+    call = callInfo(process.cwd(), name).state;
+  } catch {
+    call = 'unknown';
+  }
+  return liveView({ live: readLive(process.cwd(), name), run: agents, call, now: Date.now(), name });
+}
+
+function liveSignature(data) {
+  const { call, check, budget } = data;
+  return JSON.stringify([data.state, data.running, call && [call.role, call.action, call.tokens], check !== null && check !== undefined,
+    budget && [budget.tokens.remaining, budget.tokens.state, budget.costMicros.remaining, budget.costMicros.state, budget.repairs.remaining]]);
+}
+
 factoryCommand.command('status <name>').allowExcessArguments(false)
   .description('Show whether anything is running, the phase and the required operator action without changing state')
   .option('--json', 'machine-readable status')
+  .option('--live', 'add the live call view: role, executor, duration, tokens and budget')
   .action((name, opts) => {
     if (!validName(name)) return refuse(name, 'Invalid name');
     const report = statusReport(process.cwd(), name, { prefix: FACTORY_PREFIX });
-    console.log(opts.json ? JSON.stringify(report) : report.operator.line);
+    if (!opts.live) {
+      console.log(opts.json ? JSON.stringify(report) : report.operator.line);
+      return;
+    }
+    const view = liveFor(name, report.agents);
+    if (opts.json) console.log(JSON.stringify({ ...report, live: view.data }));
+    else console.log([report.operator.line, ...view.lines].join('\n'));
   });
 factoryCommand.command('watch <name>').allowExcessArguments(false)
   .description('Follow an in-flight Factory call by polling status until no call is proven to be running')
   .option('--interval <seconds>', 'polling interval', '2')
   .option('--timeout <seconds>', 'stop watching after this long', '3600')
+  .option('--live', 'also print the live call view when its state changes')
   .action(async (name, opts) => {
     const interval = Number(opts.interval);
     const timeout = Number(opts.timeout);
@@ -5589,9 +5614,18 @@ factoryCommand.command('watch <name>').allowExcessArguments(false)
     }
     const deadline = Date.now() + timeout * 1000;
     let last;
+    let lastLive;
     for (;;) {
       const status = operatorFor(process.cwd(), name, { prefix: FACTORY_PREFIX });
       if (status.line !== last) console.log(last = status.line);
+      if (opts.live) {
+        const view = liveFor(name, statusReport(process.cwd(), name, { prefix: FACTORY_PREFIX }).agents);
+        const signature = liveSignature(view.data);
+        if (signature !== lastLive) {
+          lastLive = signature;
+          for (const line of view.lines) console.log(line);
+        }
+      }
       if (status.running !== true) return;
       if (Date.now() >= deadline) {
         console.error('Watch timed out while a Factory call is still running');

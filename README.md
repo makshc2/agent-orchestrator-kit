@@ -201,6 +201,20 @@ Keep private records under `.agents/factory/` with the local hook store. The wor
 
 Read-only reporting also works before intake for an active change. Use `npx agent-orchestrator-kit factory report NAME --json` for JSON or add `--input ../review.json` for reviewer-authored links and findings in the [hooks report format](docs/agent-hooks.md). Relative paths resolve from the invocation directory.
 
+### Live call monitoring
+
+`npx agent-orchestrator-kit factory status NAME --live [--json]` and `npx agent-orchestrator-kit factory watch NAME --live` add `Live NAME: …` lines after the operator line: role, executor (`codex` or `adapter`), phase, action, call state, duration, last event, tokens in/out/total and the remaining budget (tokens, cost, repairs). With `--json`, `status` adds a `live` key; existing keys do not change. Without `--live` the output is byte-identical. `watch --live` prints the live lines when role, action, token state or numbers, remaining budget, `running` or the plan check change, not when only the duration grows. Both commands only read files and exit with the same codes as before.
+
+- `last event` is the last Factory event (the call launch), not model activity, so during a call it equals the duration. Factory has no heartbeat from inside the agent.
+- `live.running` is `true` only while a role call is proven alive. Between two calls of the same `run` it is `false` even though the `run` process continues; the operator line still shows the process state.
+- A `run` resumed from the `planning` phase does not show the `plan-check` step in the live view.
+- Tokens stay `awaiting data` until the call ends. For a call without proof that its process is alive, duration and tokens are `unknown (no live proof)`.
+- Input and output tokens are shown only when the adapter returns them; the Codex adapter returns the total, shown as `total N` with input and output `not reported`.
+- Without `/proc`, `running` cannot be proven and is shown as `unknown`.
+- The journal and the call record are read separately, so the moment a call finishes can show up with a delay.
+- The view is not a hard spend limit and never interrupts a call; a call can exceed the remaining budget.
+- The journal is `.agents/factory/events/NAME.json` (private, mode 0600, rewritten on each `run`) and stays out of Git. A missing journal shows `monitoring: no data`; an unreadable one shows `monitoring: unknown (journal unreadable)`.
+
 ## What Gets Installed
 
 ```

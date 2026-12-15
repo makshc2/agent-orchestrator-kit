@@ -329,10 +329,12 @@ export function markRunning(cwd, name, command, prefix = INSTALLED_PREFIX) {
     rmSync(lockFile(cwd, name), { force: true });
   }
   // The closer closes only its own record, never one opened later by another call.
-  return () => {
+  const close = () => {
     const now = load(file);
     if (record(now) && now.id === mark.id) write(file, { ...mark, done: true });
   };
+  close.id = mark.id;
+  return close;
 }
 
 function snapshot(cwd, name) {

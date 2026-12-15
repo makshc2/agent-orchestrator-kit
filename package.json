@@ -40,6 +40,7 @@
     "scripts/factory-triage.mjs",
     "scripts/factory-status.mjs",
     "scripts/factory-agents.mjs",
+    "scripts/factory-live.mjs",
     "templates/",
     "!templates/.cursor",
     "profiles/",
