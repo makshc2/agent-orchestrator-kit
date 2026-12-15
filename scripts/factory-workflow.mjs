@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { createBudget, checkBudget } from './factory-task-budget.mjs';
 import { triage, tiers } from './factory-triage.mjs';
 import {
   SCRIPT_PREFIX, clearHold, closeStale, factoryStatus, guardLive, markRunning, operatorFor, readHold,
@@ -12,7 +14,7 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const load = path => JSON.parse(readFileSync(path, 'utf8'));
 
-function assess(input, prior) {
+function assess(input, prior, cwd, name) {
   const { description, ticket, files, quick, local, knownCheck, highRisk } = input;
   const budget = input.budget === undefined ? prior?.budget ?? 2 : input.budget;
   if ((ticket === undefined && description === undefined)
@@ -22,7 +24,7 @@ function assess(input, prior) {
     throw Error('Invalid scope, ticket or budget');
   }
   const identity = ticket ? 'ticket:' + ticket.trim() : 'description:' + description.trim();
-  if (prior && (prior.identity !== identity || prior.budget !== budget)) {
+  if (prior && (prior.identity !== identity || (!prior.taskBudget && prior.budget !== budget))) {
     throw Error('Cannot change ticket identity or budget');
   }
   const assessment = triage(input);
@@ -31,11 +33,22 @@ function assess(input, prior) {
   if (chosen !== undefined && tiers.indexOf(chosen) < tiers.indexOf(assessment.recommended)) {
     throw Error('Operator tier is below the triage recommendation');
   }
-  return { identity, budget, chosen, assessment, tier: chosen ?? assessment.recommended };
+  const tier = chosen ?? assessment.recommended;
+  let taskBudget = prior?.taskBudget;
+  if (prior) {
+    // A repeated ticket may include the original ceiling, which can exceed the frozen allocation.
+    if ((input.taskBudget !== undefined && !isDeepStrictEqual(input.taskBudget, taskBudget?.inputs.config))
+        || (taskBudget && input.budget !== undefined && input.budget !== taskBudget.inputs.budget)) {
+      throw Error('Cannot change task budget after intake');
+    }
+  } else if (input.taskBudget !== undefined) {
+    if (tier === 'Quick') throw Error('Task budget requires Standard or Strict');
+    taskBudget = createBudget(cwd, name, tier, input.taskBudget, input.budget ?? null);
+  }
+  return { identity, highRisk, budget: taskBudget?.calculation.limits.verify ?? budget, taskBudget, chosen, assessment, tier };
 }
 
-function intake(input, prior) {
-  const { identity, budget, chosen, assessment, tier } = assess(input, prior);
+function intake({ identity, highRisk, budget, taskBudget, chosen, assessment, tier }, prior) {
   if (prior && tiers.indexOf(tier) <= tiers.indexOf(prior.tier)) {
     if (prior.triage) {
       const next = {
@@ -48,11 +61,12 @@ function intake(input, prior) {
     }
     return prior;
   }
-  const reason = input.highRisk ? 'high-risk'
+  const reason = highRisk ? 'high-risk'
     : chosen !== undefined && chosen !== assessment.recommended ? 'operator-tier'
       : tier === 'Strict' ? 'triage-strict' : tier === 'Quick' ? 'small-local-known-check' : 'standard-scope';
   return {
     identity, budget, tier, reason, attempts: prior?.attempts ?? 0,
+    ...(taskBudget && { taskBudget }),
     triage: {
       recommended: assessment.recommended, effective: tier, source: chosen === undefined ? 'recommended' : 'operator',
       reasons: assessment.reasons, signals: assessment.signals, unknown: assessment.unknown,
@@ -115,15 +129,17 @@ export function workflow([action, name, ...args], {
   const file = join(dir, name + '.json');
   const factoryFile = join(dir, '..', name + '.json');
   const prior = existsSync(file) ? load(file) : null;
+  if (prior) checkBudget(prior);
+  const found = action === 'triage' || action === 'intake' ? assess(load(resolve(cwd, args[0])), prior, cwd, name) : null;
   if (action === 'triage') {
-    const found = assess(load(resolve(cwd, args[0])), prior);
     return {
+      ...(found.taskBudget && { taskBudget: found.taskBudget.calculation }),
       ...found.assessment, effective: prior && tiers.indexOf(prior.tier) > tiers.indexOf(found.tier) ? prior.tier : found.tier, current: prior?.tier ?? null,
       wouldRaise: Boolean(prior) && tiers.indexOf(found.tier) > tiers.indexOf(prior.tier), saved: false,
       operator: factoryStatus(cwd, name, { prefix: shown }),
     };
   }
-  const state = action === 'intake' ? intake(load(resolve(cwd, args[0])), prior) : prior;
+  const state = action === 'intake' ? intake(found, prior) : prior;
   if (!state) throw Error('Run intake first');
   guardLive(cwd, name, shown);
   prepareStore?.(cwd);
@@ -145,6 +161,7 @@ export function workflow([action, name, ...args], {
     settle();
     const { tier, reason, attempts, budget } = state;
     const result = { tier, reason, attempts, budget, phase, next, failed };
+    if (state.taskBudget) result.taskBudget = state.taskBudget.calculation;
     if (state.triage) {
       result.triage = state.triage;
       const declared = state.triage.signals?.files;

@@ -938,7 +938,7 @@ test('a direct role run that throws repeats the fixed reason and never its diagn
   // The direct script always works in its own checkout, so it runs from a private copy of the modules.
   for (const file of ['scripts/factory.mjs', 'scripts/factory-triage.mjs', 'scripts/factory-status.mjs', 'scripts/factory-workflow.mjs',
     'scripts/factory-agents.mjs', 'scripts/factory-live.mjs', 'scripts/factory-providers.mjs', 'scripts/factory-codex-adapter.mjs',
-    'bin/project-knowledge.js', 'bin/review-verdict.js']) put(file, readFileSync(join(root, file), 'utf8'));
+    'scripts/factory-task-budget.mjs', 'bin/project-knowledge.js', 'bin/review-verdict.js']) put(file, readFileSync(join(root, file), 'utf8'));
   put('package.json', { type: 'module' });
   put('.agents/factory/workflows/demo.json', w('proposal'));
   put('limits.json', { repairs: 1 });
@@ -1023,4 +1023,28 @@ test('a lock or record that is not a regular file is left alone and the line nam
   const again = kit(g.cwd, 'resume', 'demo');
   assert.deepEqual([again.status, again.stderr], [1, 'Factory state paths must not be symbolic links\n' + line + '\n']);
   assert.deepEqual(readdirSync(outside), []);
+});
+
+test('task budget status rejects damaged state without disclosing checkpoint data', t => {
+  const { cwd, put } = project(t);
+  const base = { tokens: 80, timeMs: 500, repairs: 1, verify: 3 };
+  const executors = { Architect: 'adapter', Implementer: 'adapter', Reviewer: 'adapter' };
+  put('input.json', {
+    ticket: 'PRIVATE', files: 1, quick: false, local: true, knownCheck: true, highRisk: false,
+    taskBudget: { profile: { executors, Standard: base, Strict: base }, global: base },
+  });
+  workflow(['intake', 'demo', 'input.json'], { cwd });
+  const path = '.agents/factory/workflows/demo.json';
+  const original = JSON.parse(readFileSync(join(cwd, path)));
+  const report = () => statusReport(cwd, 'demo');
+  assert.equal(report().taskBudget.state, 'provisional');
+  for (const corrupt of [{ phase: 'PRIVATE-phase' }, { attempts: 'PRIVATE-count' }, { taskBudget: { hash: 'PRIVATE-hash' } }]) {
+    put(path, { ...original, ...corrupt });
+    assert.deepEqual(report().taskBudget, { state: 'unavailable' });
+    assert.doesNotMatch(JSON.stringify(report()), /PRIVATE/);
+  }
+  put(path, original);
+  put('.agents/factory/agents/demo.json', { phase: 'review', usage: { tokens: 'PRIVATE' }, taskBudget: {} });
+  assert.deepEqual(report().taskBudget, { state: 'unavailable' });
+  assert.doesNotMatch(JSON.stringify(report()), /PRIVATE/);
 });

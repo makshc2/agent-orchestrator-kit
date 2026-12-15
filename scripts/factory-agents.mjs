@@ -3,6 +3,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { allowance, checkBudget, effectiveLimits, normalizeLimits, validateCharges } from './factory-task-budget.mjs';
 import { workflow } from './factory-workflow.mjs';
 import { executorLabel, openJournal } from './factory-live.mjs';
 import { dispatchProvider, loadProviders } from './factory-providers.mjs';
@@ -30,42 +32,6 @@ function fields(value, allowed) {
     && Object.keys(value).length > 0 && Object.keys(value).every(k => allowed.includes(k));
 }
 
-function caps(input, global = false) {
-  if (!global && !fields(input, meters)) throw Error('Invalid limits');
-  const out = {};
-  for (const key of meters) {
-    if (Object.hasOwn(input, key)) {
-      if (!count(input[key]) || !input[key]) throw Error('Invalid cap');
-      out[key] = input[key];
-    }
-  }
-  return out;
-}
-
-function limitsFrom(file) {
-  const input = read(file);
-  if (!count(input?.repairs) || !fields(input, ['repairs', ...meters, 'roles', 'reviewerReserve'])) {
-    throw Error('Invalid limits');
-  }
-  const limits = { repairs: input.repairs, ...caps(input, true) };
-  if (input.roles !== undefined) {
-    if (!fields(input.roles, roles)) throw Error('Invalid roles');
-    limits.roles = {};
-    for (const role of roles) {
-      if (Object.hasOwn(input.roles, role)) limits.roles[role] = caps(input.roles[role]);
-    }
-  }
-  if (input.reviewerReserve !== undefined) {
-    limits.reviewerReserve = caps(input.reviewerReserve);
-    for (const [key, amount] of Object.entries(limits.reviewerReserve)) {
-      if (!limits[key] || amount > limits[key] || amount > (limits.roles?.Reviewer?.[key] ?? Infinity)) {
-        throw Error('Invalid reserve');
-      }
-    }
-  }
-  return limits;
-}
-
 function validateBreakdown(run, limits) {
   const data = run.byRole;
   if (!fields(data, roles)) throw Error('Invalid checkpoint');
@@ -90,14 +56,7 @@ function validateBreakdown(run, limits) {
       || (run.phase === 'verify' && (!r || r !== i))) throw Error('Invalid checkpoint');
 }
 
-function save(file, state) {
-  const temp = file + '.' + randomUUID();
-  writeFileSync(temp, JSON.stringify(state) + '\n', { mode: 0o600, flag: 'wx' });
-  renameSync(temp, file);
-}
-
-function loadRun(file, binding, limits) {
-  const run = read(file);
+function loadRun(run, { binding, limits, snapshot, budget }) {
   const phases = ['uncertain', 'planning', 'review', 'Implementer', 'Reviewer', 'budget', 'blocked', 'planning-blocked', 'verify'];
   if (!phases.includes(run?.phase) || !count(run.repairs) || run.repairs > limits.repairs
       || (run.planningRepairs !== undefined && (!count(run.planningRepairs) || run.planningRepairs > 2))
@@ -108,6 +67,12 @@ function loadRun(file, binding, limits) {
   if (run.byRole !== undefined) validateBreakdown(run, limits);
   else if (limits.roles || limits.reviewerReserve) throw Error('Invalid legacy checkpoint');
   if (run.binding !== binding) throw Error('Binding changed');
+  if (snapshot) {
+    validateCharges(run, snapshot);
+    if (!isDeepStrictEqual(run.taskBudget.originalLimits, budget.originalLimits)) throw Error('Binding changed');
+  } else if (run.taskBudget !== undefined || run.timeMs !== undefined) {
+    throw Error('Invalid checkpoint');
+  }
   if (run.phase === 'uncertain') {
     if (!['Architect', 'Implementer', 'Reviewer'].includes(run.reserved)) throw Error('Invalid checkpoint');
     return run;
@@ -140,30 +105,6 @@ function dispatch(cwd, adapter, request, timeout) {
 
 function result(phase, run, next) {
   return { phase, usage: run?.usage ?? null, byRole: run?.byRole ?? null, next };
-}
-
-function allowance(limits, run, role) {
-  const remaining = { repairs: limits.repairs - run.repairs };
-  for (const key of meters) {
-    let balance = Infinity;
-    if (limits[key] !== undefined) {
-      if (run.usage[key] === null) return null;
-      balance = limits[key] - run.usage[key];
-      const reserved = limits.reviewerReserve?.[key];
-      if (role !== 'Reviewer' && reserved) {
-        balance -= Math.max(0, reserved - run.byRole.Reviewer[key]);
-      }
-    }
-    const cap = limits.roles?.[role]?.[key];
-    if (cap !== undefined) {
-      const used = run.byRole[role][key];
-      if (used === null) return null;
-      balance = Math.min(balance, cap - used);
-    }
-    if (balance <= 0) return null;
-    if (balance !== Infinity) remaining[key] = balance;
-  }
-  return remaining;
 }
 
 function account(usage, reply, overflow) {
@@ -240,7 +181,7 @@ function handoff(run, name, tier, prefix = SCRIPT_PREFIX) {
 
 function conduct(argv, {
   cwd = root, timeout = 300000, start = workflow, checkPlan = checkTier1, commandPrefix = SCRIPT_PREFIX, journal = null,
-  providers = false,
+  providers = false, now = () => performance.now(),
 } = {}) {
   const [command, name, adapter, config] = argv;
   if (argv.length !== 4 || command !== 'run' || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name)
@@ -250,30 +191,58 @@ function conduct(argv, {
   const dir = join(cwd, '.agents/factory');
   const intakeFile = join(dir, 'workflows', name + '.json');
   const file = join(dir, 'agents', name + '.json');
-  const { identity, tier, phase } = read(intakeFile);
-  if (!['Standard', 'Strict'].includes(tier) || !text(identity, 65536)) throw Error('Invalid intake');
-  const limits = limitsFrom(config);
-  note(() => journal?.start(limits, providers ? 'adapter' : executorLabel(adapter)));
+  const checkpoint = () => existsSync(file) ? readFileSync(file, 'utf8') : undefined;
+  let previous = checkpoint();
+  const saved = previous === undefined ? undefined : JSON.parse(previous);
   // Bind the report format so stripping a new breakdown cannot imitate a legacy run.
-  const legacy = existsSync(file) && read(file)?.byRole === undefined;
-  const fingerprint = map => {
+  const legacy = saved !== undefined && saved?.byRole === undefined;
+  function inspect() {
     const intake = read(intakeFile);
-    const source = providers ? ['providers-v1', map.binding] : [adapter, hash(readFileSync(adapter))];
-    const parts = [name, intake.identity, intake.tier, ...source, limitsFrom(config)];
+    const { identity, tier } = intake;
+    if (!['Standard', 'Strict'].includes(tier) || !text(identity, 65536)) throw Error('Invalid intake');
+    const snapshot = checkBudget(intake);
+    const originalLimits = normalizeLimits(read(config));
+    const map = providers ? loadProviders(adapter) : null;
+    const source = map ? ['providers-v1', map.binding] : [adapter, hash(readFileSync(adapter))];
+    let budget;
+    if (snapshot) {
+      const executors = Object.fromEntries(roles.map(role => [role, map ? map.routes[role].provider : executorLabel(adapter)]));
+      if (!isDeepStrictEqual(executors, snapshot.inputs.config.profile.executors)) throw Error('Executor mismatch');
+      budget = { snapshotHash: snapshot.hash, executors, originalLimits, effectiveLimits: effectiveLimits(originalLimits, snapshot) };
+    }
+    const parts = [name, identity, tier, ...source, budget ?? originalLimits];
     if (!legacy) parts.push('byRole');
-    return hash(JSON.stringify(parts));
-  };
-  const map = providers ? loadProviders(adapter) : null;
-  const binding = fingerprint(map);
-  const state = existsSync(file) ? loadRun(file, binding, limits) : null;
+    return {
+      intake, snapshot, map, budget,
+      limits: budget?.effectiveLimits ?? originalLimits, binding: hash(JSON.stringify(parts)),
+    };
+  }
+  const context = inspect();
+  const { intake: { identity, tier, phase }, snapshot, map, budget, limits, binding } = context;
+  const timeLimit = snapshot?.calculation.limits.timeMs;
+  const beginJournal = () => journal?.start(limits, providers ? 'adapter' : executorLabel(adapter));
+  if (!budget) note(beginJournal);
+  const state = saved === undefined ? null : loadRun(saved, context);
   if (state && (state.providers === true) !== providers) throw Error('Provider mode changed');
   if (!state && phase !== 'proposal') throw Error('Expected proposal intake');
+  if (budget) note(beginJournal);
   const run = state ?? {
     ...(providers && { providers: true }),
+    ...(budget && { taskBudget: { ...budget, charges: [] }, timeMs: 0 }),
     byRole: Object.fromEntries(roles.map(role => [role, { attempts: 0, tokens: 0, costMicros: 0 }])),
     binding, phase: 'Architect', usage: { tokens: 0, costMicros: 0 }, previous: null, repairs: 0, planningRepairs: 0,
   };
   mkdirSync(join(dir, 'agents'), { recursive: true, mode: 0o700 });
+
+  function save() {
+    // A gate or adapter may have changed the checkpoint since we validated it.
+    if (budget && checkpoint() !== previous) throw Error('Checkpoint changed');
+    const temp = file + '.' + randomUUID();
+    const body = JSON.stringify(run) + '\n';
+    writeFileSync(temp, body, { mode: 0o600, flag: 'wx' });
+    renameSync(temp, file);
+    previous = body;
+  }
 
   let feedback;
   while (['Architect', 'planning', 'review', 'Implementer', 'Reviewer'].includes(run.phase)) {
@@ -281,7 +250,7 @@ function conduct(argv, {
       // A pending plan repair becomes a checkpoint that can continue, not an uncertain reservation.
       if (feedback) {
         run.phase = 'planning';
-        save(file, run);
+        save();
       }
       return result('held', run, 'Lift the operator hold with ' + commandPrefix + 'resume ' + name);
     }
@@ -291,17 +260,17 @@ function conduct(argv, {
       if (!feedback) {
         run.previous = feedback === '' ? 'Planning check passed after an operator hold' : 'Planning check failed';
         run.phase = feedback === '' ? 'review' : 'planning-blocked';
-        save(file, run);
+        save();
         break;
       }
       run.phase = 'Architect';
     }
     const role = run.phase === 'review' ? 'Implementer' : run.phase;
     const remaining = allowance(limits, run, role);
-    if (!remaining) {
+    if (!remaining || (budget && (run.timeMs === null || run.timeMs >= timeLimit))) {
       run.phase = 'budget';
       run.previous ??= 'Budget stop';
-      save(file, run);
+      save();
       break;
     }
     if (role !== 'Architect') {
@@ -320,14 +289,14 @@ function conduct(argv, {
       }
       run.plan = { digest: plan.digest, startedAt: plan.startedAt };
     }
-    if (fingerprint(providers ? loadProviders(adapter) : null) !== binding) throw Error('Binding changed');
+    if (inspect().binding !== binding) throw Error('Binding changed');
     // Only a durable, validated reply can clear this reservation.
     if (feedback) run.planningRepairs++;
     run.phase = 'uncertain';
     run.reserved = role;
     const row = run.byRole?.[role];
     if (row && !count(++row.attempts)) throw Error('Attempt overflow');
-    save(file, run);
+    save();
     const route = map?.routes[role];
     note(() => journal?.callOpen(role, run.phase, route?.provider));
     let recorded = false;
@@ -336,12 +305,21 @@ function conduct(argv, {
         name, identity, tier, role, changeDir: join(cwd, 'openspec/changes', name),
         previous: feedback ?? run.previous, remaining,
       };
+      const started = budget && now();
       const reply = providers ? dispatchProvider(route, request, { cwd, timeout }) : dispatch(cwd, adapter, request, timeout);
+      if (budget) {
+        const elapsed = now() - started;
+        const timeMs = Math.ceil(elapsed);
+        if (elapsed < 0 || !count(timeMs)) throw Error('Invalid dispatch time');
+        const total = run.timeMs + timeMs;
+        run.timeMs = count(total) ? total : null;
+        run.taskBudget.charges.push({ role, tokens: reply.tokens, costMicros: reply.costMicros, timeMs });
+      }
       if (providers) reply.agent = hash(reply.agent.trim());
       const overflow = new Set();
       run.usage = account(run.usage, reply, overflow);
       if (row) Object.assign(row, account(row, reply, overflow));
-      save(file, run);
+      save();
       note(() => journal?.callClosed({ total: reply.tokens, in: reply.inputTokens ?? null, out: reply.outputTokens ?? null }));
       recorded = true;
       if (role === 'Architect') {
@@ -352,7 +330,9 @@ function conduct(argv, {
           note(() => journal?.checkClosed());
         }
       }
-      if (meters.some(k => remaining[k] !== undefined && (reply[k] === null || reply[k] > remaining[k]))) {
+      if ((budget && (run.timeMs === null || run.timeMs > timeLimit))
+          || (budget && role === 'Reviewer' && reply.verdict === 'REQUEST CHANGES' && !remaining.repairs)
+          || meters.some(k => remaining[k] !== undefined && (reply[k] === null || reply[k] > remaining[k]))) {
         run.phase = 'budget';
         run.previous = 'Budget stop';
       } else if (overflow.size) {
@@ -373,10 +353,10 @@ function conduct(argv, {
         run.phase = advance(run, role, reply, limits);
       }
       delete run.reserved;
-      save(file, run);
+      save();
     } catch (error) {
       if (!recorded) note(() => journal?.callUnknown());
-      const saved = loadRun(file, binding, limits);
+      const saved = loadRun(read(file), context);
       if (providers && saved.phase === 'uncertain') {
         const reason = error.code === 'PROVIDER_LAUNCH' ? 'launch failed' : 'response could not be accepted';
         return result('uncertain', saved, role + ' provider ' + reason + '. Inspect the role and OpenSpec files manually without replay.');

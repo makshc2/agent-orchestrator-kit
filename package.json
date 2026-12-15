@@ -38,6 +38,7 @@
     "scripts/factory.mjs",
     "scripts/factory-workflow.mjs",
     "scripts/factory-triage.mjs",
+    "scripts/factory-task-budget.mjs",
     "scripts/factory-status.mjs",
     "scripts/factory-agents.mjs",
     "scripts/factory-providers.mjs",
@@ -49,6 +50,7 @@
     "README.md",
     "docs/agent-hooks.md",
     "docs/factory-provider-routing.md",
+    "docs/factory-task-budget.md",
     "CHANGELOG.md",
     "LICENSE"
   ],

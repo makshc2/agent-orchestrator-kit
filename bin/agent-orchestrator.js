@@ -5570,19 +5570,19 @@ factoryCommand.command('resume <name>').allowExcessArguments(false)
 evidenceOptions(factoryCommand.command('report <name>').allowExcessArguments(false)
   .description('Read PR evidence without running checks or changing state'))
   .action((name, opts) => printEvidence({ ...opts, change: name }));
-function liveFor(name, agents) {
+function liveFor(name, { agents, taskBudget }) {
   let call = 'unknown';
   try {
     call = callInfo(process.cwd(), name).state;
   } catch {
     call = 'unknown';
   }
-  return liveView({ live: readLive(process.cwd(), name), run: agents, call, now: Date.now(), name });
+  return liveView({ live: readLive(process.cwd(), name), run: agents, call, now: Date.now(), name, taskBudget });
 }
 
 function liveSignature(data) {
   const { call, check, budget } = data;
-  return JSON.stringify([data.state, data.running, call && [call.role, call.action, call.tokens], check !== null && check !== undefined,
+  return JSON.stringify([data.state, data.running, data.taskBudget, call && [call.role, call.action, call.tokens], check !== null && check !== undefined,
     budget && [budget.tokens.remaining, budget.tokens.state, budget.costMicros.remaining, budget.costMicros.state, budget.repairs.remaining]]);
 }
 
@@ -5597,7 +5597,7 @@ factoryCommand.command('status <name>').allowExcessArguments(false)
       console.log(opts.json ? JSON.stringify(report) : report.operator.line);
       return;
     }
-    const view = liveFor(name, report.agents);
+    const view = liveFor(name, report);
     if (opts.json) console.log(JSON.stringify({ ...report, live: view.data }));
     else console.log([report.operator.line, ...view.lines].join('\n'));
   });
@@ -5619,7 +5619,7 @@ factoryCommand.command('watch <name>').allowExcessArguments(false)
       const status = operatorFor(process.cwd(), name, { prefix: FACTORY_PREFIX });
       if (status.line !== last) console.log(last = status.line);
       if (opts.live) {
-        const view = liveFor(name, statusReport(process.cwd(), name, { prefix: FACTORY_PREFIX }).agents);
+        const view = liveFor(name, statusReport(process.cwd(), name, { prefix: FACTORY_PREFIX }));
         const signature = liveSignature(view.data);
         if (signature !== lastLive) {
           lastLive = signature;

@@ -276,7 +276,25 @@ function budgetText(label, meter, pending) {
   return label + ': ' + meter.state;
 }
 
-export function liveView({ live, run = null, call, now, name }) {
+export function liveView({ live, run = null, call, now, name, taskBudget }) {
+  const view = callView({ live, run, call, now, name, taskBudget });
+  if (!taskBudget) return view;
+  view.data.taskBudget = taskBudget;
+  const head = 'Live ' + name + ': task budget ';
+  if (taskBudget.state === 'unavailable') {
+    view.lines.push(head + 'unavailable');
+    return view;
+  }
+  const parts = ['tokens', 'timeMs', 'repairs', 'verify'].map(key => {
+    const { cap, used, remaining } = taskBudget[key];
+    return key + ': ' + (used ?? 'unknown') + '/' + cap + ' used, ' + (remaining ?? 'unknown') + ' left';
+  });
+  const state = taskBudget.state === 'pending' ? 'pending (before this call)' : taskBudget.state;
+  view.lines.push(head + state + ' | ' + parts.join(' | '));
+  return view;
+}
+
+function callView({ live, run, call, now, name, taskBudget }) {
   const head = 'Live ' + name + ': ';
   if (live?.state === 'absent') return { lines: [head + 'monitoring: no data'], data: { state: 'absent' } };
   if (live?.state !== 'ok') return { lines: [head + 'monitoring: unknown (journal unreadable)'], data: { state: 'unreadable' } };
@@ -287,7 +305,8 @@ export function liveView({ live, run = null, call, now, name }) {
   const checkOpen = journal.check !== null && journal.check.endedAt === null;
   const running = callOpen || checkOpen ? (proven ? true : 'unknown') : false;
   const role = entry?.role ?? null;
-  const budget = budgetView(journal.limits, run, role);
+  const limits = taskBudget && run?.limits ? run.limits : journal.limits;
+  const budget = budgetView(limits, taskBudget?.state === 'unknown' ? null : run, role);
   const lines = [];
   let callData = null;
   if (entry === null) {

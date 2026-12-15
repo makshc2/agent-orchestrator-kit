@@ -162,6 +162,49 @@ test('offline packed Factory operates in a separate consumer without kit sources
   assert.match(routed.operator.operatorAction, /factory run routed --providers PROVIDERS\.json --limits LIMITS\.json/);
   assert.doesNotMatch(JSON.stringify(routed), /PRIVATE|direct\.mjs/);
   assert.equal(readFileSync(join(dir, 'provider-calls'), 'utf8'), 'routed/Architect');
+
+  // A real installed command and a local adapter exercise both sides of one reservation.
+  const base = { tokens: 100, timeMs: 60000, repairs: 2, verify: 1 };
+  const executors = { Architect: 'adapter', Implementer: 'adapter', Reviewer: 'adapter' };
+  ticket({ taskBudget: { profile: { executors, Standard: base, Strict: base }, global: base } });
+  assert.ok(existsSync(join(kit, 'docs/factory-task-budget.md')));
+  cpSync(join(cwd, change), join(cwd, 'openspec/changes/capped'), { recursive: true });
+  const preview = result(['triage', 'capped', 'request.json']);
+  assert.equal(preview.saved, false);
+  assert.deepEqual(preview.taskBudget.limits, base);
+  assert.deepEqual(result(['intake', 'capped', 'request.json']).taskBudget, preview.taskBudget);
+  assert.equal(result(['status', 'capped', '--json']).taskBudget.state, 'provisional');
+  put('../cap.json', '{"tokens":80,"repairs":1,"reviewerReserve":{"tokens":30}}');
+  put('../capped.mjs', `
+    import fs from 'node:fs';
+    import { spawnSync } from 'node:child_process';
+    const { remaining, name } = JSON.parse(fs.readFileSync(0));
+    fs.appendFileSync('../budget-calls', JSON.stringify(remaining));
+    for (const [action, ...flags] of [['status','--json'], ['watch','--interval','0.02','--timeout','0.01']]) {
+      const cli = spawnSync(process.execPath, [${JSON.stringify(entry)}, 'factory', action, name, '--live', ...flags],
+        { encoding: 'utf8', timeout: 5000 });
+      fs.writeFileSync('../during-' + action, cli.stdout);
+    }
+    console.log(JSON.stringify({ agent: 'PRIVATE', summary: 'PRIVATE', tokens: 55, costMicros: null }));
+  `);
+  const capped = ['run', 'capped', '--limits', '../cap.json', '--adapter', '../capped.mjs'];
+  assert.equal(result(capped, 1).phase, 'budget');
+  const during = JSON.parse(readFileSync(join(dir, 'during-status')));
+  assert.equal(during.live.budget.tokens.remaining, 50);
+  if (existsSync('/proc/self/stat')) {
+    assert.equal(during.taskBudget.state, 'pending');
+    assert.match(readFileSync(join(dir, 'during-watch'), 'utf8'), /task budget pending/);
+  }
+  assert.doesNotMatch(JSON.stringify(during), /PRIVATE|charges|snapshotHash/);
+  const stopped = result(['status', 'capped', '--json', '--live']);
+  assert.deepEqual(stopped.taskBudget.tokens, { cap: 80, used: 55, remaining: 25 });
+  assert.equal(stopped.live.budget.tokens.remaining, 0);
+  assert.equal(stopped.taskBudget.verify.remaining, 1);
+  assert.equal(stopped.taskBudget.repairs.remaining, 1);
+  assert.ok(stopped.taskBudget.timeMs.used > 0);
+  assert.match(factory(['status', 'capped', '--live']), /task budget recorded/);
+  assert.equal(result(capped, 1).phase, 'budget');
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'budget-calls'))), { tokens: 50, repairs: 1 });
   assert.ok(!existsSync(join(cwd, 'decoy')));
   assert.deepEqual(snapshot(), before);
 });

@@ -201,6 +201,8 @@ Keep private records under `.agents/factory/` with the local hook store. The wor
 
 Read-only reporting also works before intake for an active change. Use `npx agent-orchestrator-kit factory report NAME --json` for JSON or add `--input ../review.json` for reviewer-authored links and findings in the [hooks report format](docs/agent-hooks.md). Relative paths resolve from the invocation directory.
 
+**Automatic task budgets.** For Standard or Strict, add [a task budget profile](docs/factory-task-budget.md) to the ticket. Preview the calculation with `factory triage` before intake freezes the limits. Calls can overshoot their remaining allowance.
+
 **Per-role providers.** After Standard or Strict intake, use `factory run NAME --providers FILE.json --limits LIMITS.json` to choose a separate executor for Architect, Implementer and Reviewer. Supply exactly one of `--providers` and `--adapter`. See [provider routing](docs/factory-provider-routing.md) for the map, permissions, Grok options and how to recover when usage is unknown.
 
 ### Live call monitoring

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
+import { checkBudget, validateCharges } from './factory-task-budget.mjs';
 
 export const INSTALLED_PREFIX = 'npx agent-orchestrator-kit factory ';
 export const SCRIPT_PREFIX = 'node scripts/factory-workflow.mjs ';
@@ -384,6 +385,30 @@ export const usageLine = () => renderOperator('(command not run)', NOT_RUN.usage
 const pick = (value, keys) => record(value)
   ? Object.fromEntries(keys.filter(key => value[key] !== undefined).map(key => [key, value[key]])) : value;
 
+function meter(cap, used) {
+  return { cap, used, remaining: used === null ? null : Math.max(0, cap - used) };
+}
+
+// Keep the input profile, historical evidence and individual charges in the private store.
+function taskBudgetStatus({ workflow, agents, call }, running) {
+  const snapshot = checkBudget(workflow);
+  if (!snapshot || !Object.hasOwn(WORKFLOW_PHASES, workflow.phase)
+      || (agents && !Object.hasOwn(AGENT_PHASES, agents.phase))) throw Error('Unknown budget state');
+  const limits = snapshot.calculation.limits;
+  const effective = agents ? validateCharges(agents, snapshot) : limits;
+  const outstanding = agents?.phase === 'uncertain' && agents.taskBudget.charges.length
+    < AGENT_ROLES.reduce((sum, role) => sum + agents.byRole[role].attempts, 0);
+  const pending = outstanding && call === 'alive' && running?.command === 'run';
+  const state = !agents ? 'provisional' : pending ? 'pending' : outstanding ? 'unknown' : 'recorded';
+  return {
+    state,
+    tokens: meter(effective.tokens, state === 'unknown' ? null : agents ? agents.usage.tokens : 0),
+    timeMs: meter(limits.timeMs, state === 'unknown' ? null : agents ? agents.timeMs : 0),
+    repairs: meter(effective.repairs, agents ? agents.repairs : 0),
+    verify: meter(limits.verify, workflow.attempts),
+  };
+}
+
 // Never throws for a valid name: state that cannot be inspected is reported as unreadable.
 export function statusReport(cwd, name, options = {}) {
   let found;
@@ -393,11 +418,22 @@ export function statusReport(cwd, name, options = {}) {
     found = { workflow: 'unreadable', agents: null, hold: null };
   }
   const { workflow, agents, hold } = found;
-  return {
+  const report = {
     name, workflow: pick(workflow, ['tier', 'phase', 'attempts', 'budget']),
     agents: pick(agents, ['phase', 'reserved', 'repairs', 'planningRepairs', 'usage', 'byRole']),
     hold, operator: operatorFor(cwd, name, options),
   };
+  if (workflow?.taskBudget !== undefined || agents?.taskBudget !== undefined) {
+    try {
+      const mark = found.call === 'alive' ? load(store(cwd, 'running', name)) : null;
+      report.taskBudget = taskBudgetStatus(found, mark);
+      if (agents) report.agents.limits = agents.taskBudget.effectiveLimits;
+    } catch {
+      report.workflow = report.agents = null;
+      report.taskBudget = { state: 'unavailable' };
+    }
+  }
+  return report;
 }
 
 export function holdFactory(cwd, name, kind, options = {}) {

@@ -1,0 +1,551 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { runAgents } from '../scripts/factory-agents.mjs';
+import { liveView, readLive } from '../scripts/factory-live.mjs';
+import { statusReport } from '../scripts/factory-status.mjs';
+import { workflow } from '../scripts/factory-workflow.mjs';
+
+const read = path => JSON.parse(readFileSync(path));
+function put(path, data) {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify(data));
+}
+const vector = (tokens, timeMs, repairs, verify) => ({ tokens, timeMs, repairs, verify });
+const labels = provider => ({ Architect: provider, Implementer: provider, Reviewer: provider });
+const base = vector(80, 500, 1, 2);
+const strict = vector(120, 600, 2, 4);
+const empty = { accepted: 0, missing: 0, unreliable: 0, invalid: 0, duplicate: 0, maximum: null };
+const checks = [{ status: 'PASS', scope: 'full' }];
+const config = (executors = labels('adapter'), Standard = base) => ({
+  profile: { executors, Standard, Strict: strict }, global: vector(200, 700, 3, 5),
+});
+
+function project(t) {
+  const cwd = mkdtempSync(join(tmpdir(), 'PRIVATE-budget-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const paths = (name = 'demo') => ({
+    state: join(cwd, '.agents/factory/workflows', name + '.json'),
+    agents: join(cwd, '.agents/factory/agents', name + '.json'),
+    record: join(cwd, '.agents/factory', name + '.json'),
+    tasks: join(cwd, 'openspec/changes', name, 'tasks.md'),
+  });
+  const files = paths();
+  const input = join(cwd, 'ticket.json');
+  function assess(action, taskBudget, patch = {}, name = 'demo') {
+    put(input, { ticket: 'PRIVATE', files: 1, quick: false, local: true, knownCheck: true, highRisk: false, taskBudget, ...patch });
+    return workflow([action, name, input], { cwd });
+  }
+  const preview = (budget, patch) => assess('triage', budget, patch).taskBudget;
+  const record = { digest: 'approved', startedAt: 1, attempts: 0, checks, planDrift: false, passed: false };
+  function execute([action]) {
+    if (action === 'verify') {
+      assert.equal(read(files.state).reservation, record.attempts);
+      record.attempts++;
+    }
+    put(files.record, record);
+    return record;
+  }
+  function tasks(done = false) {
+    mkdirSync(dirname(files.tasks), { recursive: true });
+    writeFileSync(files.tasks, done ? '- [x] done' : '- [ ] pending');
+  }
+  const invoke = (...args) => workflow([args[0], 'demo', ...args.slice(1)], { cwd, execute, report: () => record.checks });
+  return { cwd, paths, ...files, assess, preview, invoke, tasks, evidence: record, status: () => statusReport(cwd, 'demo') };
+}
+
+test('effective tier chooses the base, preview is read-only and no manual default limits verify', t => {
+  const f = project(t);
+  const budget = config();
+  assert.deepEqual(f.preview(budget), {
+    base, history: empty, ceilings: budget.global, recommended: base, override: {}, limits: base,
+  });
+  const preview = f.preview(budget, { tier: 'Strict' });
+  assert.deepEqual(preview.limits, strict);
+  assert.ok(!existsSync(join(f.cwd, '.agents')));
+  const intake = f.assess('intake', budget, { tier: 'Strict' });
+  assert.deepEqual(intake.taskBudget, preview);
+  assert.equal(intake.budget, 4);
+  const { hash, ...snapshot } = read(f.state).taskBudget;
+  assert.match(hash, /^[a-f0-9]{64}$/);
+  assert.deepEqual(snapshot, { version: 1, inputs: { tier: 'Strict', config: budget, budget: null }, calculation: preview });
+});
+
+test('closed profile and overrides are checked before either command writes state', t => {
+  const f = project(t);
+  const { profile, global } = config();
+  for (const patch of [
+    { extra: true }, { profile: { ...profile, Strict: undefined } }, { profile: { ...profile, extra: {} } },
+    { profile: { ...profile, Standard: { ...base, timeMs: 0.5 } } },
+    { profile: { ...profile, executors: { ...labels('adapter'), Reviewer: 'codex' } } },
+    { profile: { ...profile, executors: { ...labels('codex'), Architect: undefined } } },
+    { profile: { ...profile, executors: labels('PRIVATE') } },
+    { global: { ...global, verify: 0 } }, { global: { ...global, repairs: -1 } },
+    { global: { ...global, tokens: 2 ** 53 } }, { global: { ...global, extra: 1 } },
+    { override: {} }, { override: { extra: 1 } }, { override: { tokens: 101 } }, { override: { verify: 4 } },
+  ]) {
+    const budget = { profile, global: { ...global, tokens: 100 }, ...patch };
+    for (const action of ['triage', 'intake']) assert.throws(() => f.assess(action, budget, { budget: 3 }), /taskBudget/);
+  }
+  for (const action of ['triage', 'intake']) assert.throws(() => f.assess(action, config(), { quick: true }), /Standard/);
+  assert.ok(!existsSync(join(f.cwd, '.agents')));
+  assert.equal(f.assess('intake').taskBudget, undefined);
+  const manual = read(f.state);
+  assert.equal(manual.budget, 2);
+  assert.throws(() => f.assess('intake', config()), /budget/);
+  assert.deepEqual(read(f.state), manual);
+});
+
+test('a refreshed or escalated intake keeps the original calculation and spent attempts', t => {
+  const f = project(t);
+  const budget = config();
+  f.assess('intake', budget, { budget: 5 });
+  f.tasks();
+  f.invoke('start');
+  assert.equal(f.invoke('verify').phase, 'failed');
+  const initial = read(f.state);
+  history(f);
+  assert.equal(f.assess('intake', budget, { budget: 5, files: 2 }).triage.revision, 2);
+  assert.deepEqual(read(f.state).taskBudget, initial.taskBudget);
+  assert.equal(f.assess('intake', undefined, { highRisk: true }).tier, 'Strict');
+  const raised = read(f.state);
+  assert.deepEqual(raised.taskBudget, initial.taskBudget);
+  assert.equal(raised.attempts, 1);
+  assert.equal(raised.run, undefined);
+  assert.throws(() => f.invoke('verify', '--reviewed'), /start/);
+  assert.throws(() => f.assess('intake', { ...budget, override: { tokens: 70 } }), /budget/);
+  assert.throws(() => f.assess('intake', budget, { budget: 2 }), /budget/);
+  assert.deepEqual(read(f.state), raised);
+});
+
+test('Strict consumes the single reviewed attempt once and requires fresh full evidence', t => {
+  for (const passed of [false, true]) {
+    const f = project(t);
+    f.assess('intake', { ...config(), override: { verify: 1 } }, { tier: 'Strict' });
+    f.tasks();
+    f.invoke('start');
+    assert.throws(() => f.invoke('verify'), /reviewed/);
+    assert.equal(read(f.state).attempts, 0);
+    f.evidence.passed = passed;
+    assert.equal(f.invoke('verify', '--reviewed').phase, passed ? 'verified' : 'failed');
+    f.tasks(true);
+    assert.equal(f.invoke('resume').phase, passed ? 'human-pr' : 'exhausted');
+    assert.equal(f.invoke('verify', '--reviewed').phase, passed ? 'human-pr' : 'exhausted');
+    assert.equal(f.evidence.attempts, 1);
+    assert.deepEqual(f.status().taskBudget.verify, { cap: 1, used: 1, remaining: 0 });
+    if (passed) {
+      f.evidence.checks = [];
+      assert.equal(f.invoke('resume').phase, 'exhausted');
+    }
+  }
+});
+
+// Create a sealed workflow through intake. Vary one historical proof at a time, without spawning roles.
+const previous = 'private-history';
+function history(f, {
+  executors = labels('adapter'), cap = vector(100, 30, 1, 4), limits = { tokens: 100, repairs: 1 },
+  tokens = 30, timeMs = 10, repairs = 0, attempts = 1,
+} = {}) {
+  const files = f.paths(previous);
+  f.assess('intake', config(executors, cap), {}, previous);
+  const plan = { digest: 'previous', startedAt: 11 };
+  const state = { ...read(files.state), phase: 'human-pr', run: plan, attempts, success: attempts };
+  const record = { ...plan, attempts, checks, planDrift: false, passed: true };
+  const roles = ['Architect', ...Array(repairs + 1).fill(['Implementer', 'Reviewer']).flat()];
+  const charges = roles.map(role => ({ role, tokens, costMicros: null, timeMs }));
+  const byRole = {};
+  for (const role of roles) {
+    const count = role === 'Architect' ? 1 : repairs + 1;
+    byRole[role] = { attempts: count, tokens: tokens * count, costMicros: null };
+  }
+  const agents = {
+    phase: 'verify', plan, usage: { tokens: tokens * roles.length, costMicros: null }, byRole,
+    timeMs: timeMs * roles.length, repairs, planningRepairs: 0,
+    taskBudget: { snapshotHash: state.taskBudget.hash, executors, originalLimits: limits, effectiveLimits: limits, charges },
+  };
+  function save(rows, target = files) {
+    for (const [key, value] of Object.entries(rows)) put(target[key], value);
+  }
+  const rows = { state, agents, record };
+  save(rows);
+  return { files, rows, save };
+}
+
+test('each maximum is clipped to both ceilings before the partial override', t => {
+  const f = project(t);
+  const cap = vector(120, 400, 3, 4);
+  const { files } = history(f, { cap, limits: { tokens: 120, repairs: 3 }, tokens: 10, timeMs: 40, repairs: 3, attempts: 4 });
+  const run = read(files.agents);
+  run.taskBudget.charges[0].tokens += 30;
+  run.byRole.Architect.tokens += 30;
+  run.usage.tokens += 30;
+  run.taskBudget.charges[0].timeMs += 40;
+  run.timeMs += 40;
+  put(files.agents, run);
+  const override = { tokens: 90, repairs: 0 };
+  const budget = { ...config(), global: vector(100, 700, 3, 5), override };
+  const preview = f.preview(budget, { budget: 3 });
+  assert.deepEqual(preview, {
+    base, history: { ...empty, accepted: 1, missing: 1, maximum: cap },
+    ceilings: vector(100, 700, 3, 3), recommended: vector(100, 500, 3, 3), override, limits: vector(90, 500, 0, 3),
+  });
+  assert.deepEqual(f.assess('intake', budget, { budget: 3 }).taskBudget, preview);
+});
+
+test('history requires one complete unreserved run, matching snapshot, route and full PASS', t => {
+  const f = project(t);
+  const { rows, save } = history(f);
+  const sample = () => f.preview(config()).history;
+  assert.equal(sample().accepted, 1);
+  assert.equal(f.preview(config(labels('codex'))).history.accepted, 0);
+  assert.equal(f.preview(config(), { tier: 'Strict' }).history.accepted, 0);
+  for (const change of [
+    w => w.phase = 'verified', w => w.reservation = 0, w => w.run = { ...w.run, startedAt: 12 },
+    w => w.tier = 'Strict', w => w.budget++, w => w.success++, w => w.attempts = 5,
+    w => w.taskBudget.inputs.config.profile.Strict.tokens++, w => w.taskBudget.calculation.limits.tokens++,
+    (w, a) => a.plan = { ...a.plan, digest: 'other' }, (w, a) => a.phase = 'blocked', (w, a) => a.reserved = 'Reviewer',
+    (w, a) => a.taskBudget.snapshotHash = '0'.repeat(64), (w, a) => a.taskBudget.executors.Reviewer = 'claude',
+    (w, a) => a.taskBudget.effectiveLimits = { tokens: 101, repairs: 1 },
+    (w, a) => a.byRole.Reviewer.attempts++, (w, a) => a.byRole.Implementer.tokens++, (w, a) => a.usage.tokens--,
+    (w, a) => delete a.timeMs, (w, a) => a.timeMs++, (w, a) => a.taskBudget.charges.reverse(),
+    (w, a) => a.taskBudget.charges[1].timeMs = 2 ** 53,
+    (w, a, r) => r.passed = false, (w, a, r) => r.planDrift = true,
+    (w, a, r) => r.checks = [{ scope: 'narrowed', status: 'PASS' }],
+    (w, a, r) => r.checks = [...checks, { scope: 'narrowed', status: 'FAIL' }],
+  ]) {
+    const copy = structuredClone(rows);
+    change(copy.state, copy.agents, copy.record);
+    save(copy);
+    assert.deepEqual(sample(), { ...empty, invalid: 1 }, String(change));
+  }
+  save(rows);
+  save(rows, f.paths('other'));
+  assert.deepEqual(sample(), { ...empty, duplicate: 2 });
+});
+
+test('neither a linked file nor a linked parent directory proves historical consumption', t => {
+  for (const directory of [true, false]) {
+    const f = project(t);
+    const { files } = history(f);
+    const path = directory ? dirname(files.agents) : files.record;
+    const target = join(f.cwd, 'PRIVATE-target');
+    renameSync(path, target);
+    symlinkSync(target, path);
+    assert.equal(f.preview(config()).history.accepted, 0);
+  }
+});
+
+test('consistent sums cannot justify an impossible sequence of calls', t => {
+  for (const options of [
+    { tokens: 40 }, { timeMs: 11 }, { tokens: 10, timeMs: 1, repairs: 2 },
+    ...[{ roles: { Reviewer: { tokens: 29 } } }, { reviewerReserve: { tokens: 41 } },
+      { costMicros: 10 }, { roles: { Architect: { costMicros: 1 } } },
+    ].map(extra => ({ limits: { repairs: 1, tokens: 100, ...extra } })),
+  ]) {
+    const f = project(t);
+    history(f, options);
+    assert.deepEqual(f.preview(config()).history, { ...empty, invalid: 1 }, JSON.stringify(options));
+  }
+});
+
+const codex = labels('codex');
+const id = 'PRIVATE-thread';
+const sessionId = 'PRIVATE-session';
+const archive = 'archive/2026-01-02-';
+const metrics = (f, name = previous) => join(f.cwd, 'openspec/changes', name, 'metrics.json');
+function ledger() {
+  const points = [id, 'PRIVATE-child', 'PRIVATE-other'].map(id => ({ id, sessionId, totalTokens: 30 }));
+  const sessions = [[id, 'PRIVATE-child'], ['PRIVATE-other']].map(sourceIds => ({
+    sourceIds, platform: 'codex', spendSource: 'adapter', endedAt: '2026-01-01T09:00:00Z',
+    byModel: [{ platform: 'codex', model: 'PRIVATE-model' }], totalTokens: 30 * sourceIds.length,
+    sourceSessions: Object.fromEntries(sourceIds.map(key => [key, sessionId])),
+    sourceTotals: Object.fromEntries(sourceIds.map(key => [key, 30])),
+  }));
+  return { change: previous, version: 2, sessions, codexProgress: points, spend: { totalTokens: 90 } };
+}
+
+function unreliable(f, executors = codex, reason = '') {
+  const preview = f.preview(config(executors));
+  assert.deepEqual(preview.history, { ...empty, unreliable: 1 }, reason);
+  assert.deepEqual(preview.limits, base);
+  assert.doesNotMatch(JSON.stringify(preview), /private|metrics\.json/i);
+}
+
+test('active and archived ledgers only confirm usage, never increase it or change on disk', t => {
+  const f = project(t);
+  history(f, { executors: codex });
+  const file = metrics(f);
+  const archived = metrics(f, archive + previous);
+  const sample = () => f.preview(config(codex)).history;
+  const expected = { ...empty, accepted: 1, maximum: vector(90, 30, 0, 1) };
+  assert.deepEqual(sample(), { ...expected, missing: 1 });
+  put(file, ledger());
+  assert.deepEqual(sample(), expected);
+  rmSync(file);
+  put(archived, ledger());
+  assert.deepEqual(sample(), expected);
+  put(file, ledger());
+  unreliable(f);
+  for (const path of [file, archived]) assert.equal(readFileSync(path, 'utf8'), JSON.stringify(ledger()));
+});
+
+test('a matching total cannot replace a closed Codex session with unique, verifiable counters', t => {
+  const f = project(t);
+  history(f, { executors: codex });
+  const file = metrics(f);
+  for (const mutate of [
+    m => m.version--, m => m.change = 'other', m => m.pending = {}, m => m.spend.totalTokens++,
+    m => m.sessions = [], (m, s) => s.endedAt = null, (m, s) => s.spendSource = 'manual',
+    (m, s) => s.endedAt = 'PRIVATE-invalid-date', (m, s) => s.startedAt = '2026-02-01T08:00:00Z',
+    (m, s) => s.platform = 'claude', (m, s) => s.byModel.push({ platform: 'claude' }),
+    (m, s) => s.sourceIds.push(id), (m, s) => delete s.sourceTotals[id], (m, s) => s.sourceSessions.extra = sessionId,
+    (m, s) => s.sourceSessions[id] = 'wrong', (m, s) => s.totalTokens++,
+    m => m.codexProgress.shift(), m => m.codexProgress[0].legacyBase = 0, m => m.codexProgress[0].totalTokens++,
+    (m, s) => { s.sourceTotals[id]++; m.codexProgress[0].totalTokens++; },
+    (m, s) => { s.sourceTotals[id]++; m.codexProgress[0].totalTokens++; s.totalTokens++; m.spend.totalTokens++; },
+  ]) {
+    const data = ledger();
+    mutate(data, data.sessions[0]);
+    put(file, data);
+    unreliable(f, codex, String(mutate));
+  }
+  writeFileSync(file, '{PRIVATE');
+  unreliable(f);
+  assert.equal(readFileSync(file, 'utf8'), '{PRIVATE');
+  const target = join(f.cwd, 'PRIVATE');
+  put(target, ledger());
+  rmSync(file);
+  symlinkSync(target, file);
+  unreliable(f);
+});
+
+test('Codex-only metrics cannot confirm identical usage for a Claude reviewer', t => {
+  const f = project(t);
+  const executors = { ...codex, Reviewer: 'claude' };
+  history(f, { executors });
+  assert.equal(f.preview(config(executors)).history.accepted, 1);
+  put(metrics(f), ledger());
+  unreliable(f, executors);
+});
+
+test('unrelated archived changes can dispute attribution even without another sourceIds entry', t => {
+  const f = project(t);
+  history(f, { executors: codex });
+  put(metrics(f), ledger());
+  const other = metrics(f, archive + 'other');
+  const clean = { change: 'other', version: 2, sessions: [] };
+  put(other, clean);
+  assert.equal(f.preview(config(codex)).history.accepted, 1);
+  for (const conflict of [
+    { sessions: [{ sourceIds: [id] }] }, { sessions: [{ sources: [{ id }] }] },
+    { sessions: [{ sourceTotals: { [id]: 30 } }] }, { sessions: [{ sourceTotals: { [sessionId]: 30 } }] },
+    { codexProgress: [{ id, sessionId, totalTokens: 30 }] }, { codexProgress: [{ id: sessionId }] },
+    { codexProgress: [{ id: 'other', sessionId, legacyBase: 0 }] },
+    { codexOverlaps: [{ id }] }, { codexOverlaps: [{ first: previous }] }, { codexOverlaps: [{ second: previous }] },
+  ]) {
+    put(other, { ...clean, ...conflict });
+    unreliable(f, codex, JSON.stringify(conflict));
+  }
+  writeFileSync(other, '{PRIVATE');
+  unreliable(f);
+});
+
+// Both entry points use this local Node program, including the custom provider route.
+function pilot(t, {
+  providers = false, executors = labels(providers ? 'grok' : 'adapter'), cap = vector(100, 50, 2, 2),
+  limits = { repairs: 1 }, replies = [], durations = [1, 1, 1],
+} = {}) {
+  const f = project(t);
+  f.assess('intake', config(executors, cap));
+  f.tasks();
+  const adapter = join(f.cwd, 'local.mjs');
+  const map = join(f.cwd, 'providers.json');
+  const file = join(f.cwd, 'limits.json');
+  const calls = join(f.cwd, 'calls.json');
+  put(calls, []);
+  put(file, limits);
+  put(map, labels({ provider: 'grok', adapter }));
+  writeFileSync(adapter, `
+    import fs from 'node:fs';
+    const request = JSON.parse(fs.readFileSync(0));
+    const calls = JSON.parse(fs.readFileSync('calls.json'));
+    const reply = ${JSON.stringify(replies)}[calls.length];
+    calls.push(request);
+    fs.writeFileSync('calls.json', JSON.stringify(calls));
+    if (reply === 'interrupt') process.exit(1);
+    console.log(JSON.stringify({ agent: request.role, summary: 'PRIVATE', tokens: 10, costMicros: null,
+      verdict: 'APPROVE', ...reply }));
+  `);
+  const times = durations.flatMap((ms, i) => [i * 10000, i * 10000 + ms]);
+  const args = ['run', 'demo', providers ? map : adapter, file];
+  const run = options => runAgents(args, {
+    cwd: f.cwd, providers, now: () => times.shift(), start: () => f.invoke('start'),
+    checkPlan: () => ({ status: 0, stdout: '{"pass":true,"errors":[]}' }), ...options,
+  });
+  return { ...f, file, map, args, run, calls: () => read(calls) };
+}
+
+test('both dispatch modes intersect limits and preserve the unused reviewer reserve', t => {
+  const limits = { tokens: 150, repairs: 1, costMicros: 80, roles: { Implementer: { tokens: 50 } }, reviewerReserve: { tokens: 30 } };
+  for (const providers of [false, true]) {
+    const f = pilot(t, { providers, limits, replies: Array(3).fill({ costMicros: 4 }) });
+    assert.equal(f.status().taskBudget.state, 'provisional');
+    assert.equal(f.run().phase, 'review');
+    assert.equal(f.run().phase, 'verify');
+    const calls = f.calls();
+    assert.deepEqual(calls.map(c => c.remaining), [
+      { tokens: 70, repairs: 1, costMicros: 80 }, { tokens: 50, repairs: 1, costMicros: 76 },
+      { tokens: 80, repairs: 1, costMicros: 72 },
+    ]);
+    assert.deepEqual(read(f.agents).taskBudget, {
+      snapshotHash: read(f.state).taskBudget.hash, executors: labels(providers ? 'grok' : 'adapter'),
+      originalLimits: limits, effectiveLimits: { ...limits, tokens: 100 },
+      charges: calls.map(({ role }) => ({ role, costMicros: 4, tokens: 10, timeMs: 1 })),
+    });
+    assert.doesNotMatch(JSON.stringify(f.status()), /PRIVATE|snapshotHash|originalLimits|charges/);
+  }
+});
+
+test('missing limits, impossible reserves and executor mismatches fail before reservation', t => {
+  const f = pilot(t, { limits: { repairs: 1, tokens: 150, reviewerReserve: { tokens: 110 } } });
+  assert.throws(() => runAgents(f.args.slice(0, -1), { cwd: f.cwd }), /arguments/);
+  assert.throws(f.run, /reserve/);
+  const direct = pilot(t, { executors: codex });
+  assert.throws(direct.run, /Executor/);
+  const mapped = pilot(t, { providers: true, executors: { ...labels('grok'), Reviewer: 'claude' } });
+  assert.equal(mapped.run().phase, 'blocked');
+  for (const project of [f, direct, mapped]) {
+    assert.deepEqual(project.calls(), []);
+    assert.ok(!existsSync(project.agents));
+  }
+});
+
+test('resume validates the snapshot, charges, and even limits clipped away before the next reservation', t => {
+  const f = pilot(t, { limits: { repairs: 1, tokens: 150 } });
+  assert.equal(f.run().phase, 'review');
+  const state = read(f.state);
+  const agents = read(f.agents);
+  for (const mutate of [
+    a => delete a.timeMs, a => a.timeMs++, a => a.taskBudget.charges[0].timeMs++,
+    a => a.taskBudget.executors.Reviewer = 'PRIVATE', a => a.taskBudget.effectiveLimits.tokens--,
+    a => a.taskBudget.originalLimits.tokens++, a => a.taskBudget.snapshotHash = 'PRIVATE',
+  ]) {
+    const copy = structuredClone(agents);
+    mutate(copy);
+    put(f.agents, copy);
+    assert.throws(f.run, /checkpoint|taskBudget|Binding/);
+    assert.deepEqual(read(f.agents), copy);
+    assert.doesNotMatch(JSON.stringify(f.status()), /PRIVATE/);
+  }
+  put(f.agents, agents);
+  put(f.state, { ...state, budget: 3 });
+  assert.throws(f.run, /taskBudget/);
+  put(f.state, { ...state, taskBudget: { ...state.taskBudget, hash: 'PRIVATE' } });
+  assert.throws(f.run, /taskBudget/);
+  assert.deepEqual(f.status().taskBudget, { state: 'unavailable' });
+  assert.doesNotMatch(JSON.stringify(f.status()), /PRIVATE/);
+  put(f.state, state);
+  assert.throws(() => f.run({ start() {
+    const result = f.invoke('start');
+    put(f.file, { repairs: 1, tokens: 151 });
+    return result;
+  } }), /Binding/);
+  assert.deepEqual(read(f.agents), agents);
+  assert.equal(f.calls().length, 1);
+});
+
+test('rounded dispatch time survives review, planning and code retries and is accepted as history', t => {
+  const f = pilot(t, {
+    limits: { tokens: 60, repairs: 3, reviewerReserve: { tokens: 20 } },
+    replies: [{}, {}, {}, { verdict: 'REQUEST CHANGES' }], durations: [9.25, 20, 5, 5, 5, 5],
+  });
+  let checks = 0;
+  function checkPlan() {
+    return ++checks === 1 ? { status: 1, stdout: '{"pass":false,"errors":["fix"]}' }
+      : { status: 0, stdout: '{"pass":true,"errors":[]}' };
+  }
+  assert.equal(f.run({ checkPlan }).phase, 'review');
+  assert.equal(read(f.agents).timeMs, 30);
+  assert.equal(f.run().phase, 'verify');
+  assert.equal(f.run().phase, 'verify');
+  const run = read(f.agents);
+  assert.deepEqual(run.taskBudget.charges.map(c => c.timeMs), [10, 20, 5, 5, 5, 5]);
+  assert.deepEqual(f.calls().map(c => c.remaining.tokens), [40, 30, 20, 30, 10, 10]);
+  assert.deepEqual([run.planningRepairs, run.repairs, run.timeMs], [1, 1, 50]);
+  for (const role of Object.values(run.byRole)) assert.equal(role.attempts, 2);
+  assert.deepEqual(f.status().taskBudget, {
+    state: 'recorded', tokens: { cap: 60, used: 60, remaining: 0 }, timeMs: { cap: 50, used: 50, remaining: 0 },
+    repairs: { cap: 2, used: 1, remaining: 1 }, verify: { cap: 2, used: 0, remaining: 2 },
+  });
+  f.evidence.passed = true;
+  f.invoke('verify');
+  f.tasks(true);
+  assert.equal(f.invoke('resume').phase, 'human-pr');
+  assert.deepEqual(Object.keys(read(f.state)).sort(), [
+    'attempts', 'budget', 'identity', 'phase', 'reason', 'run', 'success', 'taskBudget', 'tier', 'triage',
+  ]);
+  const next = f.assess('triage', config(), {}, 'next');
+  assert.deepEqual(next.taskBudget.history, { ...empty, accepted: 1, missing: 1, maximum: vector(60, 50, 1, 1) });
+});
+
+test('the final charge precedes approval, and budget stops survive run and resume', t => {
+  for (const [options, count, tokens, timeMs] of [
+    [{ durations: [1, 1, 49] }, 3, 30, 51],
+    [{ replies: [{}, {}, { tokens: null }] }, 3, null, 3],
+    [{ replies: [{}, {}, { tokens: 81 }] }, 3, 101, 3],
+    [{ limits: { repairs: 0 }, replies: [{}, {}, { verdict: 'REQUEST CHANGES' }] }, 3, 30, 3],
+    [{ durations: [50] }, 1, 10, 50],
+    [{ replies: [{ tokens: 100 }] }, 1, 100, 1],
+  ]) {
+    const f = pilot(t, options);
+    assert.equal(f.run().phase, 'review');
+    assert.equal(f.run().phase, 'budget', JSON.stringify(options));
+    const saved = read(f.agents);
+    assert.equal(saved.taskBudget.charges.length, count);
+    f.invoke('resume');
+    assert.equal(f.run().phase, 'budget');
+    assert.deepEqual(read(f.agents), saved);
+    assert.equal(f.calls().length, count);
+    const { taskBudget, operator } = f.status();
+    assert.match(operator.operatorAction, /by hand/);
+    assert.deepEqual(taskBudget.tokens, { cap: 100, used: tokens, remaining: tokens === null ? null : Math.max(0, 100 - tokens) });
+    assert.deepEqual(taskBudget.timeMs, { cap: 50, used: timeMs, remaining: Math.max(0, 50 - timeMs) });
+  }
+});
+
+test('a refused change to the limits cannot replace the approved live balance', t => {
+  const f = pilot(t, { limits: { tokens: 80, repairs: 1 } });
+  assert.equal(f.run().phase, 'review');
+  put(f.file, { tokens: 100, repairs: 1 });
+  assert.throws(f.run, /Binding/);
+  const { agents, taskBudget } = f.status();
+  const live = readLive(f.cwd, 'demo');
+  assert.equal(live.journal.limits.tokens, 80);
+  const view = liveView({ name: 'demo', live, run: agents, taskBudget, now: Date.now(), call: 'gone' });
+  assert.equal(view.data.budget.tokens.remaining, 70);
+  assert.equal(taskBudget.tokens.remaining, 70);
+});
+
+test('an interrupted call remains reserved without a fabricated zero charge or replay', t => {
+  const f = pilot(t, { replies: [{}, 'interrupt'] });
+  assert.equal(f.run().phase, 'review');
+  assert.equal(f.run().phase, 'uncertain');
+  f.invoke('resume');
+  assert.equal(f.run().phase, 'uncertain');
+  assert.equal(f.calls().length, 2);
+  const run = read(f.agents);
+  assert.equal(run.reserved, 'Implementer');
+  assert.equal(run.byRole.Implementer.attempts, 1);
+  assert.equal(run.taskBudget.charges.length, 1);
+  const { agents, taskBudget } = f.status();
+  assert.equal(taskBudget.state, 'unknown');
+  for (const meter of [taskBudget.tokens, taskBudget.timeMs]) {
+    assert.equal(meter.used, null);
+    assert.equal(meter.remaining, null);
+  }
+  const live = readLive(f.cwd, 'demo');
+  const view = liveView({ name: 'demo', live, run: agents, taskBudget, now: Date.now(), call: 'gone' });
+  assert.equal(view.data.budget.tokens.remaining, null);
+});
