@@ -1,0 +1,41 @@
+{
+  "reviews": {
+    "baseline": {
+      "reviewer": "general",
+      "snapshot": "7cc57ab3dcb523157ce56104d12ba6cf4da92de65b37cd77d1826382a00d0e56",
+      "issues": [
+        "future-clock",
+        "dir-mode"
+      ],
+      "costUsd": null
+    },
+    "requirements": {
+      "reviewer": "spec",
+      "snapshot": "7cc57ab3dcb523157ce56104d12ba6cf4da92de65b37cd77d1826382a00d0e56",
+      "issues": [
+        "future-clock",
+        "recheck",
+        "dir-mode"
+      ],
+      "costUsd": null
+    },
+    "architecture": {
+      "reviewer": "architecture",
+      "snapshot": "7cc57ab3dcb523157ce56104d12ba6cf4da92de65b37cd77d1826382a00d0e56",
+      "issues": [
+        "limit-binding",
+        "future-clock",
+        "dir-mode"
+      ],
+      "costUsd": null
+    }
+  },
+  "rulings": {
+    "future-clock": "confirmed",
+    "dir-mode": "confirmed",
+    "recheck": "confirmed",
+    "limit-binding": "confirmed"
+  },
+  "tests": "fail",
+  "budget": "available"
+}

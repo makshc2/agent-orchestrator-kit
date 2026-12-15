@@ -1,0 +1,42 @@
+{
+  "reviews": {
+    "baseline": {
+      "reviewer": "general",
+      "snapshot": "f5e3d9321e93ca74c62447d45c1768b6e876773120f4a422fb378a7788c8a19a",
+      "issues": [
+        "adapter-label",
+        "ledger-sources",
+        "retries"
+      ],
+      "costUsd": null
+    },
+    "requirements": {
+      "reviewer": "spec",
+      "snapshot": "f5e3d9321e93ca74c62447d45c1768b6e876773120f4a422fb378a7788c8a19a",
+      "issues": [
+        "adapter-label",
+        "ledger-sources",
+        "retries"
+      ],
+      "costUsd": null
+    },
+    "architecture": {
+      "reviewer": "architecture",
+      "snapshot": "f5e3d9321e93ca74c62447d45c1768b6e876773120f4a422fb378a7788c8a19a",
+      "issues": [
+        "verify-counter",
+        "adapter-label",
+        "ledger-sources"
+      ],
+      "costUsd": null
+    }
+  },
+  "rulings": {
+    "adapter-label": "dismissed",
+    "ledger-sources": "confirmed",
+    "retries": "confirmed",
+    "verify-counter": "confirmed"
+  },
+  "tests": "pass",
+  "budget": "available"
+}
