@@ -1017,6 +1017,24 @@ function codexMcpTextIsSafe(text) {
   return !/MEMORY_FILE_PATH|ghp_|glpat-|figd_/.test(text);
 }
 
+// Dotted keys and inline tables can define a server without a [mcp_servers.name] header.
+function codexMcpDeclaration(text, name) {
+  let section = [];
+  for (const raw of text.split('\n')) {
+    const line = raw.trimStart();
+    const header = /^\[([^\]]+)\]\s*(?:#.*)?$/.exec(line);
+    const key = header?.[1] ?? /^([^#=]+)=/.exec(line)?.[1];
+    if (!key) continue;
+    const parts = key.split('.').map(part => part.trim().replace(/^(?:"(\w+)"|'(\w+)')$/, '$1$2'));
+    if (header) section = parts;
+    const path = header ? section : [...section, ...parts];
+    if (path[0] !== 'mcp_servers') continue;
+    if (!header && path.length === 1) return 'inline-map';
+    if (path[1] === name) return 'server';
+  }
+  return null;
+}
+
 function upsertCodexMcpServer(projectDir, name, server) {
   if (!/^[A-Za-z0-9_-]+$/.test(name)) {
     log.warn(`.codex/config.toml — skipped invalid server name ${name}`);
@@ -1034,7 +1052,10 @@ function upsertCodexMcpServer(projectDir, name, server) {
     }
   }
 
-  const rendered = codexMcpServerText(name, server);
+  const bare = codexMcpServerText(name, server);
+  const rendered = name === 'browser'
+    ? bare + 'env_vars = ["PLAYWRIGHT_MCP_HEADLESS", "PLAYWRIGHT_MCP_ISOLATED", "PLAYWRIGHT_MCP_SANDBOX"]\n'
+    : bare;
   if (!codexMcpTextIsSafe(rendered)) {
     log.warn(`${label} — refused to write ${name} server`);
     return false;
@@ -1050,9 +1071,22 @@ function upsertCodexMcpServer(projectDir, name, server) {
       ? `${label} ← updated ${name} server`
       : `${label} ← added ${name} server`;
 
+  if (!span || name === 'browser') {
+    // An apparently stock table can still have user-owned settings in a separate subtable.
+    const rest = span ? existing.slice(0, span.start) + existing.slice(span.end) : existing;
+    const declaration = codexMcpDeclaration(rest, name);
+    if (declaration === 'inline-map') {
+      log.warn(`${label} uses an inline mcp_servers map — merge ${name} manually`);
+      return false;
+    }
+    if (declaration || (span && existing.slice(span.start, span.end) !== bare)) {
+      log.ok(kept);
+      return false;
+    }
+  }
   if (span) {
     const current = existing.slice(span.start, span.end);
-    if (codexMcpTableUsesLauncher(current, server) || current === rendered) {
+    if (name !== 'browser' && (codexMcpTableUsesLauncher(current, server) || current === rendered)) {
       log.ok(kept);
       return false;
     }
@@ -5487,7 +5521,7 @@ async function printEvidence(opts) {
       }
     }
     const report = await buildReport({ projectDir, ids: scopeIds(projectDir), changeId: opts.change, input });
-    process.stdout.write(opts.json ? renderJson(report) : renderMarkdown(report));
+    process.stdout.write(opts.json ? renderJson(report) : renderMarkdown(report, { summarizeChecks: opts.summarizeChecks }));
   } catch (error) {
     const message = error instanceof ReportInputError ? error.message : 'report failed';
     process.stderr.write(`hooks report: ${message}\n`);
@@ -5567,9 +5601,16 @@ factoryCommand.command('verify <name>').allowExcessArguments(false)
 factoryCommand.command('resume <name>').allowExcessArguments(false)
   .description('Recover progress and check evidence freshness without running checks')
   .action(name => runWorkflow('resume', name));
+factoryCommand.command('budget-check <name>').allowExcessArguments(false)
+  .description('Check one run against the task budget history rules without changing state (JSON)')
+  .action(async name => {
+    if (!validName(name)) return refuse(name, 'Invalid name');
+    const { budgetCheck } = await import('../scripts/factory-task-budget.mjs');
+    console.log(JSON.stringify(budgetCheck(process.cwd(), name)));
+  });
 evidenceOptions(factoryCommand.command('report <name>').allowExcessArguments(false)
   .description('Read PR evidence without running checks or changing state'))
-  .action((name, opts) => printEvidence({ ...opts, change: name }));
+  .action((name, opts) => printEvidence({ ...opts, change: name, summarizeChecks: true }));
 function liveFor(name, { agents, taskBudget }) {
   let call = 'unknown';
   try {
@@ -5641,6 +5682,7 @@ factoryCommand.command('run <name>').allowExcessArguments(false)
   .option('--providers <file>', 'trusted role-to-provider map (JSON)')
   .option('--raise-tokens <total>', 'increase the total token limit after a recoverable budget stop')
   .requiredOption('--limits <file>', 'limits JSON')
+  .addHelpText('after', 'For new task budgets, calculated token and time targets are advisory by default. Explicit caps still apply.')
   .action(async (name, opts, command) => {
     if (Boolean(opts.adapter) === Boolean(opts.providers) || opts.adapter === '' || opts.providers === '') {
       command.error('error: supply exactly one of --adapter FILE or --providers FILE');

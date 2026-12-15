@@ -32,6 +32,22 @@ test('offline packed Factory operates in a separate consumer without kit sources
   run('git', ['init', '-q']);
   const help = cli(['factory', '--help']);
   for (const op of ['intake', 'start', 'verify', 'resume', 'report', 'status', 'watch', 'run', 'pause', 'stop']) assert.ok(help.includes(op), help);
+  const footer = 'For new task budgets, calculated token and time targets are advisory by default. Explicit caps still apply.';
+  assert.ok(!help.includes(footer));
+  const runHelp = cli(['factory', 'run', '--help']);
+  assert.equal(runHelp.split(footer).length - 1, 1);
+  assert.equal(runHelp.trimEnd().split(/\r?\n/).at(-1), footer);
+  assert.match(help, /budget-check <name>/);
+  const diagnosis = ['factory', 'budget-check'];
+  const files = readdirSync(cwd, { recursive: true }).sort();
+  assert.equal(cli([...diagnosis, 'demo']), '{"status":"ineligible","tokens":null,"difference":null}\n');
+  for (const args of [['archive'], ['../demo'], [], ['demo', 'extra'], ['demo', '--write']]) {
+    const child = spawnSync(process.execPath, [entry, ...diagnosis, ...args], { cwd, env, encoding: 'utf8', timeout: 10000 });
+    assert.equal(child.status, 1);
+    assert.equal(child.stdout, '');
+    assert.match(child.stderr, args.length === 1 ? /Factory \(invalid name\)/ : /Factory \(command not run\)/);
+  }
+  assert.deepEqual(readdirSync(cwd, { recursive: true }).sort(), files);
   const kit = join(dir, 'node_modules/agent-orchestrator-kit');
   const snapshot = () => readdirSync(kit, { recursive: true, withFileTypes: true })
     .filter(file => file.isFile()).map(file => {
@@ -68,8 +84,19 @@ test('offline packed Factory operates in a separate consumer without kit sources
   run('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture']);
   const input = '../links.json';
   put(input, JSON.stringify({ version: 1, change: 'demo', links: [], findings: [] }));
-  for (const flags of [[], ['--json'], ['--input', input], ['--input', input, '--json']]) {
-    assert.equal(factory(['report', 'demo', ...flags]), cli(['hooks', 'report', '--change', 'demo', ...flags]));
+  for (const flags of [[], ['--input', input]]) {
+    const report = ['report', 'demo', ...flags];
+    const hooks = ['hooks', 'report', '--change', 'demo', ...flags];
+    const json = cli([...hooks, '--json']);
+    assert.equal(factory([...report, '--json']), json);
+    const { checks } = JSON.parse(json);
+    const count = (...statuses) => checks.filter(check => statuses.includes(check.status)).length;
+    const summary = `Checks: ${count('PASS')} passed, ${count('FAIL', 'TIMEOUT')} failed, ${count('SKIPPED', 'STALE', 'UNAVAILABLE')} unavailable`;
+    const markdown = cli(hooks);
+    const heading = '## Current checks\n\n';
+    assert.ok(markdown.includes(heading));
+    assert.doesNotMatch(markdown, /^Checks:/m);
+    assert.equal(factory(report), markdown.replace(heading, `${heading}${summary}\n\n`));
   }
   put(input, '{');
   for (const args of [['factory', 'report', 'demo'], ['hooks', 'report', '--change', 'demo']]) {

@@ -304,12 +304,18 @@ export function renderJson(report) {
   return `${JSON.stringify(report, null, 2)}\n`;
 }
 
-export function renderMarkdown(report) {
+export function renderMarkdown(report, { summarizeChecks = false } = {}) {
   const e = escapeMarkdown;
   const out = [];
   out.push(`# PR evidence: ${e(report.change)}`, '');
   out.push(`Report fingerprint: \`${report.reportFingerprint}\``, '');
   out.push('## Current checks', '');
+  if (summarizeChecks) {
+    const counts = report.metrics.checksByStatus;
+    const failed = counts.FAIL + counts.TIMEOUT;
+    const unavailable = counts.SKIPPED + counts.STALE + counts.UNAVAILABLE;
+    out.push(`Checks: ${counts.PASS} passed, ${failed} failed, ${unavailable} unavailable`, '');
+  }
   if (report.checks.length === 0) out.push('_No verification checks are configured or recorded._');
   else {
     out.push('| Check | Status | Scope | Outcome | Reason |', '| --- | --- | --- | --- | --- |');

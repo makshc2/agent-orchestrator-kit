@@ -17,3 +17,4 @@ args = ["scripts/gitlab-mcp-launcher.cjs"]
 [mcp_servers.browser]
 command = "node"
 args = ["scripts/browser-mcp-launcher.cjs"]
+env_vars = ["PLAYWRIGHT_MCP_HEADLESS", "PLAYWRIGHT_MCP_ISOLATED", "PLAYWRIGHT_MCP_SANDBOX"]

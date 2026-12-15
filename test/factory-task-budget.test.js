@@ -1,12 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import {
+  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { factory } from '../scripts/factory.mjs';
 import { runAgents } from '../scripts/factory-agents.mjs';
 import { liveView, readLive } from '../scripts/factory-live.mjs';
 import { statusReport } from '../scripts/factory-status.mjs';
+import * as budgets from '../scripts/factory-task-budget.mjs';
 import { workflow } from '../scripts/factory-workflow.mjs';
 
 const read = path => JSON.parse(readFileSync(path));
@@ -212,10 +217,10 @@ test('verify-counter: Strict spends one attempt even when Factory already verifi
 const previous = 'private-history';
 function history(f, {
   executors = labels('adapter'), cap = vector(100, 30, 1, 4), limits = { tokens: 100, repairs: 1 },
-  tokens, timeMs, repairs, attempts = 1, name = previous, startedAt = 11,
+  tokens, timeMs, repairs, attempts = 1, name = previous, startedAt = 11, tier, mode = 'hard',
 } = {}) {
   const files = f.paths(name);
-  f.assess('intake', config(executors, cap), {}, name);
+  f.assess('intake', { ...config(executors, cap), mode }, { tier }, name);
   const plan = { digest: name, startedAt };
   const state = { ...read(files.state), phase: 'human-pr', run: plan, attempts, success: attempts };
   const record = { ...plan, attempts, checks, planDrift: false, passed: true };
@@ -323,6 +328,141 @@ function ledger(change = previous) {
   }));
   return { change, version: 2, sessions, codexProgress: points, spend: { totalTokens: 90 } };
 }
+
+// Include empty directories and link destinations without traversing links.
+function projectBytes(dir) {
+  return Object.fromEntries(readdirSync(dir, { withFileTypes: true }).map(entry => {
+    const path = join(dir, entry.name);
+    const value = entry.isDirectory() ? projectBytes(path) : entry.isSymbolicLink() ? readlinkSync(path) : readFileSync(path);
+    return [entry.name, value];
+  }));
+}
+
+const oneRun = { accepted: 1, maximum: vector(90, 30, 0, 1) };
+function diagnosis(f, status, counters, { name = previous, executors = codex, tier, cli = false } = {}) {
+  const triage = () => f.preview(config(executors), { tier });
+  const preview = triage();
+  assert.deepEqual(preview.history, { ...empty, ...counters });
+  const before = projectBytes(f.cwd);
+  const expected = {
+    status, tokens: ['confirmed', 'missing'].includes(status) ? 90 : null, difference: status === 'confirmed' ? 0 : null,
+  };
+  if (cli) {
+    const entry = fileURLToPath(new URL('../bin/agent-orchestrator.js', import.meta.url));
+    const child = spawnSync(process.execPath, [entry, 'factory', 'budget-check', name], {
+      cwd: f.cwd, encoding: 'utf8', timeout: 10000,
+    });
+    assert.equal(child.status, 0, child.stderr);
+    assert.equal(child.stderr, '');
+    assert.doesNotMatch(child.stdout, /private|metrics\.json|\.agents|syntaxerror/i);
+    assert.deepEqual(JSON.parse(child.stdout), expected);
+  } else {
+    assert.deepEqual(budgets.budgetCheck(f.cwd, name), expected);
+  }
+  assert.deepEqual(projectBytes(f.cwd), before);
+  assert.deepEqual(triage(), preview);
+}
+
+test('budget-check distinguishes absent, active, archived and disputed proof for the same 90 tokens', t => {
+  const f = project(t);
+  history(f, { executors: codex });
+  const file = metrics(f);
+  const archived = metrics(f, archive + previous);
+  diagnosis(f, 'missing', { ...oneRun, missing: 1 });
+  put(file, ledger());
+  diagnosis(f, 'confirmed', oneRun, { cli: true });
+  rmSync(file);
+  put(archived, ledger());
+  diagnosis(f, 'confirmed', oneRun);
+  put(file, ledger());
+  diagnosis(f, 'unreliable', { unreliable: 1 });
+  rmSync(archived);
+  const conflict = ledger();
+  conflict.sessions[0].sourceSessions[id] = 'PRIVATE-wrong';
+  for (const data of [conflict, { ...ledger(), pending: {} }, { ...ledger(), spend: { totalTokens: 91 } }]) {
+    put(file, data);
+    diagnosis(f, 'unreliable', { unreliable: 1 });
+  }
+  put(file, ledger());
+  put(metrics(f, archive + 'other'), { change: 'other', version: 2, sessions: [{ sourceIds: [id] }] });
+  diagnosis(f, 'unreliable', { unreliable: 1 });
+  rmSync(metrics(f, archive + 'other'));
+  writeFileSync(file, '{PRIVATE-ledger');
+  diagnosis(f, 'unreliable', { unreliable: 1 }, { cli: true });
+});
+
+test('budget-check uses the sealed Strict route and rejects Codex proof for a Claude reviewer', t => {
+  const f = project(t);
+  const profile = { executors: { ...codex, Reviewer: 'claude' }, tier: 'Strict' };
+  history(f, profile);
+  diagnosis(f, 'missing', { ...oneRun, missing: 1 }, profile);
+  put(metrics(f), ledger());
+  diagnosis(f, 'unreliable', { unreliable: 1 }, profile);
+});
+
+test('budget-check detects both copies before stale proof while triage excludes its own name', t => {
+  const f = project(t);
+  const { rows, save } = history(f, { executors: codex });
+  put(metrics(f), ledger());
+  const other = f.paths('other');
+  save({ ...rows, record: { ...rows.record, startedAt: 12 } }, other);
+  for (const name of [previous, 'other']) diagnosis(f, 'duplicate', { duplicate: 2 }, { name });
+  const current = budgets.createBudget(f.cwd, 'other', 'Standard', config(codex));
+  assert.deepEqual(current.calculation.history, { ...empty, ...oneRun });
+  for (const plan of [{ ...rows.state.run, startedAt: 12 }, { ...rows.state.run, digest: 'other' }]) {
+    save({ state: { ...rows.state, run: plan }, agents: { ...rows.agents, plan }, record: { ...rows.record, ...plan } }, other);
+    diagnosis(f, 'confirmed', { ...oneRun, accepted: 2, missing: 1 });
+    diagnosis(f, 'missing', { ...oneRun, accepted: 2, missing: 1 }, { name: 'other' });
+  }
+});
+
+test('budget-check rejects incomplete, legacy, stale, inconsistent or raised runs before ledger checks', t => {
+  const f = project(t);
+  const { files, rows, save } = history(f, { executors: codex });
+  put(metrics(f), { ...ledger(), pending: {} });
+  for (const change of [
+    w => w.phase = 'verified', w => delete w.taskBudget, (w, a, r) => r.startedAt++,
+    (w, a) => a.taskBudget.charges[0].tokens++,
+    (w, a) => {
+      a.taskBudget.tokenRaises = [{ after: 1, tokens: 110 }];
+      a.taskBudget.effectiveLimits = { ...a.taskBudget.originalLimits, tokens: 110 };
+    },
+  ]) {
+    const copy = structuredClone(rows);
+    change(copy.state, copy.agents, copy.record);
+    save(copy);
+    diagnosis(f, 'ineligible', { invalid: 1 });
+  }
+  writeFileSync(files.state, '{PRIVATE-workflow');
+  diagnosis(f, 'ineligible', { invalid: 1 });
+  rmSync(files.state);
+  diagnosis(f, 'ineligible', empty);
+});
+
+test('budget-check excludes consistent charges over either advisory target', t => {
+  for (const overrun of [{ tokens: 34 }, { timeMs: 11 }]) {
+    const f = project(t);
+    history(f, { executors: codex, mode: 'advisory', limits: { repairs: 1 }, ...overrun });
+    diagnosis(f, 'ineligible', { invalid: 1 });
+  }
+});
+
+test('budget-check rejects linked Factory and ledger files and ancestors even with valid targets', t => {
+  const f = project(t);
+  const { files } = history(f, { executors: codex });
+  const proof = metrics(f);
+  put(proof, ledger());
+  const target = join(f.cwd, 'PRIVATE-target');
+  for (const path of [files.state, files.agents, files.record, dirname(files.state), dirname(files.agents),
+    join(f.cwd, '.agents'), proof, dirname(proof), join(f.cwd, 'openspec')]) {
+    renameSync(path, target);
+    symlinkSync(target, path);
+    if (path.startsWith(join(f.cwd, 'openspec'))) diagnosis(f, 'unreliable', { unreliable: 1 });
+    else diagnosis(f, 'ineligible', { invalid: 1 });
+    rmSync(path);
+    renameSync(target, path);
+  }
+});
 
 test('triage and first intake use only reliable history and preserve its evidence byte for byte', t => {
   for (const missing of [0, 1]) {

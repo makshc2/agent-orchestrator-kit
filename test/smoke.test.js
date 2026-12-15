@@ -3893,6 +3893,69 @@ test('sync seeds codex config.toml memory launcher', () => {
   }
 });
 
+test('Codex Browser forwards only Playwright names', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'aok-codex-browser-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  runInit(dir, '--profile generic --ci none');
+  const config = join(dir, '.codex', 'config.toml');
+  const launcher = 'scripts/browser-mcp-launcher.cjs';
+  const old = '[mcp_servers.browser]\ncommand = "node"\nargs = ["' + launcher + '"]\n';
+  const expected = old + 'env_vars = ["PLAYWRIGHT_MCP_HEADLESS", "PLAYWRIGHT_MCP_ISOLATED", "PLAYWRIGHT_MCP_SANDBOX"]\n';
+  const setup = (args = '') => cliExec(dir, 'mcp-setup ' + args, {
+    PLAYWRIGHT_MCP_HEADLESS: 'chosen-locally', PRIVATE_EXAMPLE: 'keep-out-of-config',
+  });
+  setup('--no-browser');
+  const prefix = codexConfigText(dir);
+  assert.doesNotMatch(prefix, /mcp_servers\.browser/);
+  setup();
+  const fresh = codexConfigText(dir);
+  assert.equal(codexMcpSection(fresh, 'browser'), expected);
+  const example = readFileSync(join(dir, '.agents/codex.config.toml.example'), 'utf8');
+  assert.equal(codexMcpSection(example, 'browser'), expected);
+  assert.doesNotMatch(fresh + example, /PRIVATE_EXAMPLE|keep-out-of-config|chosen-locally/);
+  for (const [path, key] of [['.cursor/mcp.json', 'mcpServers'], ['.mcp.json', 'mcpServers'], ['.amp/settings.json', 'amp.mcpServers']]) {
+    const { browser } = JSON.parse(readFileSync(join(dir, path), 'utf8'))[key];
+    assert.deepEqual(browser, { command: 'node', args: [path.startsWith('.amp/') ? join(dir, launcher) : launcher] });
+  }
+
+  const wrap = body => prefix + '\n' + body + '\n[unrelated]\nkeep = 2\n';
+  writeFileSync(config, wrap(old));
+  setup('--no-browser');
+  assert.equal(codexConfigText(dir), wrap(old));
+  for (let i = 0; i < 2; i++) {
+    setup();
+    assert.equal(codexConfigText(dir), wrap(expected));
+  }
+  for (const body of [
+    old.replace('node', 'custom'), old.replace(']', '] # local'),
+    old.replace('args = [', 'args = ["--custom", '), old + '# leave this alone\n',
+    old + 'env_vars = ["LOCAL"]\n', old + '\n[mcp_servers.browser.env]\nLOCAL = "mine"\n',
+  ]) {
+    writeFileSync(config, wrap(body));
+    setup();
+    assert.equal(codexConfigText(dir), wrap(body));
+  }
+  for (const custom of [
+    'mcp_servers.browser = { command = "custom", args = ["--mine"] }\n',
+    '"mcp_servers" . "browser".command = "custom"\n',
+    'mcp_servers = { browser = { command = "custom" } }\n',
+    '[mcp_servers] # local\nbrowser = { command = "custom" }\n',
+    '[ "mcp_servers" ]\n\'browser\' . command = "custom"\n',
+  ]) {
+    writeFileSync(config, custom);
+    setup();
+    assert.equal(codexConfigText(dir), custom);
+  }
+  const unrelated = '[unrelated]\nbrowser = "custom"\n';
+  writeFileSync(config, unrelated);
+  setup();
+  assert.equal(codexConfigText(dir), unrelated + '\n' + expected);
+  const inline = 'mcp_servers = { browser = { command = "custom" } }\n';
+  writeFileSync(config, inline);
+  setup('--vcs github');
+  assert.equal(codexConfigText(dir), inline);
+});
+
 test('mcp-setup writes codex browser and the detected VCS only', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aok-codex-vcs-'));
   try {

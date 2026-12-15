@@ -46,7 +46,9 @@ Triage reads local history without writing state. Intake calculates again and fr
 
 ## Start and monitor
 
-For the example above, use a trusted local module and a `limits.json` containing `{"repairs":2}`. Add `"tokens":100000` for an explicit hard token limit and optionally reserve part of it with `"reviewerReserve":{"tokens":20000}`.
+Only `factory run --help` ends with “For new task budgets, calculated token and time targets are advisory by default. Explicit caps still apply.”
+
+For the example above, use a trusted local module and a `limits.json` containing `{"repairs":2,"tokens":100000,"reviewerReserve":{"tokens":20000}}`. The hard token cap is 100,000 even though the advisory target is 90,000. Before Reviewer spends any tokens, the other roles can use up to 80,000 combined. The unused part of the reserve stays protected across calls.
 
 ```sh
 npx agent-orchestrator-kit factory run add-export --adapter ./trusted.mjs --limits limits.json
@@ -60,7 +62,7 @@ In advisory mode, exceeding the calculated target appears in `taskBudget.exceede
 
 During a proven call, `pending` identifies the balance before that call. Time covers role calls rounded up to milliseconds, including retries. Pauses, local plan checks and verification do not consume role time. The live view shows input, output and cached input tokens when reported. Cached Codex input is part of input and is counted once. These are call totals.
 
-**One call can exceed the remaining budget.** Factory checks between calls. Missing cost stays unknown. An unknown capped amount, overspend or insufficient allowance stops further launches. Exact consumption can finish the current role. At `budget`, inspect status, completed work and provider records before deciding whether to continue manually. At `uncertain`, reconcile the reserved call first. Never delete the checkpoint to retry. Neither repeating run nor resuming replenishes the allocation. Exhausted verification attempts require a new change and intake.
+**One call can exceed the remaining budget.** Factory checks between calls. Missing usage or cost stays `null`, including when a provider reports tokens without a price. An unknown capped amount, overspend or insufficient allowance stops further launches. Exact consumption can finish the current role. At `budget`, inspect status, completed work and provider records before deciding whether to continue manually. At `uncertain`, reconcile the reserved call first. Never delete the checkpoint to retry. Neither repeating run nor resuming replenishes the allocation. Exhausted verification attempts require a new change and intake.
 
 ## Increase a hard token limit
 
@@ -76,8 +78,24 @@ The increase checks the existing plan and records the new total without starting
 
 ## Which history counts
 
-Only other completed local runs of the same effective tier and executor labels can qualify. Factory checks the workflow, agent and verification records together, including full PASS, plan identity, attempts and each charge against its original allowance. It excludes duplicate plan runs and invalid or incomplete records. Older runs without detailed evidence cannot increase a recommendation.
+Only other completed local runs (`human-pr`) of the same effective tier and executor labels can qualify. Factory checks the workflow, agent and verification records together, including full PASS, plan identity, attempts and each charge against its original allowance. It excludes duplicate plan runs and invalid or incomplete records. Older runs without a `taskBudget` snapshot cannot increase a recommendation.
 
 Runs with a token increase or a recorded token/time overrun are excluded from automatic budget history. Their usage remains available in status and the checkpoint.
 
 An absent OpenSpec ledger (`missing`) is allowed when the three Factory records suffice. A present active or archived `metrics.json` must independently confirm the same token total from closed Codex adapter sessions with traceable, unique threads. Legacy session bases, overlap claims, ambiguous or unreadable ledgers and unsupported attribution such as Claude sessions make the sample unreliable. Ledger totals are never added to role usage. History exposes counts and maxima only. With no eligible history, the profile supplies the base.
+
+## Check one run
+
+Run `npx agent-orchestrator-kit factory budget-check NAME` in the project root. It checks the named run against the tier and executors saved at intake. For a valid name it exits zero and prints one JSON object, even without state. It skips symbolic links, writes nothing, starts no checks or agents and prints no operator line, paths, identifiers or raw errors.
+
+For example, a run with 90 tokens and matching proof returns `{"status":"confirmed","tokens":90,"difference":0}`.
+
+| Status | Reason | tokens | difference |
+| --- | --- | --- | --- |
+| `duplicate` | Two workflows share a plan digest and start time. Both are excluded even if one has stale evidence. | `null` | `null` |
+| `ineligible` | Factory evidence is absent, linked or invalid, the run is unfinished, or a token increase or overrun was recorded. | `null` | `null` |
+| `unreliable` | Ledger proof fails, including linked files or disputed sources even when totals match. | `null` | `null` |
+| `missing` | Factory evidence qualifies and the ledger is absent. | Role total | `null` |
+| `confirmed` | A matching closed Codex ledger independently confirms the run. | Role total | `0` |
+
+Factory checks duplicates first, then Factory evidence, then ledgers across the project. To see the effect on recommendations, run `factory triage` for a **different** name with the same tier and executors. Triage excludes its own name. It counts both `confirmed` and `missing` in `accepted`, tracks `missing` separately and counts ineligible candidates as `invalid`.

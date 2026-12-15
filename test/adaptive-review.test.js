@@ -69,11 +69,12 @@ function comparison(t) {
   const review = reviewer => ({ reviewer, snapshot, issues: [], costUsd: 1 });
   const reviews = { baseline: review('a'), requirements: review('b'), architecture: review('c') };
   const input = { reviews, rulings: {}, tests: 'pass', budget: 'available' };
-  function compare(value = input) {
-    f.write('input.json', JSON.stringify(value));
+  function compareRaw(json) {
+    f.write('input.json', json);
     return f.run('compare', f.base, f.head, 'spec.md', 'input.json');
   }
-  return { ...f, input, compare };
+  const compare = (value = input) => compareRaw(JSON.stringify(value));
+  return { ...f, input, compare, compareRaw };
 }
 
 test('compare rejects drift, invalid fields, missing rulings and duplicate reviewers or issues', t => {
@@ -109,12 +110,145 @@ test('compare deduplicates confirmed findings, preserves unknown costs and escal
 });
 
 test('mandatory test and budget decisions are independent of review agreement', t => {
-  const { input, compare } = comparison(t);
+  const { input, compare } = measuredComparison(t);
+  const { telemetry, ...legacy } = input;
   for (const [tests, budget, block, human] of [
     ['pass', 'available', false, false], ['fail', 'available', true, false],
     ['unknown', 'available', false, true], ['fail', 'exhausted', true, true],
   ]) {
-    const { blocked, humanRequired } = output(compare({ ...input, tests, budget }));
-    assert.deepEqual([blocked, humanRequired], [block, human]);
+    for (const value of [legacy, input]) {
+      const { blocked, humanRequired } = output(compare({ ...value, tests, budget }));
+      assert.deepEqual([blocked, humanRequired], [block, human]);
+    }
   }
+});
+
+function measuredComparison(t) {
+  const f = comparison(t);
+  const { reviews } = f.input;
+  reviews.baseline.costUsd = 4;
+  reviews.architecture.costUsd = 2;
+  f.input.telemetry = {
+    snapshot: reviews.baseline.snapshot,
+    baseline: { tokens: 100, durationMs: 200 },
+    requirements: { tokens: 10, durationMs: 40 },
+    architecture: { tokens: 20, durationMs: 30 },
+    consolidation: { tokens: 5, durationMs: 10, costUsd: 0.5 },
+  };
+  return f;
+}
+
+test('compare preserves original bytes and decisions and measures only additional review effort', t => {
+  const { input, compare } = measuredComparison(t);
+  input.reviews.baseline.issues = ['old'];
+  input.reviews.requirements.issues = ['old', 'new'];
+  input.reviews.architecture.issues = ['new', 'maybe'];
+  input.rulings = { old: 'confirmed', new: 'confirmed', maybe: 'disputed' };
+  const { telemetry, ...legacy } = input;
+  const { snapshot } = telemetry;
+  const expected = {
+    snapshot, baseline: ['old'], specialists: ['new', 'old'], specialistsOnly: ['new'],
+    costUsd: { baseline: 4, specialists: 3 }, blocked: true, humanRequired: true,
+  };
+
+  const original = compare(legacy);
+  assert.equal(original.status, 0, original.stderr);
+  assert.equal(original.stdout, JSON.stringify(expected) + '\n');
+  assert.deepEqual(output(compare()), {
+    ...expected,
+    telemetry: {
+      snapshot,
+      baseline: { tokens: 100, durationMs: 200, costUsd: 4 },
+      requirements: { tokens: 10, durationMs: 40, costUsd: 1 },
+      architecture: { tokens: 20, durationMs: 30, costUsd: 2 },
+      consolidation: { tokens: 5, durationMs: 10, costUsd: 0.5 },
+      additional: { tokens: 35, durationMs: 80, costUsd: 3.5 },
+    },
+  });
+});
+
+test('compare propagates unknowns independently and preserves measured zeros', t => {
+  const { input, compare } = measuredComparison(t);
+  for (const [source, role, field] of [
+    ['telemetry', 'consolidation', 'costUsd'], ['reviews', 'architecture', 'costUsd'],
+    ['telemetry', 'requirements', 'tokens'], ['telemetry', 'architecture', 'durationMs'],
+  ]) {
+    const copy = structuredClone(input);
+    copy[source][role][field] = null;
+    const { telemetry, costUsd, blocked, humanRequired } = output(compare(copy));
+    assert.equal(telemetry[role][field], null);
+    assert.deepEqual(telemetry.additional, { tokens: 35, durationMs: 80, costUsd: 3.5, [field]: null });
+    assert.equal(costUsd.specialists, source === 'reviews' ? null : 3);
+    assert.deepEqual([blocked, humanRequired], [false, false]);
+  }
+
+  input.telemetry.baseline = { tokens: null, durationMs: null };
+  input.reviews.baseline.costUsd = null;
+  for (const role of ['requirements', 'architecture']) {
+    input.telemetry[role] = { tokens: 0, durationMs: 0 };
+    input.reviews[role].costUsd = 0;
+  }
+  const zero = { tokens: 0, durationMs: 0, costUsd: 0 };
+  input.telemetry.consolidation = zero;
+  const { telemetry, costUsd } = output(compare());
+  assert.deepEqual(telemetry.baseline, { tokens: null, durationMs: null, costUsd: null });
+  assert.deepEqual(telemetry.additional, zero);
+  assert.deepEqual(costUsd, { baseline: null, specialists: 0 });
+});
+
+function assertRejected(result, label) {
+  assert.ok(result.status > 0, label);
+  assert.equal(result.stdout, '', label);
+}
+
+test('compare rejects stale, incomplete or extended telemetry and repeated reviewers', t => {
+  const { input, compare } = measuredComparison(t);
+  for (const mutate of [
+    value => { value.telemetry = null; },
+    ({ telemetry }) => { telemetry.snapshot = '0'.repeat(64); },
+    ({ telemetry }) => { delete telemetry.snapshot; },
+    ({ telemetry }) => { delete telemetry.architecture; },
+    ({ telemetry }) => { delete telemetry.requirements.tokens; },
+    ({ telemetry }) => { delete telemetry.consolidation.costUsd; },
+    ({ telemetry }) => { telemetry.extra = telemetry.baseline; },
+    ({ telemetry }) => { telemetry.requirements.costUsd = 9; },
+    ({ telemetry }) => { telemetry.consolidation.extra = 0; },
+    ({ reviews }) => { reviews.architecture.reviewer = reviews.requirements.reviewer; },
+  ]) {
+    const copy = structuredClone(input);
+    mutate(copy);
+    assertRejected(compare(copy), String(mutate));
+  }
+});
+
+test('compare rejects invalid counters and costs, including nonfinite JSON numbers', t => {
+  const { input, compareRaw } = measuredComparison(t);
+  for (const [source, role, field, values] of [
+    ['telemetry', 'baseline', 'tokens', [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, '10']],
+    ['telemetry', 'requirements', 'durationMs', [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, 'overflow']],
+    ['telemetry', 'consolidation', 'costUsd', [-1, 'overflow']],
+    ['reviews', 'architecture', 'costUsd', ['overflow']],
+  ]) {
+    for (const value of values) {
+      const copy = structuredClone(input);
+      copy[source][role][field] = value;
+      const json = JSON.stringify(copy).replace('"overflow"', '1e309');
+      assertRejected(compareRaw(json), `${role}.${field} = ${value}`);
+    }
+  }
+});
+
+test('compare rejects overflowing totals even when every individual value is valid', t => {
+  const { input, compare } = measuredComparison(t);
+  for (const field of ['tokens', 'durationMs']) {
+    const copy = structuredClone(input);
+    copy.telemetry.consolidation[field] = Number.MAX_SAFE_INTEGER;
+    assertRejected(compare(copy), field);
+  }
+  input.reviews.architecture.costUsd = Number.MAX_VALUE;
+  input.telemetry.consolidation.costUsd = Number.MAX_VALUE;
+  assertRejected(compare(), 'additional cost');
+  input.telemetry.consolidation.costUsd = null;
+  input.reviews.requirements.costUsd = Number.MAX_VALUE;
+  assertRejected(compare(), 'specialist cost');
 });

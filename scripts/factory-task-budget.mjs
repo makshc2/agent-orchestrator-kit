@@ -436,21 +436,19 @@ function observation(root, name, workflow, tier, executors) {
   return { tokens: agents.usage.tokens, timeMs: agents.timeMs, repairs: agents.repairs, verify: workflow.attempts };
 }
 
-function collectHistory(cwd, current, tier, executors) {
-  const history = { accepted: 0, missing: 0, unreliable: 0, invalid: 0, duplicate: 0, maximum: null };
+function scanHistory(cwd, current) {
   const root = resolve(cwd, '.agents/factory');
   const directoryPath = join(root, 'workflows');
+  const scan = { cwd, root, candidates: new Map(), duplicates: new Set(), invalid: 0 };
   let files;
   try {
-    if (!directory(directoryPath)) return history;
+    if (!directory(directoryPath)) return scan;
     files = readdirSync(directoryPath);
   } catch {
-    history.invalid++;
-    return history;
+    scan.invalid++;
+    return scan;
   }
-  const candidates = [];
   const seen = new Set();
-  const duplicates = new Set();
   for (const file of files) {
     if (!file.endsWith('.json')) continue;
     const name = file.slice(0, -5);
@@ -460,33 +458,52 @@ function collectHistory(cwd, current, tier, executors) {
       const { digest, startedAt } = workflow.run;
       requireValid(text(digest) && count(startedAt));
       const key = JSON.stringify([digest, startedAt]);
-      if (seen.has(key)) duplicates.add(key);
+      if (seen.has(key)) scan.duplicates.add(key);
       seen.add(key);
-      candidates.push({ name, workflow, key });
+      scan.candidates.set(name, { workflow, key });
     } catch {
-      history.invalid++;
+      scan.invalid++;
     }
   }
-  let index;
-  for (const { name, workflow, key } of candidates) {
-    if (duplicates.has(key)) {
-      history.duplicate++;
+  return scan;
+}
+
+function checkCandidate(scan, name, tier, executors) {
+  const candidate = scan.candidates.get(name);
+  if (!candidate) return { status: 'ineligible' };
+  const { workflow, key } = candidate;
+  if (scan.duplicates.has(key)) return { status: 'duplicate' };
+  let sample;
+  try {
+    tier ??= workflow.taskBudget.inputs.tier;
+    executors ??= workflow.taskBudget.inputs.config.profile.executors;
+    sample = observation(scan.root, name, workflow, tier, executors);
+  } catch {
+    return { status: 'ineligible' };
+  }
+  try {
+    scan.index ??= ledgerIndex(scan.cwd);
+    return { status: confirmLedger(scan.index, name, executors, sample.tokens), sample };
+  } catch {
+    return { status: 'unreliable' };
+  }
+}
+
+export function budgetCheck(cwd, name) {
+  const { status, sample } = checkCandidate(scanHistory(cwd), name);
+  return { status, tokens: sample?.tokens ?? null, difference: status === 'confirmed' ? 0 : null };
+}
+
+function collectHistory(cwd, current, tier, executors) {
+  const scan = scanHistory(cwd, current);
+  const history = { accepted: 0, missing: 0, unreliable: 0, invalid: scan.invalid, duplicate: 0, maximum: null };
+  for (const name of scan.candidates.keys()) {
+    const { status, sample } = checkCandidate(scan, name, tier, executors);
+    if (!sample) {
+      history[status === 'ineligible' ? 'invalid' : status]++;
       continue;
     }
-    let sample;
-    try {
-      sample = observation(root, name, workflow, tier, executors);
-    } catch {
-      history.invalid++;
-      continue;
-    }
-    index ??= ledgerIndex(cwd);
-    try {
-      if (confirmLedger(index, name, executors, sample.tokens) === 'missing') history.missing++;
-    } catch {
-      history.unreliable++;
-      continue;
-    }
+    if (status === 'missing') history.missing++;
     history.accepted++;
     history.maximum ??= {};
     for (const key of dimensions) history.maximum[key] = Math.max(history.maximum[key] ?? 0, sample[key]);

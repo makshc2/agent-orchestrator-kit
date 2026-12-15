@@ -40,11 +40,39 @@ function fields(record, names) {
 }
 
 const validId = id => typeof id === 'string' && id.trim() && id.trim() === id;
+const validCost = value => value === null || (Number.isFinite(value) && value >= 0);
+const validCount = value => value === null || (Number.isSafeInteger(value) && value >= 0);
+const roles = ['baseline', 'requirements', 'architecture'];
+
+function measureEffort(snapshot, telemetry, reviews) {
+  fields(telemetry, ['snapshot', ...roles, 'consolidation']);
+  requireValid(telemetry.snapshot === snapshot, 'Stale telemetry snapshot');
+  const counters = ['tokens', 'durationMs'];
+  const measures = [...counters, 'costUsd'];
+  const result = { snapshot };
+  for (const role of [...roles, 'consolidation']) {
+    const row = telemetry[role];
+    const consolidation = role === 'consolidation';
+    fields(row, consolidation ? measures : counters);
+    requireValid(validCount(row.tokens) && validCount(row.durationMs), 'Invalid telemetry counter');
+    if (consolidation) requireValid(validCost(row.costUsd), 'Invalid cost');
+    result[role] = consolidation ? row : { ...row, costUsd: reviews[role].costUsd };
+  }
+  const extra = [result.requirements, result.architecture, result.consolidation];
+  result.additional = {};
+  for (const key of measures) {
+    const values = extra.map(row => row[key]);
+    const total = values.includes(null) ? null : values.reduce((sum, value) => sum + value, 0);
+    requireValid(key === 'costUsd' ? validCost(total) : validCount(total), 'Telemetry overflow');
+    result.additional[key] = total;
+  }
+  return result;
+}
 
 function compare({ snapshot }, input) {
-  const roles = ['baseline', 'requirements', 'architecture'];
-  fields(input, ['reviews', 'rulings', 'tests', 'budget']);
-  const { reviews, rulings, tests, budget } = input;
+  const required = ['reviews', 'rulings', 'tests', 'budget'];
+  fields(input, input?.telemetry === undefined ? required : [...required, 'telemetry']);
+  const { reviews, rulings, tests, budget, telemetry } = input;
   fields(reviews, roles);
   requireValid(['pass', 'fail', 'unknown'].includes(tests)
     && ['available', 'exhausted'].includes(budget), 'Invalid test or budget state');
@@ -57,7 +85,7 @@ function compare({ snapshot }, input) {
     requireValid(validId(reviewer) && !reviewers.has(reviewer) && review.snapshot === snapshot,
       'Repeated reviewer or stale snapshot');
     reviewers.add(reviewer);
-    requireValid(costUsd === null || (Number.isFinite(costUsd) && costUsd >= 0), 'Invalid cost');
+    requireValid(validCost(costUsd), 'Invalid cost');
     requireValid(Array.isArray(review.issues) && review.issues.every(validId)
       && new Set(review.issues).size === review.issues.length, 'Invalid issue IDs');
     for (const id of review.issues) issues.add(id);
@@ -72,12 +100,14 @@ function compare({ snapshot }, input) {
   const costs = [reviews.requirements.costUsd, reviews.architecture.costUsd];
   const combined = costs.includes(null) ? null : costs[0] + costs[1];
   requireValid(combined === null || Number.isFinite(combined), 'Cost overflow');
-  return {
+  const result = {
     snapshot, baseline, specialists, specialistsOnly: specialists.filter(id => !known.has(id)),
     costUsd: { baseline: reviews.baseline.costUsd, specialists: combined },
     blocked: tests === 'fail' || decisions.includes('confirmed'),
     humanRequired: budget === 'exhausted' || tests === 'unknown' || decisions.includes('disputed'),
   };
+  if (telemetry !== undefined) result.telemetry = measureEffort(snapshot, telemetry, reviews);
+  return result;
 }
 
 try {

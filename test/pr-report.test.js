@@ -16,6 +16,7 @@ import {
   deriveMetrics,
   parseQualityLine,
   readScopedEvidence,
+  renderJson,
   renderMarkdown,
   ReportInputError,
 } from '../bin/hooks/workflow/pr-report.js';
@@ -293,6 +294,66 @@ test('metrics: two passes on one of two requirements give 1/2; zero requirements
   assert.deepEqual(metrics.openFindingsBySeverity, { critical: 0, high: 1, medium: 0, low: 0 });
   assert.equal(deriveMetrics({ checks, requirements: [], links: [], findings: null }).coverage.ratio, null);
 });
+
+for (const mixed of [true, false]) {
+  test(`report rendering preserves default bytes and summarizes ${mixed ? 'mixed' : 'empty'} checks on request`, () => {
+    const statuses = ['PASS', 'FAIL', 'TIMEOUT', 'SKIPPED', 'STALE', 'UNAVAILABLE'];
+    const checks = mixed ? statuses.map((status, i) => ({
+      key: `check-${i}`, status, scope: 'full', outcome: status === 'STALE' ? 'full' : null, reason: 'fixture',
+    })) : [];
+    const report = {
+      change: 'demo', reportFingerprint: 'abc', checks, requirements: [], review: { status: 'unknown' },
+      metrics: deriveMetrics({ checks, requirements: [], links: [], findings: null }),
+      session: { mode: 'quick', review: 'ok', build: 'PASS', lint: 'PASS', tests: 'PASS', scope: 'full' },
+      gaps: [],
+    };
+    const json = JSON.stringify(report, null, 2) + '\n';
+    const details = mixed ? `| Check | Status | Scope | Outcome | Reason |
+| --- | --- | --- | --- | --- |
+| check-0 | PASS | full | none | fixture |
+| check-1 | FAIL | full | none | fixture |
+| check-2 | TIMEOUT | full | none | fixture |
+| check-3 | SKIPPED | full | none | fixture |
+| check-4 | STALE | full | full | fixture |
+| check-5 | UNAVAILABLE | full | none | fixture |` : '_No verification checks are configured or recorded._';
+    const counts = mixed
+      ? 'PASS=1 FAIL=1 TIMEOUT=1 STALE=1 SKIPPED=1 UNAVAILABLE=1'
+      : 'PASS=0 FAIL=0 TIMEOUT=0 STALE=0 SKIPPED=0 UNAVAILABLE=0';
+    const markdown = `# PR evidence: demo
+
+Report fingerprint: \`abc\`
+
+## Current checks
+
+${details}
+
+## Requirements
+
+Linked current passes: 0/0
+
+
+## Review
+
+Review data: unknown (no --input supplied)
+
+## Check counts
+
+${counts}
+
+## Latest session summary (historical, not current evidence)
+
+Mode: quick · review=ok build=PASS lint=PASS tests=PASS scope=full
+
+## Gaps
+
+none
+`;
+    const summary = mixed ? 'Checks: 1 passed, 2 failed, 3 unavailable' : 'Checks: 0 passed, 0 failed, 0 unavailable';
+    assert.equal(renderMarkdown(report), markdown);
+    assert.equal(renderMarkdown(report, { summarizeChecks: true }), markdown.replace(details, `${summary}\n\n${details}`));
+    assert.equal(renderJson(report), json);
+  });
+}
 
 test('quality line: quick/full markers parsed, legacy or invalid markers stay unknown', () => {
   const quick = parseQualityLine('## Done\n- tests: 3/3\n- quality: quick review=APPROVE build=PASS lint=PASS tests=PASS scope=narrowed\n\n## Blocked\nnone\n');

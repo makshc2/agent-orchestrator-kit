@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 LAUNCHER = "scripts/browser-mcp-launcher.cjs"
+CODEX_ENV = ["PLAYWRIGHT_MCP_HEADLESS", "PLAYWRIGHT_MCP_ISOLATED", "PLAYWRIGHT_MCP_SANDBOX"]
 CONFIGS = {
     "claude": (".mcp.json", "mcpServers"),
     "cursor-agent": (".cursor/mcp.json", "mcpServers"),
@@ -52,7 +53,14 @@ def verify(project, template):
     for name, (file, key) in CONFIGS.items():
         arg = str(project / LAUNCHER) if name == "amp" else LAUNCHER
         record = read(project / file).get(key, {}).get("browser")
-        require(record == {"command": "node", "args": [arg]}, name + " record mismatch")
+        expected = {"command": "node", "args": [arg]}
+        if name == "codex":
+            expected["env_vars"] = CODEX_ENV
+        require(record == expected, name + " record mismatch")
+
+
+def verify_profile(path, key, entry):
+    require(read(path) == {key: {"browser": entry}}, "client record changed")
 
 
 def command(*args, timeout=20):
@@ -102,10 +110,11 @@ def profile(name, project):
         file, key = CONFIGS[name]
         entry = read(project / file)[key]["browser"]
         if name == "codex":
-            write(cwd / file, f'[mcp_servers.browser]\ncommand = "node"\nargs = {json.dumps(entry["args"])}\n')
+            fields = [f"{field} = {json.dumps(value)}" for field, value in entry.items()]
+            write(cwd / file, "\n".join(["[mcp_servers.browser]", *fields, ""]))
         else:
             write(cwd / file, json.dumps({key: {"browser": entry}}))
-        require(read(cwd / file)[key] == {"browser": entry}, "client record changed")
+        verify_profile(cwd / file, key, entry)
     return home, cwd
 
 

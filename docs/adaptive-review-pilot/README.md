@@ -98,3 +98,42 @@ done
 ```
 
 Для нового пілоту замініть коміти, передайте однакові матеріали трьом новим незалежним рецензентам, збережіть окремі відповіді до звірки й заповніть нові JSON за цими зразками. Фіксуйте час, окремі лічильники витрат та рішення щодо кожного ID. Стара оцінка не переноситься на новий знімок.
+
+## Ручне порівняння з телеметрією
+
+**Блок для копіювання.** Запустіть у Bash з кореня репозиторію. Потрібні два локальні коміти з різним вмістом файлів — `HEAD` і його перший батьківський коміт. Приклад використовує умовні дані й працює без мережі та викликів моделей. Знімок із `plan` пов’язує три незалежні рев’ю й вимірювання з тією самою парою комітів і файлом вимог.
+
+```bash
+(
+set -euo pipefail
+head=$(git rev-parse HEAD)
+base=$(git rev-parse "$head^")
+spec=openspec/specs/adaptive-review/spec.md
+snapshot=$(node scripts/adaptive-review.mjs plan "$base" "$head" "$spec" |
+  node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8")).snapshot')
+input=$(mktemp)
+trap 'rm -f -- "$input"' EXIT
+cat > "$input" <<JSON
+{
+  "reviews": {
+    "baseline":     {"reviewer":"a", "snapshot":"$snapshot", "issues":[], "costUsd":4},
+    "requirements": {"reviewer":"b", "snapshot":"$snapshot", "issues":[], "costUsd":1},
+    "architecture": {"reviewer":"c", "snapshot":"$snapshot", "issues":[], "costUsd":2}
+  },
+  "rulings": {}, "tests": "pass", "budget": "available",
+  "telemetry": {
+    "snapshot": "$snapshot",
+    "baseline":      {"tokens":100, "durationMs":200},
+    "requirements":  {"tokens":10, "durationMs":40},
+    "architecture":  {"tokens":20, "durationMs":30},
+    "consolidation": {"tokens":5, "durationMs":10, "costUsd":0.5}
+  }
+}
+JSON
+node scripts/adaptive-review.mjs compare "$base" "$head" "$spec" "$input"
+)
+```
+
+`telemetry.additional` підсумовує витрати двох спеціалістів і зведення — **35 токенів, 80 мс і 3,50 USD**. Загальне рев’ю (`baseline`) обліковується окремо. Значення `durationMs` додаються навіть за паралельної роботи, тому фактичний час від початку до завершення може бути коротшим. Вартість кожного рев’ю береться з `reviews`, тож `costUsd.specialists` залишається 3 USD. Поле `telemetry` необов’язкове й не змінює рішень. Тут `blocked` і `humanRequired` дорівнюють `false`.
+
+Для невідомого виміру вкажіть `null`, для виміряного нуля — `0`. Якщо у зведенні замінити `0.5` на `null`, невідомою стане лише сума в USD. Токени й час залишаться відомими. Для кожного показника це правило діє незалежно. `tokens` і `durationMs` мають бути невід’ємними безпечними цілими числами, `costUsd` — скінченним невід’ємним числом. За переповнення відомої суми або розбіжності знімків `compare` завершується з помилкою без виводу результату.
