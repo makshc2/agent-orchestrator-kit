@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "change": "verify-factory-portable-browser-parity",
+  "seq": 10,
+  "savedAt": "2026-12-15T19:07:37.572Z",
+  "role": "Implementer",
+  "done": "Strict full PASS на 3cd61f8, 1087 із 1087 тестів без пропусків за 259 с.",
+  "blocked": "",
+  "next": "Виконати resume та звірити докази.",
+  "task": "3.1",
+  "decisions": [],
+  "snapshot": {
+    "tasks": {
+      "total": 8,
+      "done": 8
+    },
+    "review": "APPROVE",
+    "head": "3cd61f8f869f9b7ea72ab78de630b394fd21fa3d",
+    "handoffSha256": "73211fc8034c8092c8d5bbc780d7f5072c2f21e418c2ab40e8fa5583505853f9"
+  },
+  "contentDigest": "20fb1945584c46ecdbb7eb9dc181405ece59cbc15e4584010614ac8392a4db24",
+  "digest": "5cc573a42a0a6d427a2a838db0448afb9e8d5618d2624cdc9526c24dea7f5614"
+}
