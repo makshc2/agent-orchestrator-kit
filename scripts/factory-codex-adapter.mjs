@@ -93,7 +93,7 @@ function telemetry(jsonl) {
   return { agent, tokens, costMicros: null };
 }
 
-export function executeCodex(request, { cwd = process.cwd(), timeout = 240000, env = process.env } = {}) {
+export function executeCodex(request, { cwd = process.cwd(), timeout = 240000, env = process.env, deferVerdict = false } = {}) {
   const prompt = buildPrompt(request, cwd);
   const review = request.role === 'Reviewer';
   const schema = schemaFor(review);
@@ -115,6 +115,11 @@ export function executeCodex(request, { cwd = process.cwd(), timeout = 240000, e
     const info = lstatSync(last);
     check(info.isFile() && info.size <= 64 * 1024);
     const reply = JSON.parse(readFileSync(last, 'utf8'));
+    // Routed reviews account for completed work before deciding whether to advance.
+    if (review && deferVerdict && !verdicts.includes(reply?.verdict)) {
+      check((closed(reply, ['summary']) || closed(reply, schema.required)) && text(reply.summary, 4096));
+      return { ...usage, summary: reply.summary };
+    }
     check(closed(reply, schema.required) && text(reply.summary, 4096));
     if (review) check(verdicts.includes(reply.verdict));
     return { ...usage, ...reply };
@@ -126,7 +131,7 @@ export function executeCodex(request, { cwd = process.cwd(), timeout = 240000, e
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const request = JSON.parse(readFileSync(0, 'utf8'));
-    console.log(JSON.stringify(executeCodex(request)));
+    console.log(JSON.stringify(executeCodex(request, { deferVerdict: process.argv[2] === '--defer-verdict' })));
   } catch {
     console.error('Codex adapter failed');
     process.exitCode = 1;

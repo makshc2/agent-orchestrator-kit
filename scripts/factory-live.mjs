@@ -7,7 +7,7 @@ const MAX_CALLS = 64;
 const ROLES = ['Architect', 'Implementer', 'Reviewer'];
 const CALL_PHASES = ['uncertain', 'planning', 'review', 'Implementer', 'Reviewer', 'budget', 'blocked', 'planning-blocked', 'verify'];
 const FINAL_PHASES = ['held', 'budget', 'review', 'verify', 'blocked', 'planning-blocked', 'uncertain', 'planning'];
-const EXECUTORS = ['codex', 'adapter'];
+const EXECUTORS = ['codex', 'adapter', 'claude', 'cursor', 'grok', 'grok-cursor'];
 const METERS = ['tokens', 'costMicros'];
 const NAME = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 
@@ -157,11 +157,12 @@ export function openJournal(cwd, name, runId) {
       state = { version: 1, runId, limits: copy, calls: [], check: null, final: null };
       flush();
     }),
-    callOpen: guard((role, phase) => {
+    callOpen: guard((role, phase, label = executor) => {
       if (!state || !ROLES.includes(role) || !CALL_PHASES.includes(phase)) return;
       const at = Date.now();
       state.calls.push({
-        seq: ++seq, role, executor, phase, action: 'waiting-result', startedAt: at, lastEventAt: at, endedAt: null,
+        seq: ++seq, role, executor: EXECUTORS.includes(label) ? label : 'adapter',
+        phase, action: 'waiting-result', startedAt: at, lastEventAt: at, endedAt: null,
         tokens: { in: null, out: null, total: null, state: 'pending' },
       });
       state.calls = state.calls.slice(-MAX_CALLS);

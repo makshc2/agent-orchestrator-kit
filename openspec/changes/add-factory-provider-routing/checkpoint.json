@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "change": "add-factory-provider-routing",
+  "seq": 9,
+  "savedAt": "2026-12-15T11:56:26.076Z",
+  "role": null,
+  "done": "Strict full PASS з першої спроби, тести 1018/1018 за 226,43 с",
+  "blocked": "",
+  "next": "factory resume",
+  "task": "3.2",
+  "decisions": [],
+  "snapshot": {
+    "tasks": {
+      "total": 7,
+      "done": 7
+    },
+    "review": "APPROVE",
+    "head": "6f3bd451a1a690b548c8f45515cb20ae470d7ed4",
+    "handoffSha256": null
+  },
+  "contentDigest": "e1b1810bc8d372837ac83cfc21df2eddbe912c4f0620576aa068105eeb16a1d4",
+  "digest": "e52fe3002339ac23137b17711a874a0f56a88397bbe13262ebcb98af3d45a05b"
+}

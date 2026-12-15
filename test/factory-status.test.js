@@ -937,7 +937,8 @@ test('a direct role run that throws repeats the fixed reason and never its diagn
   const { cwd, put } = project(t);
   // The direct script always works in its own checkout, so it runs from a private copy of the modules.
   for (const file of ['scripts/factory.mjs', 'scripts/factory-triage.mjs', 'scripts/factory-status.mjs', 'scripts/factory-workflow.mjs',
-    'scripts/factory-agents.mjs', 'scripts/factory-live.mjs', 'bin/review-verdict.js']) put(file, readFileSync(join(root, file), 'utf8'));
+    'scripts/factory-agents.mjs', 'scripts/factory-live.mjs', 'scripts/factory-providers.mjs', 'scripts/factory-codex-adapter.mjs',
+    'bin/project-knowledge.js', 'bin/review-verdict.js']) put(file, readFileSync(join(root, file), 'utf8'));
   put('package.json', { type: 'module' });
   put('.agents/factory/workflows/demo.json', w('proposal'));
   put('limits.json', { repairs: 1 });

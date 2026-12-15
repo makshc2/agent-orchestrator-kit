@@ -5636,17 +5636,21 @@ factoryCommand.command('watch <name>').allowExcessArguments(false)
     }
   });
 factoryCommand.command('run <name>').allowExcessArguments(false)
-  .description('Run Architect, Implementer and Reviewer for Standard or Strict through a trusted local adapter')
-  .requiredOption('--adapter <file>', 'trusted adapter module (.mjs)')
+  .description('Run Architect, Implementer and Reviewer for Standard or Strict with one adapter or a provider map')
+  .option('--adapter <file>', 'trusted adapter module (.mjs)')
+  .option('--providers <file>', 'trusted role-to-provider map (JSON)')
   .requiredOption('--limits <file>', 'limits JSON')
-  .action(async (name, opts) => {
+  .action(async (name, opts, command) => {
+    if (Boolean(opts.adapter) === Boolean(opts.providers) || opts.adapter === '' || opts.providers === '') {
+      command.error('error: supply exactly one of --adapter FILE or --providers FILE');
+    }
     const cwd = process.cwd();
     const { refusedRun, runAgents } = await import('../scripts/factory-agents.mjs');
     const { workflow } = await import('../scripts/factory-workflow.mjs');
     let output;
     try {
-      output = runAgents(['run', name, resolve(cwd, opts.adapter), resolve(cwd, opts.limits)], {
-        cwd, commandPrefix: FACTORY_PREFIX,
+      output = runAgents(['run', name, resolve(cwd, opts.providers ?? opts.adapter), resolve(cwd, opts.limits)], {
+        cwd, commandPrefix: FACTORY_PREFIX, providers: opts.providers !== undefined,
         start: (args, options) => workflow(args, { ...options, prepareStore: prepareFactoryStore, commandPrefix: FACTORY_PREFIX }),
       });
     } catch {

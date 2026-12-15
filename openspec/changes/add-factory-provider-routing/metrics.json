@@ -1,0 +1,237 @@
+{
+  "version": 2,
+  "change": "add-factory-provider-routing",
+  "createdAt": "2026-12-15T11:56:42.785Z",
+  "updatedAt": "2026-12-15T11:56:42.785Z",
+  "archivedAt": null,
+  "spend": {
+    "inputTokens": 15013837,
+    "outputTokens": 47065,
+    "totalTokens": 15060902,
+    "costUsd": null,
+    "costUsdEstimated": 5.2959,
+    "costUsdTotal": 5.2959,
+    "cacheReadTokens": 14642084,
+    "cacheCreationTokens": null
+  },
+  "spendByPlatform": {
+    "cursor": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    },
+    "claude": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    },
+    "amp": {
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "source": "none"
+    },
+    "codex": {
+      "inputTokens": 15013837,
+      "outputTokens": 47065,
+      "totalTokens": 15060902,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": 5.2959,
+      "costUsdTotal": 5.2959,
+      "cacheReadTokens": 14642084,
+      "cacheCreationTokens": null,
+      "source": "codex-rollout"
+    }
+  },
+  "spendByModel": [
+    {
+      "model": "gpt-6.3-astra",
+      "platform": "codex",
+      "inputTokens": 15013837,
+      "outputTokens": 47065,
+      "totalTokens": 15060902,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": 5.2959,
+      "costUsdTotal": 5.2959,
+      "cacheReadTokens": 14642084,
+      "cacheCreationTokens": null
+    }
+  ],
+  "totals": {
+    "sessions": 1,
+    "durationMs": 966785,
+    "leadTimeMs": 966785,
+    "cloudSessions": 0
+  },
+  "phases": {
+    "apply": {
+      "sessions": 1,
+      "durationMs": 966785,
+      "startedAt": "2026-12-15T11:40:36.000Z",
+      "endedAt": "2026-12-15T11:56:42.785Z",
+      "leadTimeMs": 966785,
+      "inputTokens": 15013837,
+      "outputTokens": 47065,
+      "totalTokens": 15060902,
+      "costUsd": null,
+      "costUsdEstimated": 5.2959,
+      "costUsdTotal": 5.2959,
+      "cacheReadTokens": 14642084,
+      "cacheCreationTokens": null,
+      "agents": [
+        "Implementer"
+      ],
+      "models": [
+        "gpt-6.3-astra"
+      ]
+    }
+  },
+  "sessions": [
+    {
+      "startedAt": "2026-12-15T11:40:36.000Z",
+      "endedAt": "2026-12-15T11:56:42.785Z",
+      "durationMs": 966785,
+      "role": "Implementer",
+      "phase": "apply",
+      "runtime": "local",
+      "agentId": "none",
+      "model": "gpt-6.3-astra",
+      "platform": "codex",
+      "threadId": null,
+      "tasks": "7/7",
+      "sourceIds": [
+        "01a27971-b278-74c1-b105-def12c5de478",
+        "01a27972-2d90-7532-bb63-a25fa03bbee4",
+        "01a27983-2baa-7640-a832-0be49a758bd5",
+        "01a27986-b83f-7042-9620-60d5530a6318",
+        "01a27987-95c5-7320-9e4c-415c0b4871ee",
+        "01a2798a-6280-7143-b736-ede606c73586"
+      ],
+      "sourceTotals": {
+        "01a27971-b278-74c1-b105-def12c5de478": 14239001,
+        "01a27972-2d90-7532-bb63-a25fa03bbee4": 1425185,
+        "01a27983-2baa-7640-a832-0be49a758bd5": 1862518,
+        "01a27986-b83f-7042-9620-60d5530a6318": 256223,
+        "01a27987-95c5-7320-9e4c-415c0b4871ee": 717609,
+        "01a2798a-6280-7143-b736-ede606c73586": 412922
+      },
+      "byModel": [
+        {
+          "model": "gpt-6.3-astra",
+          "platform": "codex",
+          "inputTokens": 15013837,
+          "outputTokens": 47065,
+          "totalTokens": 15060902,
+          "costUsd": null,
+          "costUsdEstimated": 5.2959,
+          "cacheReadTokens": 14642084,
+          "cacheCreationTokens": null,
+          "costSource": "api-estimate-fallback"
+        }
+      ],
+      "inputTokens": 15013837,
+      "outputTokens": 47065,
+      "totalTokens": 15060902,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": 5.2959,
+      "cacheReadTokens": 14642084,
+      "cacheCreationTokens": null,
+      "spendSource": "adapter",
+      "sourceSessions": {
+        "01a27971-b278-74c1-b105-def12c5de478": "01a27971-b278-74c1-b105-def12c5de478",
+        "01a27972-2d90-7532-bb63-a25fa03bbee4": "01a27971-b278-74c1-b105-def12c5de478",
+        "01a27983-2baa-7640-a832-0be49a758bd5": "01a27971-b278-74c1-b105-def12c5de478",
+        "01a27986-b83f-7042-9620-60d5530a6318": "01a27971-b278-74c1-b105-def12c5de478",
+        "01a27987-95c5-7320-9e4c-415c0b4871ee": "01a27971-b278-74c1-b105-def12c5de478",
+        "01a2798a-6280-7143-b736-ede606c73586": "01a27971-b278-74c1-b105-def12c5de478"
+      },
+      "costUsdTotal": 5.2959
+    }
+  ],
+  "pending": null,
+  "codexProgress": [
+    {
+      "id": "01a27971-b278-74c1-b105-def12c5de478",
+      "sessionId": "01a27971-b278-74c1-b105-def12c5de478",
+      "at": "2026-12-15T11:56:27.080Z",
+      "inputTokens": 14213169,
+      "outputTokens": 25832,
+      "cacheReadTokens": 14064116,
+      "totalTokens": 14239001,
+      "delta": 10386445
+    },
+    {
+      "id": "01a27972-2d90-7532-bb63-a25fa03bbee4",
+      "sessionId": "01a27971-b278-74c1-b105-def12c5de478",
+      "at": "2026-12-15T11:45:38.675Z",
+      "inputTokens": 1412509,
+      "outputTokens": 12676,
+      "cacheReadTokens": 1352994,
+      "totalTokens": 1425185,
+      "delta": 1425185
+    },
+    {
+      "id": "01a27983-2baa-7640-a832-0be49a758bd5",
+      "sessionId": "01a27971-b278-74c1-b105-def12c5de478",
+      "at": "2026-12-15T11:46:24.846Z",
+      "inputTokens": 1856850,
+      "outputTokens": 5668,
+      "cacheReadTokens": 1747208,
+      "totalTokens": 1862518,
+      "delta": 1862518
+    },
+    {
+      "id": "01a27986-b83f-7042-9620-60d5530a6318",
+      "sessionId": "01a27971-b278-74c1-b105-def12c5de478",
+      "at": "2026-12-15T11:47:37.638Z",
+      "inputTokens": 253622,
+      "outputTokens": 2601,
+      "cacheReadTokens": 227691,
+      "totalTokens": 256223,
+      "delta": 256223
+    },
+    {
+      "id": "01a27987-95c5-7320-9e4c-415c0b4871ee",
+      "sessionId": "01a27971-b278-74c1-b105-def12c5de478",
+      "at": "2026-12-15T11:50:01.748Z",
+      "inputTokens": 709699,
+      "outputTokens": 7910,
+      "cacheReadTokens": 657931,
+      "totalTokens": 717609,
+      "delta": 717609
+    },
+    {
+      "id": "01a2798a-6280-7143-b736-ede606c73586",
+      "sessionId": "01a27971-b278-74c1-b105-def12c5de478",
+      "at": "2026-12-15T11:52:25.126Z",
+      "inputTokens": 410701,
+      "outputTokens": 2221,
+      "cacheReadTokens": 362336,
+      "totalTokens": 412922,
+      "delta": 412922
+    }
+  ]
+}

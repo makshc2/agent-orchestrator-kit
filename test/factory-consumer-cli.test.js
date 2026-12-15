@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -138,6 +138,30 @@ test('offline packed Factory operates in a separate consumer without kit sources
   assert.equal(result(['resume', 'demo'], 1).phase, 'exhausted');
   assert.equal(result(['verify', 'demo', '--reviewed'], 1).phase, 'exhausted');
   assert.equal(count(), 3);
+
+  ticket();
+  cpSync(join(cwd, change), join(cwd, 'openspec/changes/routed'), { recursive: true });
+  assert.equal(result(['intake', 'routed', 'request.json']).tier, 'Standard');
+  const local = { provider: 'grok', adapter: './direct.mjs' };
+  put('../providers.json', JSON.stringify({ Architect: local, Implementer: local, Reviewer: local }));
+  put('../direct.mjs', `
+    import fs from 'node:fs';
+    const { name, role } = JSON.parse(fs.readFileSync(0, 'utf8'));
+    fs.appendFileSync('../provider-calls', name + '/' + role);
+    console.log(JSON.stringify({ agent: 'PRIVATE session', summary: 'PRIVATE plan', tokens: 7, costMicros: 9 }));
+  `);
+  const command = ['run', 'routed', '--limits', '../limits.json'];
+  const providers = ['--providers', '../providers.json'];
+  for (const flags of [[], [...providers, '--adapter', '../direct.mjs']]) {
+    assert.equal(factory([...command, ...flags], 1), '');
+    assert.ok(!existsSync(join(dir, 'provider-calls')));
+  }
+  const routed = result([...command, ...providers]);
+  assert.equal(routed.phase, 'review');
+  assert.deepEqual(routed.usage, { tokens: 7, costMicros: 9 });
+  assert.match(routed.operator.operatorAction, /factory run routed --providers PROVIDERS\.json --limits LIMITS\.json/);
+  assert.doesNotMatch(JSON.stringify(routed), /PRIVATE|direct\.mjs/);
+  assert.equal(readFileSync(join(dir, 'provider-calls'), 'utf8'), 'routed/Architect');
   assert.ok(!existsSync(join(cwd, 'decoy')));
   assert.deepEqual(snapshot(), before);
 });

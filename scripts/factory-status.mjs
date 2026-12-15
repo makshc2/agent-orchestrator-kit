@@ -15,7 +15,7 @@ export function validName(name) {
 }
 
 // Every action names a literal command, so the direct scripts and the installed CLI each get their own spelling.
-function commands(name, prefix, tier) {
+function commands(name, prefix, tier, providers) {
   const script = prefix === SCRIPT_PREFIX;
   const kit = script ? 'node bin/agent-orchestrator.js ' : 'npx agent-orchestrator-kit ';
   return {
@@ -25,7 +25,9 @@ function commands(name, prefix, tier) {
     status: kit + 'factory status ' + name,
     watch: kit + 'factory watch ' + name,
     gate: kit + 'gate-check --review ' + name,
-    run: script ? 'node scripts/factory-agents.mjs run ' + name + ' ADAPTER.mjs LIMITS.json'
+    providers,
+    run: providers ? INSTALLED_PREFIX + 'run ' + name + ' --providers PROVIDERS.json --limits LIMITS.json'
+      : script ? 'node scripts/factory-agents.mjs run ' + name + ' ADAPTER.mjs LIMITS.json'
       : prefix + 'run ' + name + ' --adapter ADAPTER.mjs --limits LIMITS.json',
   };
 }
@@ -38,7 +40,7 @@ const INSPECT = {
 };
 const terminal = (c, why, manual) => 'Terminal for the role run: ' + why + ', so Factory run launches nothing more for '
   + c.name + '. Continue by hand: ' + manual;
-const rerun = c => c.run + ' with the same adapter and limits';
+const rerun = c => c.run + (c.providers ? ' with the same provider map and limits' : ' with the same adapter and limits');
 
 // Each row: what has just finished, then the action. x carries reason, role and the by-hand continuation.
 export const WORKFLOW_PHASES = {
@@ -56,7 +58,8 @@ export const WORKFLOW_PHASES = {
   failed: ['verify (failed)', c => 'Inspect evidence with ' + c.report + ', then ' + c.cmd('resume')],
 };
 export const AGENT_PHASES = {
-  uncertain: [null, (c, x) => terminal(c, 'the reserved ' + x.role + ' call has no recorded result and is never replayed', x.manual)],
+  uncertain: [null, (c, x) => terminal(c, 'the reserved ' + x.role + ' call has '
+    + (c.providers ? 'no accepted result' : 'no recorded result') + ' and is never replayed', x.manual)],
   planning: ['Architect call (Tier 1 failed, repair pending)', rerun],
   review: ['Architect planning (Tier 1 passed)', c => '/opsx:review ' + c.name + ', then ' + rerun(c)],
   Implementer: ['Reviewer (changes requested)', rerun],
@@ -71,9 +74,9 @@ const RESUMABLE = ['planning', 'review', 'Implementer', 'Reviewer'];
 // Pure: maps saved state to what the operator must know. It never reads or writes anything.
 export function operatorStatus({
   name, prefix = INSTALLED_PREFIX, workflow = null, agents = null, hold = null, call = 'unknown', open = false, pid = null, reason, agentsNext,
-  refused, obstacle = null,
+  refused, obstacle = null, providers = false,
 } = {}) {
-  const c = commands(name, prefix, record(workflow) ? workflow.tier : undefined);
+  const c = commands(name, prefix, record(workflow) ? workflow.tier : undefined, agents ? agents.providers === true : providers);
   const unknown = operatorAction => ({ running: 'unknown', phase: 'unknown', finished: null, operatorAction, required: true });
   // No command can get past such a path, so the manual step comes before anything else.
   if (typeof obstacle === 'string' && obstacle) {
@@ -136,9 +139,10 @@ export function operatorStatus({
           + ' is running. If one is running in another terminal, wait; if none is, ' + stale,
     };
   }
+  const callResult = c.providers ? 'call (no accepted result)' : 'call (interrupted, result not recorded)';
   return {
     running: false, phase,
-    finished: inFlight ? (useAgents ? role + ' call (interrupted, result not recorded)' : 'verify (interrupted, attempt spent)') : finished,
+    finished: inFlight ? (useAgents ? role + ' ' + callResult : 'verify (interrupted, attempt spent)') : finished,
     operatorAction: hold ? 'Operator ' + hold + ' is active (pause and stop differ only in this label): ' + c.cmd('resume') + ' lifts it'
       : useAgents && RESUMABLE.includes(key) && typeof agentsNext === 'string' && agentsNext ? agentsNext + ', then ' + rerun(c)
         : rerunnable && typeof refused === 'string' && refused ? refused + ', then ' + rerun(c) : row,

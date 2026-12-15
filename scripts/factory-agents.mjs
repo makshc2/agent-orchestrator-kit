@@ -5,6 +5,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { workflow } from './factory-workflow.mjs';
 import { executorLabel, openJournal } from './factory-live.mjs';
+import { dispatchProvider, loadProviders } from './factory-providers.mjs';
 import { SCRIPT_PREFIX, markRunning, operatorFor, readHold, validName } from './factory-status.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -239,10 +240,11 @@ function handoff(run, name, tier, prefix = SCRIPT_PREFIX) {
 
 function conduct(argv, {
   cwd = root, timeout = 300000, start = workflow, checkPlan = checkTier1, commandPrefix = SCRIPT_PREFIX, journal = null,
+  providers = false,
 } = {}) {
   const [command, name, adapter, config] = argv;
   if (argv.length !== 4 || command !== 'run' || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name)
-      || name.length > 100 || name === 'archive' || !isAbsolute(adapter) || !adapter.endsWith('.mjs')) {
+      || name.length > 100 || name === 'archive' || !isAbsolute(adapter) || (!providers && !adapter.endsWith('.mjs'))) {
     throw Error('Invalid arguments');
   }
   const dir = join(cwd, '.agents/factory');
@@ -251,19 +253,23 @@ function conduct(argv, {
   const { identity, tier, phase } = read(intakeFile);
   if (!['Standard', 'Strict'].includes(tier) || !text(identity, 65536)) throw Error('Invalid intake');
   const limits = limitsFrom(config);
-  note(() => journal?.start(limits, executorLabel(adapter)));
+  note(() => journal?.start(limits, providers ? 'adapter' : executorLabel(adapter)));
   // Bind the report format so stripping a new breakdown cannot imitate a legacy run.
   const legacy = existsSync(file) && read(file)?.byRole === undefined;
-  const fingerprint = () => {
+  const fingerprint = map => {
     const intake = read(intakeFile);
-    const parts = [name, intake.identity, intake.tier, adapter, hash(readFileSync(adapter)), limitsFrom(config)];
+    const source = providers ? ['providers-v1', map.binding] : [adapter, hash(readFileSync(adapter))];
+    const parts = [name, intake.identity, intake.tier, ...source, limitsFrom(config)];
     if (!legacy) parts.push('byRole');
     return hash(JSON.stringify(parts));
   };
-  const binding = fingerprint();
+  const map = providers ? loadProviders(adapter) : null;
+  const binding = fingerprint(map);
   const state = existsSync(file) ? loadRun(file, binding, limits) : null;
+  if (state && (state.providers === true) !== providers) throw Error('Provider mode changed');
   if (!state && phase !== 'proposal') throw Error('Expected proposal intake');
   const run = state ?? {
+    ...(providers && { providers: true }),
     byRole: Object.fromEntries(roles.map(role => [role, { attempts: 0, tokens: 0, costMicros: 0 }])),
     binding, phase: 'Architect', usage: { tokens: 0, costMicros: 0 }, previous: null, repairs: 0, planningRepairs: 0,
   };
@@ -314,7 +320,7 @@ function conduct(argv, {
       }
       run.plan = { digest: plan.digest, startedAt: plan.startedAt };
     }
-    if (fingerprint() !== binding) throw Error('Binding changed');
+    if (fingerprint(providers ? loadProviders(adapter) : null) !== binding) throw Error('Binding changed');
     // Only a durable, validated reply can clear this reservation.
     if (feedback) run.planningRepairs++;
     run.phase = 'uncertain';
@@ -322,13 +328,16 @@ function conduct(argv, {
     const row = run.byRole?.[role];
     if (row && !count(++row.attempts)) throw Error('Attempt overflow');
     save(file, run);
-    note(() => journal?.callOpen(role, run.phase));
+    const route = map?.routes[role];
+    note(() => journal?.callOpen(role, run.phase, route?.provider));
     let recorded = false;
     try {
-      const reply = dispatch(cwd, adapter, {
+      const request = {
         name, identity, tier, role, changeDir: join(cwd, 'openspec/changes', name),
         previous: feedback ?? run.previous, remaining,
-      }, timeout);
+      };
+      const reply = providers ? dispatchProvider(route, request, { cwd, timeout }) : dispatch(cwd, adapter, request, timeout);
+      if (providers) reply.agent = hash(reply.agent.trim());
       const overflow = new Set();
       run.usage = account(run.usage, reply, overflow);
       if (row) Object.assign(row, account(row, reply, overflow));
@@ -348,6 +357,8 @@ function conduct(argv, {
         run.previous = 'Budget stop';
       } else if (overflow.size) {
         return handoff(run, name, tier, commandPrefix);
+      } else if (providers && role === 'Reviewer' && !['APPROVE', 'REQUEST CHANGES'].includes(reply.verdict)) {
+        throw Error('Invalid reviewer verdict');
       } else if (role === 'Architect') {
         run.previous = feedback === '' ? reply.summary : 'Planning check failed';
         if (feedback && run.planningRepairs < 2) {
@@ -363,9 +374,14 @@ function conduct(argv, {
       }
       delete run.reserved;
       save(file, run);
-    } catch {
+    } catch (error) {
       if (!recorded) note(() => journal?.callUnknown());
-      return handoff(loadRun(file, binding, limits), name, tier, commandPrefix);
+      const saved = loadRun(file, binding, limits);
+      if (providers && saved.phase === 'uncertain') {
+        const reason = error.code === 'PROVIDER_LAUNCH' ? 'launch failed' : 'response could not be accepted';
+        return result('uncertain', saved, role + ' provider ' + reason + '. Inspect the role and OpenSpec files manually without replay.');
+      }
+      return handoff(saved, name, tier, commandPrefix);
     }
     if (run.phase === 'review') break;
   }
@@ -389,12 +405,15 @@ export function runAgents(argv, options = {}) {
   let output;
   try {
     output = conduct(argv, { ...options, journal });
-    note(() => journal.finish(output.phase));
+  } catch (error) {
+    if (!options.providers) throw error;
+    output = result('blocked', null, 'Check provider map, adapter, intake, limits and checkpoint before continuing');
   } finally {
+    if (output) note(() => journal.finish(output.phase));
     end();
   }
   const agentsNext = output.phase === 'blocked' ? output.next : undefined;
-  return { ...output, operator: operatorFor(cwd, name, { prefix, agentsNext }) };
+  return { ...output, operator: operatorFor(cwd, name, { prefix, agentsNext, providers: options.providers }) };
 }
 
 // A refused run still tells the operator what is running and what to do.
