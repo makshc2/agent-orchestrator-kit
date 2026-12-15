@@ -1247,6 +1247,13 @@ Every change accumulates git-tracked `openspec/changes/<name>/metrics.json` — 
 
 Schema v2 stores compact `sourceIds`, `sourceTotals`, and `byModel` per session instead of `sessions[].sources`. This is **BREAKING** for readers of the old event arrays. v1 files are normalized in memory without rewriting; run `npx agent-orchestrator-kit metrics <name> --migrate` for a schema-only rewrite that preserves existing numeric fields and aggregates.
 
+**Historical spend warnings.** `metrics <name>` writes warnings about unreliable token totals and derived cost estimates to stderr in text, `--json` and `--summary-json` modes. Reading metrics leaves stdout, recorded amounts and ledger files unchanged.
+
+- **Codex** — A source key without a corresponding `sourceSessions` entry can reflect [older accounting that combined multiple threads](docs/spec-reviewer-tokens.md). The warning flags a risk regardless of the date. It cannot establish whether that source was counted twice.
+- **Claude** — The warning counts distinct rows shared with other active or archived changes in this project copy. In the [five archived ledgers examined](docs/claude-spend-attribution.md), four shared the same five rows. The fifth had no overlap. Avoid adding totals across affected changes. The ledgers cannot establish which change owns each row.
+
+These checks use compact v2 adapter records with unambiguous platform evidence. Missing or unreadable records can hide overlaps. A silent read does not certify the totals.
+
 - **`session.model`** — source product id wins when any collected source has a model; `--model` / `AOK_MODEL` apply only when sources have no model. Never a Closed role.
 - **Session start** — `handoff --restore` writes a `pending` marker (`startedAt`, expected role).
 - **Session end** — `handoff <name>` closes the pending session. Its collect lower bound is `--started-at` or `pending.startedAt` minus 120 seconds; without either it is the previous `endedAt`, or `createdAt` for the first session, with no open-ended scan. Amp usage totals and fresh Cost are authoritative; Claude JSONL is deduplicated by `message.id` across every `metrics.json` of the project copy (active changes and the archive): the first ledger written owns a row and later changes skip it with a stderr note. Collection includes subagents and accepts cwd descendants; an unreadable sibling ledger stops Claude collection for that run. Claude uses a versioned Anthropic list-price estimate with cache split; Amp without Cost uses the same model table or the $3/$15 fallback. Estimates never enter billed `costUsd`.

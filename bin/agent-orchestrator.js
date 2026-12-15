@@ -6514,7 +6514,7 @@ program
     }
 
     const metrics = loadMetricsFile(filePath, name, nowUtcIso());
-    warnAttribution(projectDir, metrics);
+    warnAttribution(projectDir, metrics, filePath);
     if (opts.migrate) {
       saveMetricsFile(filePath, metrics);
       if (!opts.json && !opts.summaryJson) {

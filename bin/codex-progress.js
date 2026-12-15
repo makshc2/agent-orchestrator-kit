@@ -38,21 +38,25 @@ function directories(root) {
   }
 }
 
-function* projectLedgers(cwd, unreadable) {
+function* projectLedgers(cwd, unreadable, visit) {
   const root = join(cwd, 'openspec', 'changes');
   for (const dir of directories(root)) {
     const folders = dir === 'archive' ? directories(join(root, dir)).map(name => join(dir, name)) : [dir];
     for (const folder of folders) {
+      const filePath = join(root, folder, 'metrics.json');
+      let data;
       try {
-        const data = JSON.parse(readFileSync(join(root, folder, 'metrics.json'), 'utf8'));
+        data = JSON.parse(readFileSync(filePath, 'utf8'));
         if (!Array.isArray(data?.sessions)) throw new Error('invalid ledger');
-        yield data;
       } catch (error) {
         if (error.code !== 'ENOENT') {
           console.error('metrics: skipped unreadable metrics.json in', folder);
           if (Array.isArray(unreadable)) unreadable.push(folder);
         }
+        continue;
       }
+      visit?.(data, filePath);
+      yield data;
     }
   }
 }
@@ -200,7 +204,30 @@ export function attributeCodex(cwd, metrics, sources) {
   return result;
 }
 
-export function warnAttribution(cwd, metrics) {
+const dictionary = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const nonempty = value => typeof value === 'string' && value.trim().length > 0;
+
+function historicalPlatform(session) {
+  if (!dictionary(session) || session.spendSource !== 'adapter' || Object.hasOwn(session, 'sources')) return null;
+  const { byModel = [], platform } = session;
+  if (!Array.isArray(byModel)) return null;
+  if (!byModel.length) return platform;
+  const first = byModel[0]?.platform;
+  if (platform !== undefined && platform !== first) return null;
+  return byModel.every(row => row?.platform === first) ? first : null;
+}
+
+function* historicalSourceIds(session) {
+  for (const id of rows(session.sourceIds)) {
+    if (nonempty(id)) yield id;
+  }
+  if (!dictionary(session.sourceTotals)) return;
+  for (const [id, total] of Object.entries(session.sourceTotals)) {
+    if (nonempty(id) && counter(total)) yield id;
+  }
+}
+
+export function warnAttribution(cwd, metrics, filePath) {
   for (const session of metrics.sessions) {
     const models = rows(session.byModel);
     if (!counter(session.totalTokens) || !models.length || !models.every(r => counter(r?.totalTokens))) continue;
@@ -209,9 +236,43 @@ export function warnAttribution(cwd, metrics) {
       console.error(`metrics: ${session.role} (${session.spendSource}) session=${session.totalTokens} byModel=${total}`);
     }
   }
-  for (const ledger of projectLedgers(cwd)) {
+  let legacyCodex = false;
+  const targetClaude = new Set();
+  const otherClaude = new Set();
+  function inspectHistory(ledger, path) {
+    if (ledger.version !== 2 || !nonempty(ledger.change)) return;
+    const target = path === filePath;
+    if (target !== (ledger.change === metrics.change)) return;
+    for (const session of ledger.sessions) {
+      const platform = historicalPlatform(session);
+      if (platform !== 'claude' && platform !== 'codex') continue;
+      const { sourceSessions = {} } = session;
+      if (!dictionary(sourceSessions)) continue;
+      if (platform === 'claude') {
+        if (Object.keys(sourceSessions).length) continue;
+        const ids = target ? targetClaude : otherClaude;
+        for (const id of historicalSourceIds(session)) ids.add(id);
+      } else if (target && !legacyCodex) {
+        for (const id of historicalSourceIds(session)) {
+          if (Object.hasOwn(sourceSessions, id)) continue;
+          legacyCodex = true;
+          break;
+        }
+      }
+    }
+  }
+  for (const ledger of projectLedgers(cwd, undefined, inspectHistory)) {
     for (const event of rows(ledger.codexOverlaps)) {
       if (event?.first === metrics.change || event?.second === metrics.change) warnOverlap(event);
     }
+  }
+  if (legacyCodex) {
+    console.error('metrics: Codex historical tokens and derived estimates may be unreliable (legacy source format)');
+  }
+  let shared = 0;
+  for (const id of targetClaude) if (otherClaude.has(id)) shared++;
+  if (shared) {
+    const unit = shared === 1 ? 'row' : 'rows';
+    console.error(`metrics: Claude historical tokens and derived estimates may be unreliable (${shared} shared ${unit} across changes)`);
   }
 }
