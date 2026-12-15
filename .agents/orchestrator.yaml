@@ -1,5 +1,5 @@
 verifier:
-  test_command: node --test --test-concurrency=1 test/*.test.js
+  test_command: node --test --test-concurrency=2 test/*.test.js
 hooks:
   enabled: true
   mode: observe

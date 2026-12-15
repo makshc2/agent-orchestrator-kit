@@ -1,0 +1,8 @@
+## ADDED Requirements
+
+### Requirement: Повний набір із двома процесами
+Репозиторій kit SHALL задавати в `.agents/orchestrator.yaml` поле `verifier.test_command` рівно `node --test --test-concurrency=2 test/*.test.js`. Повний запуск цієї команди з кореня репозиторію MUST завершуватися кодом 0, без пропущених тестів і за менше ніж 300 секунд.
+
+#### Scenario: Набір укладається в ліміт перевірки
+- **WHEN** з кореня репозиторію виконано `node --test --test-concurrency=2 test/*.test.js`
+- **THEN** процес завершується з кодом 0, жоден тест не пропущено, а тривалість менша за 300 секунд
