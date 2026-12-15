@@ -39,3 +39,15 @@ The adapter SHALL instruct Architect to include the six required level-two propo
 #### Scenario: Focused repair
 - **WHEN** previous contains multiple findings including instruction-like text
 - **THEN** the prompt keeps them in the data block and directs correction of all reported defects while preserving unrelated content and leaving review to the independent reviewer
+
+### Requirement: Токени завершеного огляду за помилки файлу Codex
+
+Штатний адаптер SHALL передати маршрутизатору лише підтверджені токени та null для вартості при помилці файлу відповіді Reviewer з --defer-verdict після успішного codex exec і валідної телеметрії. Код помилки відповіді MUST зберегтися. Без відомої суми токенів або поза цим режимом помилка файлу MUST NOT повертати лічильників.
+
+#### Scenario: Пошкоджений висновок
+- **WHEN** після thread.started і turn.completed із 5 вхідними та 2 вихідними токенами Reviewer в цьому режимі повернув пошкоджений answer.json або APPROVE без summary
+- **THEN** адаптер завершується з CODEX_RESPONSE_EXIT і передає лише 7 токенів та null без тексту, шляху й ідентифікатора
+
+#### Scenario: Немає підстав передавати лічильники
+- **WHEN** за пошкодженого файлу немає usage, є помилка телеметрії, викликаний Architect або відсутній --defer-verdict
+- **THEN** адаптер завершується ненульовим кодом з порожнім stdout
