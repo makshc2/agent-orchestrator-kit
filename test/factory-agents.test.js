@@ -323,6 +323,24 @@ test('cumulative role caps and unspent review reserve survive repairs and key re
   assert.deepEqual(f.run(), out);
 });
 
+test('a second Reviewer can use the global balance after the first spends the full reserve', t => {
+  const limits = { repairs: 1, tokens: 20, costMicros: 30, reviewerReserve: { tokens: 3, costMicros: 5 } };
+  const f = reviewed(t, { limits, behavior: repair });
+
+  const out = f.run();
+  const calls = f.calls();
+
+  assert.equal(out.phase, 'verify');
+  assert.deepEqual(calls.map(c => c.role), ['Architect', 'Implementer', 'Reviewer', 'Implementer', 'Reviewer']);
+  assert.deepEqual(calls[1].remaining, { tokens: 14, costMicros: 20, repairs: 1 });
+  assert.deepEqual(calls[3].remaining, { tokens: 11, costMicros: 15, repairs: 0 });
+  assert.deepEqual(calls[4].remaining, { tokens: 8, costMicros: 10, repairs: 0 });
+  assert.deepEqual(out.byRole.Reviewer, { attempts: 2, tokens: 6, costMicros: 10 });
+  assert.deepEqual(out.usage, { tokens: 15, costMicros: 25 });
+  assert.deepEqual(f.run(), out);
+  assert.deepEqual(f.calls(), calls);
+});
+
 test('role-only and global final caps override approval and allow exact consumption', t => {
   for (const cap of [2, 3, 4]) {
     const f = reviewed(t, { limits: { repairs: 0, roles: { Reviewer: { tokens: cap } } }, behavior: repair });
