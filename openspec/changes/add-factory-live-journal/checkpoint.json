@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "change": "add-factory-live-journal",
+  "seq": 5,
+  "savedAt": "2026-12-15T11:35:28.997Z",
+  "role": null,
+  "done": "Strict full PASS 1003/1003 за 282,48 с, skipped 0, 8/8 вимог",
+  "blocked": "",
+  "next": "factory resume",
+  "task": "2.1",
+  "decisions": [],
+  "snapshot": {
+    "tasks": {
+      "total": 4,
+      "done": 4
+    },
+    "review": "APPROVE",
+    "head": "047cf95dfc558d9651f8983142a0fd6ebcccc1f1",
+    "handoffSha256": null
+  },
+  "contentDigest": "0d365f6feb04f97df7a0df2804bd6732ac6d6310884317a59f60888941dccbf1",
+  "digest": "2e4ce8ce1734b59fb285f28b5aa392f0bfc13a4ad8398306ff62a22cfd4c6db6"
+}
