@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { workflow } from '../scripts/factory-workflow.mjs';
 import { runAgents } from '../scripts/factory-agents.mjs';
-import { buildPrompt, executeCodex } from '../scripts/factory-codex-adapter.mjs';
+import { buildPrompt, CODEX_RESPONSE_EXIT, executeCodex } from '../scripts/factory-codex-adapter.mjs';
 
 function fixture(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'codex-adapter-'));
@@ -96,16 +96,18 @@ function fakeCli(t) {
     if (mode === 'bad-verdict') answer.verdict = 'OK';
     if (mode === 'empty') answer.summary = ' ';
     if (mode === 'long') answer.summary = 'x'.repeat(4097);
-    fs.writeFileSync(value('--output-last-message'), mode === 'large-file' ? ' '.repeat(70000) + JSON.stringify(answer) : JSON.stringify(answer));
+    const output = process.env.FAKE_CODEX_ANSWER ?? JSON.stringify(answer);
+    fs.writeFileSync(value('--output-last-message'), mode === 'large-file' ? ' '.repeat(70000) + output : output);
     if (mode === 'malformed') console.log('PRIVATE');
     if (mode !== 'no-thread') console.log(JSON.stringify({ type: 'thread.started', thread_id: 'session-' + number }));
     if (mode === 'failed-turn') console.log(JSON.stringify({ type: 'turn.failed' }));
-    const usage = { input_tokens: 7, cached_input_tokens: 3, output_tokens: 2 };
+    const usage = { input_tokens: Number(process.env.FAKE_CODEX_INPUT_TOKENS ?? 7), cached_input_tokens: 3, output_tokens: 2 };
     if (mode === 'overflow') usage.input_tokens = Number.MAX_SAFE_INTEGER;
     if (mode !== 'incomplete') console.log(JSON.stringify({ type: 'turn.completed', usage: mode === 'unknown' ? undefined : usage }));
+    if (mode === 'bad-tail') console.log('PRIVATE');
   `, { mode: 0o700 });
   const calls = () => readFileSync(join(cwd, 'calls'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  const run = (mode, request = f.request) => spawnSync(process.execPath, [adapter], {
+  const run = (mode, request = f.request, args = []) => spawnSync(process.execPath, [adapter, ...args], {
     cwd, env: { ...env, MODE: mode }, encoding: 'utf8', input: JSON.stringify(request), timeout: 5000,
   });
   return { ...f, env, calls, run };
@@ -143,6 +145,39 @@ test('adapter rejects invalid input before launch and suppresses errors on ambig
   }
   assert.throws(() => executeCodex(f.request, { cwd: f.cwd, env: { ...f.env, MODE: 'hang' }, timeout: 200 }));
   for (const { argv } of f.calls()) assert.ok(!existsSync(argv[argv.indexOf('--output-schema') + 1]));
+});
+
+const brokenAnswer = '{"summary":"PRIVATE"';
+for (const [reason, answer] of [['invalid JSON', brokenAnswer], ['APPROVE without summary', '{"verdict":"APPROVE"}']]) {
+  test(`codex-review-usage returns only confirmed tokens for ${reason}`, t => {
+    const f = fakeCli(t);
+    f.env.FAKE_CODEX_ANSWER = answer;
+    f.env.FAKE_CODEX_INPUT_TOKENS = '5';
+    const result = f.run('success', f.request, ['--defer-verdict']);
+    assert.equal(result.status, CODEX_RESPONSE_EXIT);
+    assert.equal(result.stderr.trim(), 'Codex adapter failed');
+    assert.ok(result.stdout.trim(), 'expected usage on stdout');
+    assert.deepEqual(JSON.parse(result.stdout), { tokens: 7, costMicros: null });
+    const [{ argv }] = f.calls();
+    assert.ok(!existsSync(argv[argv.indexOf('--output-last-message') + 1]));
+  });
+}
+
+test('codex-review-usage withholds unconfirmed tokens and excludes other invocations', t => {
+  const f = fakeCli(t);
+  f.env.FAKE_CODEX_ANSWER = brokenAnswer;
+  const defer = ['--defer-verdict'];
+  for (const [mode, request, args] of [
+    ['unknown', f.request, defer],
+    ['bad-tail', f.request, defer],
+    ['success', { ...f.request, role: 'Architect' }, defer],
+    ['success', f.request, []],
+  ]) {
+    const result = f.run(mode, request, args);
+    assert.ok(result.status > 0, mode);
+    assert.equal(result.stdout, '', mode);
+    assert.equal(result.stderr.trim(), 'Codex adapter failed', mode);
+  }
 });
 
 test('conductor runs a complete isolated repair and reuses the recorded handoff', t => {

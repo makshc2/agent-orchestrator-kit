@@ -607,6 +607,47 @@ test('the final charge precedes approval, and budget stops survive run and resum
   }
 });
 
+test('reply-usage: a reserved Cursor review without a summary is charged once across resume and run', t => {
+  const usage = { tokens: 7, costMicros: 9 };
+  const f = pilot(t, {
+    providers: true, executors: { ...labels('grok'), Reviewer: 'cursor' },
+    replies: [usage, usage], durations: [1, 2, 3.25],
+  });
+  put(f.map, { ...read(f.map), Reviewer: { provider: 'cursor' } });
+  writeFileSync(join(f.cwd, 'cursor-agent'), `#!${process.execPath}
+    const fs = require('node:fs');
+    const calls = JSON.parse(fs.readFileSync('calls.json'));
+    const { reserved, taskBudget } = JSON.parse(fs.readFileSync('.agents/factory/agents/demo.json'));
+    calls.push({ reserved, charges: taskBudget.charges.length });
+    fs.writeFileSync('calls.json', JSON.stringify(calls));
+    console.log(JSON.stringify({
+      type: 'result', is_error: false, session_id: 'PRIVATE-review', usage: { total_tokens: 7 }, costMicros: 9,
+      result: JSON.stringify({ verdict: 'REQUEST CHANGES' }),
+    }));
+  `, { mode: 0o700 });
+  const path = process.env.PATH;
+  t.after(() => { process.env.PATH = path; });
+  process.env.PATH = f.cwd;
+
+  assert.equal(f.run().phase, 'review');
+  assert.equal(f.run().phase, 'uncertain');
+  const saved = read(f.agents);
+  assert.deepEqual(f.calls().slice(2), [{ reserved: 'Reviewer', charges: 2 }]);
+  assert.deepEqual(saved.taskBudget.charges, [
+    { role: 'Architect', ...usage, timeMs: 1 }, { role: 'Implementer', ...usage, timeMs: 2 },
+    { role: 'Reviewer', ...usage, timeMs: 4 },
+  ]);
+  assert.deepEqual([saved.phase, saved.reserved, saved.repairs, saved.timeMs], ['uncertain', 'Reviewer', 0, 7]);
+  assert.deepEqual(saved.byRole.Reviewer, { attempts: 1, ...usage });
+  assert.deepEqual(saved.usage, { tokens: 21, costMicros: 27 });
+
+  f.invoke('resume');
+  assert.deepEqual(read(f.agents), saved);
+  assert.equal(f.run().phase, 'uncertain');
+  assert.deepEqual(read(f.agents), saved);
+  assert.equal(f.calls().length, 3);
+});
+
 test('a refused change to the limits cannot replace the approved live balance', t => {
   const f = pilot(t, { limits: { tokens: 80, repairs: 1 } });
   assert.equal(f.run().phase, 'review');

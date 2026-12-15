@@ -316,7 +316,7 @@ function conduct(argv, {
         run.timeMs = count(total) ? total : null;
         run.taskBudget.charges.push({ role, tokens: reply.tokens, costMicros: reply.costMicros, timeMs });
       }
-      if (providers) reply.agent = hash(reply.agent.trim());
+      if (providers && !reply.usageOnly) reply.agent = hash(reply.agent.trim());
       const overflow = new Set();
       run.usage = account(run.usage, reply, overflow);
       if (row) Object.assign(row, account(row, reply, overflow));
@@ -329,6 +329,8 @@ function conduct(argv, {
           || meters.some(k => remaining[k] !== undefined && (reply[k] === null || reply[k] > remaining[k]))) {
         run.phase = 'budget';
         run.previous = 'Budget stop';
+      } else if (providers && reply.usageOnly) {
+        throw Error('Invalid reviewer response');
       } else if (overflow.size) {
         return handoff(run, name, tier, commandPrefix);
       } else if (providers && role === 'Reviewer' && !['APPROVE', 'REQUEST CHANGES'].includes(reply.verdict)) {

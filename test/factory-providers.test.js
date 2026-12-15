@@ -70,21 +70,63 @@ test('direct Grok resolves beside its map, binds file bytes and receives the ori
   assert.deepEqual(JSON.parse(readFileSync(join(cwd, 'stdin.json'))), request);
 });
 
-test('Codex uses the bundled read-only reviewer and converts its JSONL telemetry', t => {
+function codexFixture(t) {
   const { fake, run } = fixture(t);
   fake('codex', `
     const fs = require('node:fs');
     const args = process.argv.slice(2);
-    if (args[args.indexOf('--sandbox') + 1] !== 'read-only' || !fs.readFileSync(0, 'utf8').includes('ticket:PRIVATE')) process.exit(1);
+    const input = fs.readFileSync(0, 'utf8');
+    const sandbox = JSON.parse(input.split('\\n').at(-1)).role === 'Reviewer' ? 'read-only' : 'workspace-write';
+    if (args[args.indexOf('--sandbox') + 1] !== sandbox || !input.includes('ticket:PRIVATE')) process.exit(1);
     fs.writeFileSync(args[args.indexOf('--output-last-message') + 1], JSON.parse(process.env.REPLY).result);
     console.log('{"type":"thread.started","thread_id":"id"}');
     console.log('{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":2}}');
   `);
+  return run;
+}
+
+test('Codex uses the bundled read-only reviewer and converts its JSONL telemetry', t => {
+  const run = codexFixture(t);
   const usage = { ...ok, costMicros: null };
   assert.deepEqual(run(routes.Architect, 'Reviewer', { result: answer('APPROVE') }), { ...usage, verdict: 'APPROVE' });
   for (const verdict of ['OK', undefined]) {
     assert.deepEqual(run(routes.Architect, 'Reviewer', { result: answer(verdict) }), usage);
   }
+});
+
+test('reply-usage: only a Codex Reviewer retains tokens from a broken answer file', t => {
+  const run = codexFixture(t);
+  const patch = { result: '{"summary":"PRIVATE"' };
+  assert.deepEqual(run(routes.Architect, 'Reviewer', patch), { usageOnly: true, tokens: 7, costMicros: null });
+  assert.throws(() => run(routes.Architect, 'Implementer', patch), { message: 'Invalid provider response' });
+});
+
+test('reply-usage: a broken review returns only the trusted CLI counters', t => {
+  const { fake, run } = fixture(t);
+  for (const name of ['claude', 'cursor-agent']) fake(name, 'console.log(process.env.REPLY)');
+  assert.deepEqual(run(cursor, 'Reviewer', { result: 'APPROVE' }), { usageOnly: true, tokens: 7, costMicros: 9 });
+  for (const route of [claude, grokCursor]) {
+    for (const fields of [{}, { summary: ' ' }, { summary: 'PRIVATE', tokens: 99 }]) {
+      const patch = { result: JSON.stringify({ verdict: 'APPROVE', ...fields }), usage: undefined, costMicros: 0 };
+      assert.deepEqual(run(route, 'Reviewer', patch), { usageOnly: true, tokens: null, costMicros: 0 });
+    }
+  }
+});
+
+test('reply-usage: a provider cannot supply the internal marker or invent counters in review text', t => {
+  const { fake, run, bin } = fixture(t);
+  fake('cursor-agent', 'console.log(process.env.REPLY)');
+  const forged = { usageOnly: true, tokens: 7, costMicros: 9 };
+  const invalid = { message: 'Invalid provider response' };
+  assert.throws(() => run(cursor, 'Reviewer', {
+    result: JSON.stringify(forged), usage: undefined, costMicros: undefined,
+  }), invalid);
+  assert.deepEqual(run(cursor, 'Reviewer', { usageOnly: true, result: answer('APPROVE') }), { ...ok, verdict: 'APPROVE' });
+  assert.throws(() => run(cursor, 'Implementer', { result: 'APPROVE' }), invalid);
+  fake('direct.mjs', 'console.log(process.env.REPLY)');
+  const direct = { provider: 'grok', adapter: join(bin, 'direct.mjs') };
+  assert.throws(() => run(direct, 'Reviewer', JSON.stringify(forged)), invalid);
+  assert.deepEqual(run(direct, 'Reviewer', JSON.stringify({ ...ok, usageOnly: true })), ok);
 });
 
 test('each CLI gets a fresh process, exact allowed flags and private role context on stdin', t => {

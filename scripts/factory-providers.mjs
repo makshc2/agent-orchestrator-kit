@@ -79,33 +79,51 @@ function cliReply(result, review) {
   const denials = result.permission_denials;
   check(denials === undefined || (Array.isArray(denials) && !denials.length));
   check(result.usage == null || (typeof result.usage === 'object' && !Array.isArray(result.usage)));
-  const reply = JSON.parse(result.result);
-  check(closed(reply, ['summary']) || (review && closed(reply, ['summary', 'verdict'])));
-  return {
-    ...reply, agent: result.session_id, tokens: result.usage?.total_tokens ?? null, costMicros: result.costMicros ?? null,
-  };
+  const agent = result.session_id;
+  const tokens = result.usage?.total_tokens ?? null;
+  const costMicros = result.costMicros ?? null;
+  check(text(agent, 128) && meter(tokens) && meter(costMicros));
+  try {
+    const reply = JSON.parse(result.result);
+    check(closed(reply, ['summary']) || (review && closed(reply, ['summary', 'verdict'])));
+    check(text(reply.summary, 4096));
+    return { ...reply, agent, tokens, costMicros };
+  } catch {
+    check(review && (tokens !== null || costMicros !== null));
+    return { usageOnly: true, tokens, costMicros };
+  }
 }
 
 export function dispatchProvider(route, request, { cwd = process.cwd(), timeout = 300000, env = process.env } = {}) {
   let child;
+  let invalidResponse;
   try {
     const { command, args, input } = invocation(route, request, cwd);
     child = spawnSync(command, args, {
       cwd, env, input, encoding: 'utf8', timeout, killSignal: 'SIGKILL', shell: false, maxBuffer: 4 * 1024 * 1024,
     });
-    const invalidResponse = route.provider === 'codex' && child.status === CODEX_RESPONSE_EXIT;
+    invalidResponse = route.provider === 'codex' && child.status === CODEX_RESPONSE_EXIT;
     if (child.error || (child.status !== 0 && !invalidResponse)) throw Error('Process failed');
   } catch {
     throw Object.assign(Error('Provider launch failed'), { code: 'PROVIDER_LAUNCH' });
   }
 
   try {
-    check(child.status === 0);
     const review = request.role === 'Reviewer';
     const result = JSON.parse(child.stdout);
-    const reply = route.provider === 'codex' || route.provider === 'grok' ? result : cliReply(result, review);
+    if (invalidResponse) {
+      check(review && closed(result, ['tokens', 'costMicros']) && result.costMicros === null
+        && result.tokens !== null && meter(result.tokens));
+      return { usageOnly: true, tokens: result.tokens, costMicros: null };
+    }
+    let reply = result;
+    if (route.provider === 'codex' || route.provider === 'grok') {
+      check(text(reply.agent, 128) && text(reply.summary, 4096) && meter(reply.tokens) && meter(reply.costMicros));
+    } else {
+      reply = cliReply(result, review);
+      if (reply.usageOnly) return reply;
+    }
     const { agent, summary, tokens, costMicros, verdict } = reply;
-    check(text(agent, 128) && text(summary, 4096) && meter(tokens) && meter(costMicros));
     // The conductor accounts for a completed review before checking its verdict.
     const response = { agent, summary, tokens, costMicros };
     if (route.provider === 'grok' && Number.isSafeInteger(reply.inputTokens) && reply.inputTokens >= 0

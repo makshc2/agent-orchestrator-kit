@@ -205,6 +205,8 @@ Read-only reporting also works before intake for an active change. Use `npx agen
 
 **Per-role providers.** After Standard or Strict intake, use `factory run NAME --providers FILE.json --limits LIMITS.json` to choose a separate executor for Architect, Implementer and Reviewer. Supply exactly one of `--providers` and `--adapter`. See [provider routing](docs/factory-provider-routing.md) for the map, permissions, Grok options and how to recover when usage is unknown.
 
+With `--providers`, Factory records confirmed Reviewer usage once even if the answer is unreadable or lacks a usable `summary`. This covers Claude, Cursor, Grok through Cursor and the built-in Codex route. For example, 7 tokens and 9 costMicros still count without approval. Missing values stay unknown. Invalid counters invalidate the usage report. A breached limit or an unknown capped value stops the run at `budget`. Otherwise inspect the `uncertain` call manually without replay. Direct Grok and `--adapter` keep their existing protocol.
+
 ### Live call monitoring
 
 `npx agent-orchestrator-kit factory status NAME --live [--json]` and `npx agent-orchestrator-kit factory watch NAME --live` add `Live NAME: …` lines after the operator line: role, executor (`adapter`, `codex`, `claude`, `cursor`, `grok-cursor` or `grok`), phase, action, call state, duration, last event, tokens in/out/total and the remaining budget (tokens, cost, repairs). With `--json`, `status` adds a `live` key; existing keys do not change. Without `--live` the output is byte-identical. `watch --live` prints the live lines when role, action, token state or numbers, remaining budget, `running` or the plan check change, not when only the duration grows. Both commands only read files and exit with the same codes as before.

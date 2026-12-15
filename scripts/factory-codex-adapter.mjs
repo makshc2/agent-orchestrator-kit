@@ -62,7 +62,12 @@ export function buildPrompt(request, cwd = process.cwd()) {
 
 const verdicts = ['APPROVE', 'REQUEST CHANGES'];
 export const CODEX_RESPONSE_EXIT = 2;
-class CodexResponseError extends Error {}
+class CodexResponseError extends Error {
+  constructor(tokens) {
+    super('Invalid Codex response');
+    if (count(tokens)) this.usage = { tokens, costMicros: null };
+  }
+}
 
 function schemaFor(review) {
   const properties = { summary: { type: 'string' } };
@@ -101,6 +106,7 @@ export function executeCodex(request, { cwd = process.cwd(), timeout = 240000, e
   const schema = schemaFor(review);
   const dir = mkdtempSync(join(tmpdir(), 'factory-codex-'));
   let codexSucceeded = false;
+  let usage;
   try {
     const schemaPath = join(dir, 'schema.json');
     const last = join(dir, 'answer.json');
@@ -115,7 +121,7 @@ export function executeCodex(request, { cwd = process.cwd(), timeout = 240000, e
     });
     check(!child.error && child.status === 0);
     codexSucceeded = true;
-    const usage = telemetry(child.stdout);
+    usage = telemetry(child.stdout);
     const info = lstatSync(last);
     check(info.isFile() && info.size <= 64 * 1024);
     const reply = JSON.parse(readFileSync(last, 'utf8'));
@@ -128,7 +134,7 @@ export function executeCodex(request, { cwd = process.cwd(), timeout = 240000, e
     if (review) check(verdicts.includes(reply.verdict));
     return { ...usage, ...reply };
   } catch (error) {
-    if (deferVerdict && codexSucceeded) throw new CodexResponseError('Invalid Codex response');
+    if (deferVerdict && codexSucceeded) throw new CodexResponseError(review ? usage?.tokens : null);
     throw error;
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -141,6 +147,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     console.log(JSON.stringify(executeCodex(request, { deferVerdict: process.argv[2] === '--defer-verdict' })));
   } catch (error) {
     console.error('Codex adapter failed');
+    if (error instanceof CodexResponseError && error.usage) console.log(JSON.stringify(error.usage));
     process.exitCode = error instanceof CodexResponseError ? CODEX_RESPONSE_EXIT : 1;
   }
 }

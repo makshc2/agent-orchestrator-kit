@@ -47,12 +47,14 @@ function fixture(t, { map = routes, limits = {}, replies = {} } = {}) {
     const verdict = role === 'Reviewer' ? 'APPROVE' : undefined;
     if (patch === 'exit-2') {
       console.error('PRIVATE launch diagnostics');
+      console.log(JSON.stringify({ tokens: 7, costMicros: null }));
       process.exitCode = 2;
     } else if (cli === 'codex') {
       const last = process.argv[process.argv.indexOf('--output-last-message') + 1];
-      fs.writeFileSync(last, patch === 'corrupt' ? '{"summary":"PRIVATE malformed"' : JSON.stringify({ summary, verdict }));
+      const badUsage = patch === 'bad-usage';
+      fs.writeFileSync(last, patch === 'corrupt' || badUsage ? '{"summary":"PRIVATE malformed"' : JSON.stringify({ summary, verdict }));
       console.log(JSON.stringify({ type: 'thread.started', thread_id: agent }));
-      console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 5, output_tokens: 2 } }));
+      console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 5, output_tokens: badUsage ? -1 : 2 } }));
     } else if (cli === 'direct') console.log(JSON.stringify({
       agent, summary, verdict, tokens: 7, inputTokens: 5, outputTokens: 2, costMicros: 9, ...patch,
     }));
@@ -202,6 +204,81 @@ for (const verdict of [undefined, 'OK']) {
     assert.deepEqual(retry.byRole, output.byRole);
     assert.deepEqual(read(f.checkpoint), saved);
     assert.equal(f.calls().length, 3);
+  });
+}
+
+const exact = { tokens: 21, reviewerReserve: { tokens: 7 } };
+function checkReview(t, provider, reply, {
+  limits = exact, phase = 'uncertain', tokens = 7, costMicros = 9, state = 'reported',
+} = {}) {
+  const Reviewer = provider === 'grok-cursor' ? routes.Reviewer : { provider };
+  const f = fixture(t, { map: { ...routes, Reviewer }, limits, replies: { Reviewer: reply } });
+  if (provider === 'codex') f.install('codex');
+  assert.equal(f.run().phase, 'review');
+  f.approve();
+
+  const output = f.run();
+  const saved = read(f.checkpoint);
+  const journal = f.journal();
+  const call = journal.calls.at(-1);
+  assert.deepEqual([output.phase, saved.phase, journal.final.phase, saved.repairs], [phase, phase, phase, 0]);
+  assert.deepEqual(output.byRole.Reviewer, { attempts: 1, tokens, costMicros });
+  assert.deepEqual(output.usage, {
+    tokens: tokens === null ? null : 14 + tokens,
+    costMicros: costMicros === null ? null : 18 + costMicros,
+  });
+  assert.deepEqual(saved.usage, output.usage);
+  assert.deepEqual(saved.byRole, output.byRole);
+  assert.deepEqual([call.role, call.executor, call.tokens.state, call.tokens.total],
+    ['Reviewer', provider, state, state === 'reported' ? tokens : null]);
+  assert.ok(call.endedAt > 0);
+  assert.doesNotMatch(JSON.stringify(saved), /SESSION-|PRIVATE malformed|PRIVATE review/);
+  if (phase === 'uncertain') {
+    assert.equal(saved.reserved, 'Reviewer');
+    assert.equal(saved.previous, 'PRIVATE Implementer');
+    assert.match(output.next, reply === 'exit-2' ? /Reviewer.*launch failed/ : /Reviewer.*response could not be accepted/);
+    assert.match(output.next, /OpenSpec.*manually without replay/);
+    assert.doesNotMatch(output.next, /factory-codex-|answer\.json/);
+  }
+  assert.equal(f.run().phase, phase);
+  assert.deepEqual(read(f.checkpoint), saved);
+  assert.deepEqual(f.calls().map(c => c.role), ['Architect', 'Implementer', 'Reviewer']);
+}
+
+test('reply-usage: Cursor text APPROVE consumes exactly the remaining tokens and cost once', t => {
+  checkReview(t, 'cursor', { result: 'APPROVE' }, { limits: { ...exact, costMicros: 27 } });
+});
+
+test('reply-usage: Codex charges known tokens once for a broken answer file', t => {
+  checkReview(t, 'codex', 'corrupt', { costMicros: null });
+});
+
+test('reply-usage: zero cost without tokens closes the review without accepting its verdict', t => {
+  const limits = { tokens: undefined, reviewerReserve: undefined, costMicros: 27 };
+  for (const [provider, fields] of [
+    ['claude', {}], ['grok-cursor', { summary: ' ' }], ['claude', { summary: 'PRIVATE review', extra: true }],
+  ]) {
+    const result = JSON.stringify({ verdict: 'APPROVE', ...fields });
+    checkReview(t, provider, { result, usage: null, costMicros: 0 }, { limits, tokens: null, costMicros: 0, state: 'absent' });
+  }
+});
+
+test('reply-usage: exceeding the balance or missing a capped price takes priority over a bad review', t => {
+  const limits = { tokens: 20, reviewerReserve: { tokens: 6 } };
+  checkReview(t, 'cursor', { result: '{"verdict":"REQUEST CHANGES"}' }, { limits, phase: 'budget' });
+  checkReview(t, 'codex', 'corrupt', { limits: { ...exact, costMicros: 27 }, phase: 'budget', costMicros: null });
+});
+
+for (const [reason, patch] of [
+  ['failed process', 'exit-2'], ['broken envelope', 'corrupt'], ['error result', { is_error: true }],
+  ['wrong type', { type: 'error' }], ['failure subtype', { subtype: 'error' }], ['non-string result', { result: {} }],
+  ['permission denial', { permission_denials: ['PRIVATE'] }], ['invalid session', { session_id: ' ' }],
+  ['invalid tokens', { usage: { total_tokens: -1 } }], ['invalid cost', { costMicros: 1.5 }],
+  ['no counters', { usage: null, costMicros: null }], ['bad Codex telemetry', 'bad-usage'],
+]) {
+  test('reply-usage: ' + reason + ' leaves the review unknown without charging or retrying', t => {
+    const reply = typeof patch === 'string' ? patch : { result: 'APPROVE', ...patch };
+    checkReview(t, patch === 'bad-usage' ? 'codex' : 'claude', reply, { tokens: 0, costMicros: 0, state: 'unknown' });
   });
 }
 
