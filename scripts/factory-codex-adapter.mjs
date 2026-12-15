@@ -61,6 +61,8 @@ export function buildPrompt(request, cwd = process.cwd()) {
 }
 
 const verdicts = ['APPROVE', 'REQUEST CHANGES'];
+export const CODEX_RESPONSE_EXIT = 2;
+class CodexResponseError extends Error {}
 
 function schemaFor(review) {
   const properties = { summary: { type: 'string' } };
@@ -98,6 +100,7 @@ export function executeCodex(request, { cwd = process.cwd(), timeout = 240000, e
   const review = request.role === 'Reviewer';
   const schema = schemaFor(review);
   const dir = mkdtempSync(join(tmpdir(), 'factory-codex-'));
+  let codexSucceeded = false;
   try {
     const schemaPath = join(dir, 'schema.json');
     const last = join(dir, 'answer.json');
@@ -111,6 +114,7 @@ export function executeCodex(request, { cwd = process.cwd(), timeout = 240000, e
       maxBuffer: 4 * 1024 * 1024, encoding: 'utf8',
     });
     check(!child.error && child.status === 0);
+    codexSucceeded = true;
     const usage = telemetry(child.stdout);
     const info = lstatSync(last);
     check(info.isFile() && info.size <= 64 * 1024);
@@ -123,6 +127,9 @@ export function executeCodex(request, { cwd = process.cwd(), timeout = 240000, e
     check(closed(reply, schema.required) && text(reply.summary, 4096));
     if (review) check(verdicts.includes(reply.verdict));
     return { ...usage, ...reply };
+  } catch (error) {
+    if (deferVerdict && codexSucceeded) throw new CodexResponseError('Invalid Codex response');
+    throw error;
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -132,8 +139,8 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   try {
     const request = JSON.parse(readFileSync(0, 'utf8'));
     console.log(JSON.stringify(executeCodex(request, { deferVerdict: process.argv[2] === '--defer-verdict' })));
-  } catch {
+  } catch (error) {
     console.error('Codex adapter failed');
-    process.exitCode = 1;
+    process.exitCode = error instanceof CodexResponseError ? CODEX_RESPONSE_EXIT : 1;
   }
 }

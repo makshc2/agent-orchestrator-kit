@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { factory } from '../scripts/factory.mjs';
 import { runAgents } from '../scripts/factory-agents.mjs';
 import { liveView, readLive } from '../scripts/factory-live.mjs';
 import { statusReport } from '../scripts/factory-status.mjs';
@@ -142,17 +143,8 @@ test('Strict consumes the single reviewed attempt once and requires fresh full e
   }
 });
 
-// Create a sealed workflow through intake. Vary one historical proof at a time, without spawning roles.
-const previous = 'private-history';
-function history(f, {
-  executors = labels('adapter'), cap = vector(100, 30, 1, 4), limits = { tokens: 100, repairs: 1 },
-  tokens = 30, timeMs = 10, repairs = 0, attempts = 1,
-} = {}) {
-  const files = f.paths(previous);
-  f.assess('intake', config(executors, cap), {}, previous);
-  const plan = { digest: 'previous', startedAt: 11 };
-  const state = { ...read(files.state), phase: 'human-pr', run: plan, attempts, success: attempts };
-  const record = { ...plan, attempts, checks, planDrift: false, passed: true };
+function agentRecord(state, limits, tokens = 30, timeMs = 10, repairs = 0) {
+  const { executors } = state.taskBudget.inputs.config.profile;
   const roles = ['Architect', ...Array(repairs + 1).fill(['Implementer', 'Reviewer']).flat()];
   const charges = roles.map(role => ({ role, tokens, costMicros: null, timeMs }));
   const byRole = {};
@@ -160,11 +152,74 @@ function history(f, {
     const count = role === 'Architect' ? 1 : repairs + 1;
     byRole[role] = { attempts: count, tokens: tokens * count, costMicros: null };
   }
-  const agents = {
-    phase: 'verify', plan, usage: { tokens: tokens * roles.length, costMicros: null }, byRole,
+  return {
+    phase: 'verify', plan: state.run, usage: { tokens: tokens * roles.length, costMicros: null }, byRole,
     timeMs: timeMs * roles.length, repairs, planningRepairs: 0,
     taskBudget: { snapshotHash: state.taskBudget.hash, executors, originalLimits: limits, effectiveLimits: limits, charges },
   };
+}
+
+test('verify-counter: Strict spends one attempt even when Factory already verified the same plan', t => {
+  const f = project(t);
+  f.assess('intake', { ...config(), override: { verify: 1 } }, { tier: 'Strict' });
+  const { tasks } = f.paths();
+  const dir = dirname(tasks);
+  mkdirSync(join(dir, 'specs/probe'), { recursive: true });
+  for (const file of ['proposal.md', 'design.md', 'apply-notes.md', 'specs/probe/spec.md']) {
+    writeFileSync(join(dir, file), 'plan');
+  }
+  writeFileSync(join(dir, 'review.md'), 'Verdict: APPROVE\n');
+  writeFileSync(tasks, '- [ ] 1.1 test\n');
+  const direct = args => factory(args, f.cwd, () => ({ status: 0, stdout: JSON.stringify({ checks }) }));
+  direct(['start', 'demo']);
+  const first = direct(['verify', 'demo']);
+  let reserved;
+  function execute(args) {
+    assert.equal(reserved, undefined, 'resume must not call Factory again');
+    if (args[0] === 'verify') reserved = read(f.state);
+    return direct(args);
+  }
+  const step = (action, ...args) => workflow([action, 'demo', ...args], { cwd: f.cwd, execute, report: () => checks });
+  step('start');
+  assert.equal(step('verify', '--reviewed').phase, 'verified');
+  const verified = read(f.state);
+  const second = read(f.record);
+  assert.deepEqual([verified.budget, verified.attempts, verified.success, second.attempts, second.retries], [1, 1, 2, 2, 1]);
+  assert.deepEqual([reserved.attempts, reserved.reservation, reserved.success], [1, 1, undefined]);
+  assert.equal(step('resume').phase, 'verified');
+
+  for (const state of [verified, reserved]) {
+    put(f.state, state);
+    assert.equal(workflow(['resume', 'demo'], { cwd: f.cwd, execute, report: () => [] }).phase, 'exhausted');
+    put(f.state, state);
+    put(f.record, first);
+    assert.equal(step('resume').phase, 'exhausted');
+    assert.deepEqual(read(f.record), first);
+    put(f.record, second);
+  }
+  put(f.state, reserved);
+  assert.equal(step('resume').phase, 'verified');
+  assert.deepEqual(read(f.state), verified);
+  writeFileSync(tasks, '- [x] 1.1 test\n');
+  assert.equal(step('resume').phase, 'human-pr');
+  assert.deepEqual(read(f.record), second);
+  put(f.agents, agentRecord(verified, { tokens: 120, repairs: 2 }));
+  const next = f.assess('triage', config(), { tier: 'Strict' }, 'next');
+  assert.deepEqual(next.taskBudget.history, { ...empty, accepted: 1, missing: 1, maximum: vector(90, 30, 0, 1) });
+});
+
+// Create a sealed workflow through intake. Vary one historical proof at a time, without spawning roles.
+const previous = 'private-history';
+function history(f, {
+  executors = labels('adapter'), cap = vector(100, 30, 1, 4), limits = { tokens: 100, repairs: 1 },
+  tokens, timeMs, repairs, attempts = 1,
+} = {}) {
+  const files = f.paths(previous);
+  f.assess('intake', config(executors, cap), {}, previous);
+  const plan = { digest: 'previous', startedAt: 11 };
+  const state = { ...read(files.state), phase: 'human-pr', run: plan, attempts, success: attempts };
+  const record = { ...plan, attempts, checks, planDrift: false, passed: true };
+  const agents = agentRecord(state, limits, tokens, timeMs, repairs);
   function save(rows, target = files) {
     for (const [key, value] of Object.entries(rows)) put(target[key], value);
   }
@@ -272,6 +327,43 @@ function unreliable(f, executors = codex, reason = '') {
   assert.deepEqual(preview.limits, base);
   assert.doesNotMatch(JSON.stringify(preview), /private|metrics\.json/i);
 }
+
+test('ledger-sources: the 90-token ledger must agree with every detailed Codex source', t => {
+  const f = project(t);
+  history(f, { executors: codex });
+  const file = metrics(f);
+  const data = ledger();
+  const session = data.sessions[0];
+  const [a, b] = session.sourceIds.map(id => ({ id, sessionId, platform: 'codex', totalTokens: 30 }));
+  session.sources = [b, a];
+  put(file, data);
+  assert.equal(f.preview(config(codex)).history.accepted, 1);
+  for (const sources of [
+    [{ ...a, platform: 'claude' }, b], [{ ...a, totalTokens: 1000 }, b], [{ ...a, id: 'PRIVATE-extra' }, b],
+    [{ ...a, totalTokens: 31 }, { ...b, totalTokens: 29 }], [{ ...a, sessionId: 'PRIVATE-wrong' }, b],
+    [a, a], [a], [{ ...a, totalTokens: null }, b],
+  ]) {
+    session.sources = sources;
+    put(file, data);
+    unreliable(f, codex, JSON.stringify(sources));
+    assert.equal(readFileSync(file, 'utf8'), JSON.stringify(data));
+  }
+});
+
+test('retries: one Factory attempt allows zero retries or an omitted counter', t => {
+  const f = project(t);
+  const { rows, save } = history(f, { executors: codex });
+  put(metrics(f), ledger());
+  const sample = () => f.preview(config(codex)).history;
+  const accepted = { ...empty, accepted: 1, maximum: vector(90, 30, 0, 1) };
+  assert.deepEqual(sample(), accepted);
+  rows.record.retries = 0;
+  save(rows);
+  assert.deepEqual(sample(), accepted);
+  rows.record.retries = 5;
+  save(rows);
+  assert.deepEqual(sample(), { ...empty, invalid: 1 });
+});
 
 test('active and archived ledgers only confirm usage, never increase it or change on disk', t => {
   const f = project(t);

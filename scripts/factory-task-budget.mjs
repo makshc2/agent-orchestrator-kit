@@ -155,9 +155,12 @@ export function checkBudget(workflow) {
     : exact(maximum, dimensions) && dimensions.every(key => count(maximum[key])) && maximum.verify > 0);
   requireValid(equal(snapshot, snapshotOf(inputs, history)) && workflow.budget === snapshot.calculation.limits.verify);
   const { attempts, reservation, success } = workflow;
-  requireValid(count(attempts) && attempts <= workflow.budget
-    && (reservation === undefined || (count(reservation) && reservation < attempts && success === undefined))
-    && (success === undefined || (count(success) && success > 0 && success <= attempts)));
+  requireValid(count(attempts) && attempts <= workflow.budget);
+  // Factory numbers are absolute within a plan. Only workflow attempts spend this budget.
+  if (reservation !== undefined) {
+    requireValid(attempts > 0 && success === undefined && count(reservation) && count(reservation + 1));
+  }
+  if (success !== undefined) requireValid(attempts > 0 && count(success) && success > 0);
   return snapshot;
 }
 
@@ -340,14 +343,23 @@ function confirmLedger(index, name, executors, tokens) {
     && ledger?.version === 2 && ledger.change === name && ledger.pending == null && ledger.sessions.length > 0);
   let total = 0;
   for (const session of ledger.sessions) {
-    const { sourceIds, sourceSessions, sourceTotals } = session;
+    const { sourceIds, sourceSessions, sourceTotals, sources } = session;
     const ended = Date.parse(session.endedAt);
     requireValid(session.platform === 'codex' && session.spendSource === 'adapter'
       && text(session.endedAt) && Number.isFinite(ended)
       && (session.startedAt === undefined || (text(session.startedAt) && Date.parse(session.startedAt) <= ended))
       && rows(session.byModel).every(model => model?.platform === 'codex')
-      && Array.isArray(sourceIds) && sourceIds.length > 0 && new Set(sourceIds).size === sourceIds.length
+      && Array.isArray(sourceIds) && sourceIds.length > 0
       && exact(sourceSessions, sourceIds) && exact(sourceTotals, sourceIds));
+    const unmatched = new Set(sourceIds);
+    requireValid(unmatched.size === sourceIds.length);
+    if (sources !== undefined) {
+      for (const source of rows(sources)) {
+        requireValid(record(source) && unmatched.delete(source.id) && source.platform === 'codex'
+          && source.sessionId === sourceSessions[source.id] && source.totalTokens === sourceTotals[source.id]);
+      }
+      requireValid(unmatched.size === 0);
+    }
     let subtotal = 0;
     for (const id of sourceIds) {
       const sessionId = sourceSessions[id];
@@ -377,6 +389,7 @@ function observation(root, name, workflow, tier, executors) {
   requireValid(agents.phase === 'verify' && agents.plan?.digest === digest && agents.plan.startedAt === startedAt
     && verification.digest === digest && verification.startedAt === startedAt
     && verification.attempts === workflow.success && verification.passed === true && verification.planDrift === false
+    && (verification.retries === undefined || verification.retries === verification.attempts - 1)
     && Array.isArray(verification.checks) && verification.checks.some(check => check?.scope === 'full')
     && verification.checks.every(check => check?.status === 'PASS'));
   validateCharges(agents, snapshot);

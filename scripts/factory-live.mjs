@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { basename, join } from 'node:path';
 
 const MAX_BYTES = 65536;
@@ -43,8 +45,20 @@ function persist(cwd, name, state) {
   try {
     const body = JSON.stringify(state) + '\n';
     if (Buffer.byteLength(body) > MAX_BYTES || !writable(cwd, name)) return;
+    const { O_RDONLY, O_DIRECTORY, O_NOFOLLOW } = constants;
+    if (!O_DIRECTORY || !O_NOFOLLOW) return;
     const dir = join(cwd, '.agents/factory/events');
     mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const fd = openSync(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    try {
+      const privateMode = () => (fstatSync(fd).mode & 0o7777) === 0o700;
+      if (!privateMode()) {
+        fchmodSync(fd, 0o700);
+        if (!privateMode()) return;
+      }
+    } finally {
+      closeSync(fd);
+    }
     const file = join(dir, name + '.json');
     const temp = file + '.' + randomUUID();
     try {
@@ -299,10 +313,12 @@ function callView({ live, run, call, now, name, taskBudget }) {
   if (live?.state === 'absent') return { lines: [head + 'monitoring: no data'], data: { state: 'absent' } };
   if (live?.state !== 'ok') return { lines: [head + 'monitoring: unknown (journal unreadable)'], data: { state: 'unreadable' } };
   const { journal, record } = live;
-  const proven = Boolean(record) && record.id === journal.runId && record.command === 'run' && call === 'alive';
   const entry = journal.calls.at(-1) ?? null;
   const callOpen = entry !== null && entry.endedAt === null;
   const checkOpen = journal.check !== null && journal.check.endedAt === null;
+  const current = event => event.startedAt <= now && event.lastEventAt <= now;
+  const proven = Boolean(record) && record.id === journal.runId && record.command === 'run' && call === 'alive'
+    && (!callOpen || current(entry)) && (!checkOpen || current(journal.check));
   const running = callOpen || checkOpen ? (proven ? true : 'unknown') : false;
   const role = entry?.role ?? null;
   const limits = taskBudget && run?.limits ? run.limits : journal.limits;
@@ -313,7 +329,7 @@ function callView({ live, run, call, now, name, taskBudget }) {
     lines.push(head + 'no call recorded');
   } else {
     const duration = callOpen
-      ? (proven && now >= entry.startedAt ? now - entry.startedAt : null)
+      ? (proven ? now - entry.startedAt : null)
       : (entry.endedAt >= entry.startedAt ? entry.endedAt - entry.startedAt : null);
     const since = callOpen && !proven ? null : (now >= entry.lastEventAt ? now - entry.lastEventAt : null);
     callData = {

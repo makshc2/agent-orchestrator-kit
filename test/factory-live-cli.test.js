@@ -393,3 +393,60 @@ test('1.2(10) a hold before the run gives a held journal with no open call', t =
   assert.equal(data.runId, recordOf(f).id);
   assert.equal(existsSync(join(f.cwd, 'calls')), false);
 });
+
+test('limit-binding keeps the original journal and balance after rejecting new manual limits', t => {
+  const f = fixture(t, { limits: { repairs: 1, tokens: 100 } });
+  assert.equal(f.invoke().phase, 'review');
+  const checkpoint = f.checkpoint();
+  const original = journalOf(f);
+  assert.equal(checkpoint.usage.tokens, 3);
+  assert.equal(original.limits.tokens, 100);
+
+  writeFileSync(f.config, JSON.stringify({ repairs: 1, tokens: 1000 }));
+  assert.throws(() => f.invoke(), /Binding changed/);
+  assert.deepEqual(f.checkpoint(), checkpoint);
+  assert.deepEqual(journalOf(f), original);
+
+  const text = kit(f.cwd, 'status', 'demo', '--live');
+  const json = kit(f.cwd, 'status', 'demo', '--live', '--json');
+  assert.equal(text.status, 0, text.stderr);
+  assert.equal(json.status, 0, json.stderr);
+  assert.match(text.stdout, /budget tokens: 97 left/);
+  assert.deepEqual(JSON.parse(json.stdout).live.budget.tokens, { cap: 100, used: 3, remaining: 97, state: 'ok' });
+});
+
+test('recheck opens and closes a separate plan check after a hold during failed validation', t => {
+  const f = fixture(t);
+  let paused;
+  const first = f.invoke({
+    checkPlan() {
+      paused = kit(f.cwd, 'pause', 'demo');
+      return { status: 1, stdout: JSON.stringify({ pass: false, errors: ['repair'] }) };
+    },
+  });
+  assert.equal(paused.status, 0, paused.stderr);
+  assert.equal(first.phase, 'held');
+  assert.equal(f.checkpoint().phase, 'planning');
+  assert.equal(typeof journalOf(f).check.endedAt, 'number');
+
+  const resumed = kit(f.cwd, 'resume', 'demo');
+  assert.equal(resumed.status, 0, resumed.stderr);
+  let during;
+  const second = f.invoke({
+    checkPlan() {
+      during = journalOf(f);
+      return green();
+    },
+  });
+
+  assert.equal(second.phase, 'review');
+  assert.ok(during.calls.every(c => c.endedAt !== null));
+  assert.equal(during.check?.action, 'plan-check');
+  assert.equal(typeof during.check.startedAt, 'number');
+  assert.equal(typeof during.check.lastEventAt, 'number');
+  assert.equal(during.check.endedAt, null);
+  const after = journalOf(f);
+  assert.equal(after.runId, during.runId);
+  assert.equal(after.check.startedAt, during.check.startedAt);
+  assert.equal(typeof after.check.endedAt, 'number');
+});

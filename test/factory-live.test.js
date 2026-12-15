@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync,
+  chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -420,4 +420,51 @@ test('1.1(7) reading and viewing never write', t => {
   const untouched = tree(empty);
   live.readLive(empty, 'demo');
   assert.deepEqual(tree(empty), untouched);
+});
+
+test('future-clock makes an open call or check unknown even with a matching live run', () => {
+  const future = NOW + 5000;
+  for (const times of [
+    { startedAt: future, lastEventAt: NOW },
+    { startedAt: NOW - 1000, lastEventAt: future },
+    { startedAt: future, lastEventAt: future },
+  ]) {
+    const open = {
+      call: journal({ calls: [call(times)] }),
+      check: journal({ calls: [], check: { action: 'plan-check', ...times, endedAt: null } }),
+    };
+    for (const [kind, data] of Object.entries(open)) {
+      const label = kind + ' ' + JSON.stringify(times);
+      const shown = view({ live: { state: 'ok', journal: data, record: proof } });
+      assert.equal(shown.data.running, 'unknown', label);
+      assert.match(text(shown), /unknown \(no live proof\)/, label);
+      assert.doesNotMatch(text(shown), /awaiting data|running/, label);
+      if (kind === 'call') {
+        assert.equal(shown.data.call.durationMs, null, label);
+        assert.equal(shown.data.call.sinceLastEventMs, null, label);
+        assert.match(text(shown), /duration: unknown/, label);
+      }
+    }
+  }
+});
+
+test('dir-mode tightens an existing events directory without changing a symlink target', t => {
+  const cwd = project(t);
+  const dir = join(cwd, '.agents/factory/events');
+  mkdirSync(dir, { recursive: true });
+  chmodSync(dir, 0o755);
+  live.openJournal(cwd, 'demo', 'run-1').start({ repairs: 0 }, 'adapter');
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  assert.equal(statSync(journalFile(cwd)).mode & 0o777, 0o600);
+
+  const linked = project(t);
+  const target = project(t);
+  chmodSync(target, 0o755);
+  put(join(target, 'demo.json'), 'original');
+  const before = tree(target);
+  mkdirSync(join(linked, '.agents/factory'), { recursive: true });
+  symlinkSync(target, join(linked, '.agents/factory/events'));
+  live.openJournal(linked, 'demo', 'run-2').start({ repairs: 0 }, 'adapter');
+  assert.equal(statSync(target).mode & 0o777, 0o755);
+  assert.deepEqual(tree(target), before);
 });

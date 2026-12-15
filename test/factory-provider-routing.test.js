@@ -45,7 +45,15 @@ function fixture(t, { map = routes, limits = {}, replies = {} } = {}) {
     const summary = 'PRIVATE ' + role;
     const agent = 'SESSION-' + role;
     const verdict = role === 'Reviewer' ? 'APPROVE' : undefined;
-    if (cli === 'direct') console.log(JSON.stringify({
+    if (patch === 'exit-2') {
+      console.error('PRIVATE launch diagnostics');
+      process.exitCode = 2;
+    } else if (cli === 'codex') {
+      const last = process.argv[process.argv.indexOf('--output-last-message') + 1];
+      fs.writeFileSync(last, patch === 'corrupt' ? '{"summary":"PRIVATE malformed"' : JSON.stringify({ summary, verdict }));
+      console.log(JSON.stringify({ type: 'thread.started', thread_id: agent }));
+      console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 5, output_tokens: 2 } }));
+    } else if (cli === 'direct') console.log(JSON.stringify({
       agent, summary, verdict, tokens: 7, inputTokens: 5, outputTokens: 2, costMicros: 9, ...patch,
     }));
     else if (patch === 'corrupt') console.log('PRIVATE malformed');
@@ -226,3 +234,27 @@ test('missing Claude and corrupt Cursor output require manual checks without ret
     assert.equal(f.calls().length, missing ? 0 : 1);
   }
 });
+
+for (const [provider, failure, category] of [
+  ['codex', 'corrupt', /Architect.*response could not be accepted/],
+  ['codex', 'missing', /Architect.*launch failed/],
+  ['claude', 'exit-2', /Architect.*launch failed/],
+]) {
+  test('codex-category: ' + provider + ' ' + failure + ' requires manual inspection without replay', t => {
+    const f = fixture(t, { map: { ...routes, Architect: { provider } }, replies: { Architect: failure } });
+    if (provider === 'codex' && failure !== 'missing') f.install('codex');
+
+    const output = f.run();
+    const saved = read(f.checkpoint);
+
+    assert.deepEqual([output.phase, saved.phase, saved.reserved], ['uncertain', 'uncertain', 'Architect']);
+    assert.match(output.next, category);
+    assert.match(output.next, /OpenSpec.*manually without replay/);
+    assert.doesNotMatch(output.next, /factory-codex-|answer\.json/);
+    assert.equal(f.journal().calls[0].tokens.state, 'unknown');
+    if (failure === 'missing') f.install('codex');
+    assert.equal(f.run().phase, 'uncertain');
+    assert.deepEqual(read(f.checkpoint), saved);
+    assert.deepEqual(f.calls().map(call => call.cli), failure === 'missing' ? [] : [provider]);
+  });
+}

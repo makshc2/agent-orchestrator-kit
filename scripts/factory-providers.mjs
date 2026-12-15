@@ -4,7 +4,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closed } from '../bin/project-knowledge.js';
-import { buildPrompt } from './factory-codex-adapter.mjs';
+import { buildPrompt, CODEX_RESPONSE_EXIT } from './factory-codex-adapter.mjs';
 
 const codex = fileURLToPath(new URL('./factory-codex-adapter.mjs', import.meta.url));
 const roles = ['Architect', 'Implementer', 'Reviewer'];
@@ -93,12 +93,14 @@ export function dispatchProvider(route, request, { cwd = process.cwd(), timeout 
     child = spawnSync(command, args, {
       cwd, env, input, encoding: 'utf8', timeout, killSignal: 'SIGKILL', shell: false, maxBuffer: 4 * 1024 * 1024,
     });
-    if (child.error || child.status !== 0) throw Error('Process failed');
+    const invalidResponse = route.provider === 'codex' && child.status === CODEX_RESPONSE_EXIT;
+    if (child.error || (child.status !== 0 && !invalidResponse)) throw Error('Process failed');
   } catch {
     throw Object.assign(Error('Provider launch failed'), { code: 'PROVIDER_LAUNCH' });
   }
 
   try {
+    check(child.status === 0);
     const review = request.role === 'Reviewer';
     const result = JSON.parse(child.stdout);
     const reply = route.provider === 'codex' || route.provider === 'grok' ? result : cliReply(result, review);

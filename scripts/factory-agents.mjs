@@ -129,7 +129,8 @@ function checkTier1(cwd, name) {
 }
 
 // Empty feedback means green. Null means the complete report cannot be trusted.
-function planningFeedback(checkPlan, cwd, name) {
+function planningFeedback(checkPlan, cwd, name, journal) {
+  note(() => journal?.checkOpen());
   try {
     const { status, error, signal, stdout, stderr = '' } = checkPlan(cwd, name);
     if (error || signal || Buffer.byteLength(stdout) > 65536 || Buffer.byteLength(stderr) > 65536) return null;
@@ -151,6 +152,8 @@ function planningFeedback(checkPlan, cwd, name) {
     return text(feedback, 4096) ? feedback : null;
   } catch {
     return null;
+  } finally {
+    note(() => journal?.checkClosed());
   }
 }
 
@@ -220,12 +223,10 @@ function conduct(argv, {
   const context = inspect();
   const { intake: { identity, tier, phase }, snapshot, map, budget, limits, binding } = context;
   const timeLimit = snapshot?.calculation.limits.timeMs;
-  const beginJournal = () => journal?.start(limits, providers ? 'adapter' : executorLabel(adapter));
-  if (!budget) note(beginJournal);
   const state = saved === undefined ? null : loadRun(saved, context);
   if (state && (state.providers === true) !== providers) throw Error('Provider mode changed');
   if (!state && phase !== 'proposal') throw Error('Expected proposal intake');
-  if (budget) note(beginJournal);
+  note(() => journal?.start(limits, providers ? 'adapter' : executorLabel(adapter)));
   const run = state ?? {
     ...(providers && { providers: true }),
     ...(budget && { taskBudget: { ...budget, charges: [] }, timeMs: 0 }),
@@ -256,7 +257,7 @@ function conduct(argv, {
     }
     if (run.phase === 'planning') {
       // Findings are never stored, so the local check runs again before the next repair.
-      feedback = planningFeedback(checkPlan, cwd, name);
+      feedback = planningFeedback(checkPlan, cwd, name, journal);
       if (!feedback) {
         run.previous = feedback === '' ? 'Planning check passed after an operator hold' : 'Planning check failed';
         run.phase = feedback === '' ? 'review' : 'planning-blocked';
@@ -322,14 +323,7 @@ function conduct(argv, {
       save();
       note(() => journal?.callClosed({ total: reply.tokens, in: reply.inputTokens ?? null, out: reply.outputTokens ?? null }));
       recorded = true;
-      if (role === 'Architect') {
-        note(() => journal?.checkOpen());
-        try {
-          feedback = planningFeedback(checkPlan, cwd, name);
-        } finally {
-          note(() => journal?.checkClosed());
-        }
-      }
+      if (role === 'Architect') feedback = planningFeedback(checkPlan, cwd, name, journal);
       if ((budget && (run.timeMs === null || run.timeMs > timeLimit))
           || (budget && role === 'Reviewer' && reply.verdict === 'REQUEST CHANGES' && !remaining.repairs)
           || meters.some(k => remaining[k] !== undefined && (reply[k] === null || reply[k] > remaining[k]))) {
