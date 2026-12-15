@@ -21,7 +21,7 @@ const strict = vector(120, 600, 2, 4);
 const empty = { accepted: 0, missing: 0, unreliable: 0, invalid: 0, duplicate: 0, maximum: null };
 const checks = [{ status: 'PASS', scope: 'full' }];
 const config = (executors = labels('adapter'), Standard = base) => ({
-  profile: { executors, Standard, Strict: strict }, global: vector(200, 700, 3, 5),
+  profile: { executors, Standard, Strict: strict }, global: vector(200, 700, 3, 5), mode: 'hard',
 });
 
 function project(t) {
@@ -71,7 +71,7 @@ test('effective tier chooses the base, preview is read-only and no manual defaul
   assert.equal(intake.budget, 4);
   const { hash, ...snapshot } = read(f.state).taskBudget;
   assert.match(hash, /^[a-f0-9]{64}$/);
-  assert.deepEqual(snapshot, { version: 1, inputs: { tier: 'Strict', config: budget, budget: null }, calculation: preview });
+  assert.deepEqual(snapshot, { version: 2, inputs: { tier: 'Strict', config: budget, budget: null }, calculation: preview });
 });
 
 test('closed profile and overrides are checked before either command writes state', t => {
@@ -487,10 +487,12 @@ test('unrelated archived changes can dispute attribution even without another so
 const pilotUsage = { tokens: 10, costMicros: null };
 function pilot(t, {
   providers = false, executors = labels(providers ? 'grok' : 'adapter'), cap = vector(100, 50, 2, 2),
-  limits = { repairs: 1 }, replies = [], durations = [1, 1, 1],
+  limits = { repairs: 1 }, replies = [], durations = [1, 1, 1], advisory = false,
 } = {}) {
   const f = project(t);
-  f.assess('intake', config(executors, cap));
+  const profile = config(executors, cap);
+  if (advisory) delete profile.mode;
+  f.assess('intake', profile);
   f.tasks();
   const adapter = join(f.cwd, 'local.mjs');
   const map = join(f.cwd, 'providers.json');
@@ -659,6 +661,94 @@ test('the final charge precedes approval, and budget stops survive run and resum
     assert.deepEqual(taskBudget.tokens, { cap: 100, used: tokens, remaining: tokens === null ? null : Math.max(0, 100 - tokens) });
     assert.deepEqual(taskBudget.timeMs, { cap: 50, used: timeMs, remaining: Math.max(0, 50 - timeMs) });
   }
+});
+
+test('an explicit token increase recovers an existing plan and preserves its Architect charge', t => {
+  for (const providers of [false, true]) {
+    const f = pilot(t, {
+      providers, limits: { tokens: 180, repairs: 1, reviewerReserve: { tokens: 15 } },
+      replies: [{ tokens: 134 }, {}, {}],
+    });
+    assert.equal(f.run().phase, 'budget');
+    const stopped = read(f.agents);
+    const intake = read(f.state);
+    for (const raiseTokens of [149, 201]) {
+      const attempt = () => f.run({ raiseTokens });
+      if (providers) assert.equal(attempt().phase, 'blocked');
+      else assert.throws(attempt, /taskBudget/);
+      assert.deepEqual(read(f.agents), stopped);
+    }
+    const invalidPlan = () => f.run({ raiseTokens: 180, checkPlan: () => ({ status: 1, stdout: '{}' }) });
+    if (providers) assert.equal(invalidPlan().phase, 'blocked');
+    else assert.throws(invalidPlan, /valid plan/);
+    assert.deepEqual(read(f.agents), stopped);
+
+    assert.equal(f.run({ raiseTokens: 180 }).phase, 'review');
+    assert.deepEqual(f.calls().map(call => call.role), ['Architect']);
+    assert.deepEqual(read(f.state), intake);
+    assert.deepEqual(f.status().taskBudget.tokens, { cap: 180, used: 134, remaining: 46 });
+    assert.deepEqual(read(f.agents).taskBudget.charges, stopped.taskBudget.charges);
+
+    assert.equal(f.run({ start: () => ({ failed: true }) }).phase, 'blocked');
+    assert.equal(f.calls().length, 1);
+    assert.equal(f.run().phase, 'verify');
+    assert.deepEqual(f.calls().map(call => [call.role, call.remaining.tokens]), [
+      ['Architect', 85], ['Implementer', 31], ['Reviewer', 36],
+    ]);
+    assert.deepEqual(f.status().taskBudget.tokens, { cap: 180, used: 154, remaining: 26 });
+  }
+});
+
+test('new default targets warn after token and time overruns without skipping review', t => {
+  const f = pilot(t, {
+    advisory: true, replies: [{ tokens: 120 }, { tokens: 40 }, { tokens: 25 }], durations: [60, 1, 1],
+  });
+  assert.equal(f.run().phase, 'review');
+  assert.deepEqual(f.status().taskBudget.exceeded, ['tokens', 'timeMs']);
+  assert.equal(f.run().phase, 'verify');
+  assert.deepEqual(f.calls().map(call => [call.role, call.remaining]), [
+    ['Architect', { repairs: 1 }], ['Implementer', { repairs: 1 }], ['Reviewer', { repairs: 1 }],
+  ]);
+  assert.deepEqual(f.status().taskBudget.tokens, { cap: 100, used: 185, remaining: 0 });
+});
+
+test('token increases resume a finished Implementer and Reviewer without replay', t => {
+  const f = pilot(t, {
+    advisory: true, limits: { tokens: 100, repairs: 1 },
+    replies: [{ tokens: 60 }, { tokens: 50 }, { tokens: 25 }],
+  });
+  assert.equal(f.run().phase, 'review');
+  assert.equal(f.run().phase, 'budget');
+  assert.equal(read(f.agents).budgetResume, 'Reviewer');
+  assert.match(f.status().operator.operatorAction, /--raise-tokens TOTAL/);
+  assert.equal(f.run({ raiseTokens: 130 }).phase, 'Reviewer');
+  assert.equal(f.calls().length, 2);
+  assert.equal(f.run().phase, 'budget');
+  assert.equal(read(f.agents).budgetResume, 'verify');
+  assert.equal(f.run({ raiseTokens: 150 }).phase, 'verify');
+  assert.equal(f.run().phase, 'verify');
+  assert.deepEqual(f.calls().map(call => call.role), ['Architect', 'Implementer', 'Reviewer']);
+  assert.deepEqual(read(f.agents).taskBudget.tokenRaises, [{ after: 2, tokens: 130 }, { after: 3, tokens: 150 }]);
+  assert.equal(f.status().taskBudget.tokenLimit, 150);
+});
+
+test('raising tokens preserves accepted repair feedback and refuses an uncertain call', t => {
+  const f = pilot(t, {
+    advisory: true, limits: { tokens: 100, repairs: 1 },
+    replies: [{ tokens: 30 }, { tokens: 40 }, { tokens: 35, verdict: 'REQUEST CHANGES' }, 'interrupt'],
+    durations: [1, 1, 1],
+  });
+  assert.equal(f.run().phase, 'review');
+  assert.equal(f.run().phase, 'budget');
+  assert.equal(f.run({ raiseTokens: 150 }).phase, 'Implementer');
+  assert.equal(f.run().phase, 'uncertain');
+  const request = f.calls().at(-1);
+  assert.equal(request.role, 'Implementer');
+  assert.equal(request.previous, 'PRIVATE');
+  assert.equal(request.remaining.repairs, 0);
+  const uncertain = read(f.agents);
+  assert.throws(() => f.run({ raiseTokens: 180 }), /recoverable budget stop/);
+  assert.deepEqual(read(f.agents), uncertain);
 });
 
 test('reply-usage: a reserved Cursor review without a summary is charged once across resume and run', t => {

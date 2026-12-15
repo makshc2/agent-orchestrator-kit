@@ -87,7 +87,7 @@ function codexFixture(t) {
 
 test('Codex uses the bundled read-only reviewer and converts its JSONL telemetry', t => {
   const run = codexFixture(t);
-  const usage = { ...ok, costMicros: null };
+  const usage = { ...ok, costMicros: null, inputTokens: 5, outputTokens: 2 };
   assert.deepEqual(run(routes.Architect, 'Reviewer', { result: answer('APPROVE') }), { ...usage, verdict: 'APPROVE' });
   for (const verdict of ['OK', undefined]) {
     assert.deepEqual(run(routes.Architect, 'Reviewer', { result: answer(verdict) }), usage);

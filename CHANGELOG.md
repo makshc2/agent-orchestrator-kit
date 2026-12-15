@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-15
+
+### Added
+- Factory ticket triage, role-based execution, provider routing, and live status and monitoring.
+- Automatic budgeting for Standard and Strict tasks. New tasks use advisory token and time targets by default. Explicit caps and repair and verification limits still apply.
+- Recover eligible hard token stops with `factory run --raise-tokens TOTAL`. Factory preserves usage and resumes the recorded phase without replaying completed roles.
+- Report input, output and cached input tokens from Codex when available.
+
+### Fixed
+- Preserve Reviewer usage when a routed reply cannot be used. Improve Codex and Claude spend attribution and flag unreliable historical totals.
+
 ## [0.26.0] - 2026-12-12
 
 ### Added

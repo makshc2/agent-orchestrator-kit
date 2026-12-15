@@ -80,9 +80,20 @@ export function effectiveLimits(originalLimits, snapshot) {
   const { tokens, repairs } = snapshot.calculation.limits;
   return normalizeLimits({
     ...original,
-    tokens: Math.min(original.tokens ?? Infinity, tokens),
+    ...(!advisoryBudget(snapshot) && { tokens: Math.min(original.tokens ?? Infinity, tokens) }),
     repairs: Math.min(original.repairs, repairs),
   });
+}
+
+export function advisoryBudget(snapshot) {
+  return snapshot?.version === 2 && snapshot.inputs.config.mode !== 'hard';
+}
+
+export function raisedTokenLimits(originalLimits, snapshot, tokens, limits = effectiveLimits(originalLimits, snapshot)) {
+  requireValid(count(limits.tokens) && count(tokens) && tokens > limits.tokens
+    && tokens <= snapshot.calculation.ceilings.tokens
+    && (snapshot.version === 2 || tokens <= (originalLimits.tokens ?? Infinity)));
+  return { ...limits, tokens };
 }
 
 function requireValid(condition) {
@@ -102,7 +113,8 @@ function vector(value, partial = false) {
 
 function validateInputs({ tier, config, budget }) {
   requireValid(['Standard', 'Strict'].includes(tier) && (budget === null || (count(budget) && budget > 0)));
-  requireValid(fields(config, ['profile', 'global', 'override']));
+  requireValid(fields(config, ['profile', 'global', 'override', 'mode'])
+    && (!Object.hasOwn(config, 'mode') || ['advisory', 'hard'].includes(config.mode)));
   const { profile, global } = config;
   requireValid(exact(profile, ['executors', 'Standard', 'Strict']) && exact(profile.executors, roles));
   const labels = Object.values(profile.executors);
@@ -126,8 +138,8 @@ function calculate({ tier, config, budget }, history) {
   return { base, history, ceilings, recommended, override, limits: { ...recommended, ...override } };
 }
 
-function snapshotOf(inputs, history) {
-  const snapshot = { version: 1, inputs, calculation: calculate(inputs, history) };
+function snapshotOf(inputs, history, version = 2) {
+  const snapshot = { version, inputs, calculation: calculate(inputs, history) };
   const canonical = JSON.stringify(snapshot, (_, value) => record(value)
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
   return { ...snapshot, hash: createHash('sha256').update(canonical).digest('hex') };
@@ -153,7 +165,8 @@ export function checkBudget(workflow) {
   const maximum = history.maximum;
   requireValid(history.accepted === 0 ? maximum === null
     : exact(maximum, dimensions) && dimensions.every(key => count(maximum[key])) && maximum.verify > 0);
-  requireValid(equal(snapshot, snapshotOf(inputs, history)) && workflow.budget === snapshot.calculation.limits.verify);
+  requireValid([1, 2].includes(snapshot.version) && (snapshot.version === 2 || !Object.hasOwn(inputs.config, 'mode'))
+    && equal(snapshot, snapshotOf(inputs, history, snapshot.version)) && workflow.budget === snapshot.calculation.limits.verify);
   const { attempts, reservation, success } = workflow;
   requireValid(count(attempts) && attempts <= workflow.budget);
   // Factory numbers are absolute within a plan. Only workflow attempts spend this budget.
@@ -189,11 +202,17 @@ function checkPhase(run, byRole) {
 
 export function validateCharges(run, snapshot) {
   const data = run?.taskBudget;
-  requireValid(exact(data, ['snapshotHash', 'executors', 'originalLimits', 'effectiveLimits', 'charges'])
+  const legacyRaise = Object.hasOwn(data ?? {}, 'raisedTokens');
+  const raised = Object.hasOwn(data ?? {}, 'tokenRaises');
+  const keys = ['snapshotHash', 'executors', 'originalLimits', 'effectiveLimits', 'charges'];
+  requireValid(!(legacyRaise && raised) && exact(data, legacyRaise ? [...keys, 'raisedTokens'] : raised ? [...keys, 'tokenRaises'] : keys)
     && data.snapshotHash === snapshot.hash && equal(data.executors, snapshot.inputs.config.profile.executors));
   const { originalLimits, charges } = data;
-  const limits = effectiveLimits(originalLimits, snapshot);
-  requireValid(equal(limits, data.effectiveLimits) && Array.isArray(charges)
+  let limits = effectiveLimits(originalLimits, snapshot);
+  const raises = legacyRaise ? [{ after: run.planningRepairs + 1, tokens: data.raisedTokens }] : raised ? data.tokenRaises : [];
+  requireValid(Array.isArray(charges) && Array.isArray(raises) && (!raised || raises.length > 0)
+    && raises.every((entry, index) => exact(entry, ['after', 'tokens']) && count(entry.after)
+      && entry.after > (raises[index - 1]?.after ?? 0) && entry.after <= charges.length)
     && count(run.planningRepairs) && run.planningRepairs <= 2
     && count(run.repairs) && run.repairs <= limits.repairs);
   const uncertain = run.phase === 'uncertain';
@@ -204,7 +223,8 @@ export function validateCharges(run, snapshot) {
   requireValid(calls === charges.length || (uncertain && calls === charges.length + 1));
   const usage = { tokens: 0, costMicros: 0 };
   const byRole = Object.fromEntries(roles.map(role => [role, { attempts: 0, ...usage }]));
-  const deadline = snapshot.calculation.limits.timeMs;
+  const deadline = advisoryBudget(snapshot) ? Infinity : snapshot.calculation.limits.timeMs;
+  let nextRaise = 0;
   let timeMs = 0;
   for (let index = 0; index < calls; index++) {
     const position = index - run.planningRepairs - 1;
@@ -213,26 +233,41 @@ export function validateCharges(run, snapshot) {
     const last = index === calls - 1;
     if (last && uncertain) requireValid(role === run.reserved);
     const remaining = allowance(limits, { usage, byRole, repairs }, role);
-    requireValid(repairs <= run.repairs && remaining && timeMs < deadline);
+    requireValid(repairs <= run.repairs && remaining && timeMs !== null && timeMs < deadline);
     byRole[role].attempts++;
     if (index === charges.length) break;
     const charge = charges[index];
     requireValid(exact(charge, ['role', ...meters, 'timeMs']) && charge.role === role && count(charge.timeMs));
     timeMs += charge.timeMs;
     let exceeded = timeMs > deadline;
+    let tokenOverrun = false;
     if (!count(timeMs)) timeMs = null;
     for (const key of meters) {
       const value = charge[key];
       requireValid(value === null || count(value));
-      if (remaining[key] !== undefined && (value === null || value > remaining[key])) exceeded = true;
+      const overrun = remaining[key] !== undefined && (value === null || value > remaining[key]);
+      if (key === 'tokens') tokenOverrun = overrun;
+      else if (overrun) exceeded = true;
       for (const row of [usage, byRole[role]]) {
         const sum = row[key] === null || value === null ? null : row[key] + value;
         if (sum !== null && !count(sum)) exceeded = true;
         row[key] = count(sum) ? sum : null;
       }
     }
-    if (exceeded) requireValid(last && (uncertain || run.phase === 'budget'));
+    const increase = raises[nextRaise];
+    if (increase?.after === index + 1) {
+      limits = raisedTokenLimits(originalLimits, snapshot, increase.tokens, limits);
+      requireValid(!exceeded && count(usage.tokens) && usage.tokens <= limits.tokens
+        && byRole[role].tokens !== null && byRole[role].tokens <= (limits.roles?.[role]?.tokens ?? Infinity));
+      if (legacyRaise) requireValid(timeMs < deadline
+        && allowance(limits, { usage, byRole, repairs }, 'Implementer')
+        && allowance(limits, { usage, byRole, repairs }, 'Reviewer'));
+      nextRaise++;
+    } else if (exceeded || tokenOverrun) {
+      requireValid(last && (uncertain || run.phase === 'budget'));
+    }
   }
+  requireValid(nextRaise === raises.length && equal(limits, data.effectiveLimits));
   requireValid(equal(byRole, run.byRole) && equal(usage, run.usage) && timeMs === run.timeMs);
   checkPhase(run, byRole);
   return limits;
@@ -386,13 +421,18 @@ function observation(root, name, workflow, tier, executors) {
   const agents = read(join(root, 'agents', name + '.json'));
   const verification = read(join(root, name + '.json'));
   const { digest, startedAt } = workflow.run;
-  requireValid(agents.phase === 'verify' && agents.plan?.digest === digest && agents.plan.startedAt === startedAt
+  requireValid(agents.taskBudget?.raisedTokens === undefined && agents.taskBudget?.tokenRaises === undefined
+    && agents.phase === 'verify' && agents.plan?.digest === digest && agents.plan.startedAt === startedAt
     && verification.digest === digest && verification.startedAt === startedAt
     && verification.attempts === workflow.success && verification.passed === true && verification.planDrift === false
     && (verification.retries === undefined || verification.retries === verification.attempts - 1)
     && Array.isArray(verification.checks) && verification.checks.some(check => check?.scope === 'full')
     && verification.checks.every(check => check?.status === 'PASS'));
   validateCharges(agents, snapshot);
+  if (advisoryBudget(snapshot)) {
+    requireValid(count(agents.usage.tokens) && agents.usage.tokens <= snapshot.calculation.limits.tokens
+      && count(agents.timeMs) && agents.timeMs <= snapshot.calculation.limits.timeMs);
+  }
   return { tokens: agents.usage.tokens, timeMs: agents.timeMs, repairs: agents.repairs, verify: workflow.attempts };
 }
 

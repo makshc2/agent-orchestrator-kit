@@ -201,7 +201,7 @@ Keep private records under `.agents/factory/` with the local hook store. The wor
 
 Read-only reporting also works before intake for an active change. Use `npx agent-orchestrator-kit factory report NAME --json` for JSON or add `--input ../review.json` for reviewer-authored links and findings in the [hooks report format](docs/agent-hooks.md). Relative paths resolve from the invocation directory.
 
-**Automatic task budgets.** For Standard or Strict, add [a task budget profile](docs/factory-task-budget.md) to the ticket. Preview the calculation with `factory triage` before intake freezes the limits. Calls can overshoot their remaining allowance.
+**Automatic task budgets.** For Standard or Strict, add [a task budget profile](docs/factory-task-budget.md) to the ticket and preview it with `factory triage`. New profiles treat calculated token and time targets as advisory unless `taskBudget.mode` is `hard`. Explicit run caps and attempt limits still apply. An eligible hard token stop can continue via `factory run --raise-tokens TOTAL` without replaying a finished role.
 
 **Per-role providers.** After Standard or Strict intake, use `factory run NAME --providers FILE.json --limits LIMITS.json` to choose a separate executor for Architect, Implementer and Reviewer. Supply exactly one of `--providers` and `--adapter`. See [provider routing](docs/factory-provider-routing.md) for the map, permissions, Grok options and how to recover when usage is unknown.
 
@@ -215,7 +215,7 @@ With `--providers`, Factory records confirmed Reviewer usage once even if the an
 - `live.running` is `true` only while a role call is proven alive. Between two calls of the same `run` it is `false` even though the `run` process continues; the operator line still shows the process state.
 - A `run` resumed from the `planning` phase does not show the `plan-check` step in the live view.
 - Tokens stay `awaiting data` until the call ends. For a call without proof that its process is alive, duration and tokens are `unknown (no live proof)`.
-- Input and output tokens are shown only when the adapter returns them; the Codex adapter returns the total, shown as `total N` with input and output `not reported`.
+- The Codex adapter reports input, output and cached input when available. Cached input is included in the input count. An adapter that reports only a total displays `total N`.
 - Without `/proc`, `running` cannot be proven and is shown as `unknown`.
 - The journal and the call record are read separately, so the moment a call finishes can show up with a delay.
 - The view is not a hard spend limit and never interrupts a call; a call can exceed the remaining budget.

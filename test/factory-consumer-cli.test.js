@@ -164,9 +164,9 @@ test('offline packed Factory operates in a separate consumer without kit sources
   assert.equal(readFileSync(join(dir, 'provider-calls'), 'utf8'), 'routed/Architect');
 
   // A real installed command and a local adapter exercise both sides of one reservation.
-  const base = { tokens: 100, timeMs: 60000, repairs: 2, verify: 1 };
+  const base = { tokens: 80, timeMs: 60000, repairs: 2, verify: 1 };
   const executors = { Architect: 'adapter', Implementer: 'adapter', Reviewer: 'adapter' };
-  ticket({ taskBudget: { profile: { executors, Standard: base, Strict: base }, global: base } });
+  ticket({ taskBudget: { mode: 'hard', profile: { executors, Standard: base, Strict: base }, global: { ...base, tokens: 100 } } });
   assert.ok(existsSync(join(kit, 'docs/factory-task-budget.md')));
   cpSync(join(cwd, change), join(cwd, 'openspec/changes/capped'), { recursive: true });
   const preview = result(['triage', 'capped', 'request.json']);
@@ -174,7 +174,7 @@ test('offline packed Factory operates in a separate consumer without kit sources
   assert.deepEqual(preview.taskBudget.limits, base);
   assert.deepEqual(result(['intake', 'capped', 'request.json']).taskBudget, preview.taskBudget);
   assert.equal(result(['status', 'capped', '--json']).taskBudget.state, 'provisional');
-  put('../cap.json', '{"tokens":80,"repairs":1,"reviewerReserve":{"tokens":30}}');
+  put('../cap.json', '{"tokens":100,"repairs":1,"reviewerReserve":{"tokens":30}}');
   put('../capped.mjs', `
     import fs from 'node:fs';
     import { spawnSync } from 'node:child_process';
@@ -204,6 +204,9 @@ test('offline packed Factory operates in a separate consumer without kit sources
   assert.ok(stopped.taskBudget.timeMs.used > 0);
   assert.match(factory(['status', 'capped', '--live']), /task budget recorded/);
   assert.equal(result(capped, 1).phase, 'budget');
+  assert.equal(result([...capped, '--raise-tokens', '100']).phase, 'review');
+  const recovered = result(['status', 'capped', '--json']);
+  assert.deepEqual(recovered.taskBudget.tokens, { cap: 100, used: 55, remaining: 45 });
   assert.deepEqual(JSON.parse(readFileSync(join(dir, 'budget-calls'))), { tokens: 50, repairs: 1 });
   assert.ok(!existsSync(join(cwd, 'decoy')));
   assert.deepEqual(snapshot(), before);
