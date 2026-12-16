@@ -1,3 +1,4 @@
+import { cliMessages } from './factory-cli-messages.mjs';
 import { randomUUID } from 'node:crypto';
 import {
   closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync,
@@ -281,58 +282,77 @@ function span(ms) {
   return minutes ? minutes + 'm' + rest + 's' : rest + 's';
 }
 
-function instant(ms) {
+function instant(ms, m) {
   try {
     return new Date(ms).toISOString();
   } catch {
-    return 'unknown';
+    return m.na;
   }
 }
 
-function tokenText(tokens, proven) {
-  if (tokens.state === 'pending') return proven ? 'awaiting data' : 'unknown (no live proof)';
-  if (tokens.state === 'absent') return 'not reported by executor';
-  if (tokens.state === 'unknown') return 'unknown (result not recorded)';
-  if (tokens.in === null) return 'in not reported, out not reported, total ' + tokens.total;
+function tokenText(tokens, proven, m) {
+  if (tokens.state === 'pending') return proven ? m.waiting : m.unproven;
+  if (tokens.state === 'absent') return m.unreported;
+  if (tokens.state === 'unknown') return m.unrecorded;
+  if (tokens.in === null) return m.total + ' ' + tokens.total;
   return tokens.in + '/' + tokens.out + '/' + tokens.total
-    + (tokens.cached === undefined ? '' : ' (cached input: ' + tokens.cached + ')');
+    + (tokens.cached === undefined ? '' : ' (' + m.cached + ': ' + tokens.cached + ')');
 }
 
-function budgetText(label, meter, pending) {
-  if (meter.state === 'ok') return label + ': ' + meter.remaining + ' left' + (pending ? ' before this call (call spend pending)' : '');
+function budgetText(label, meter, pending, m) {
+  if (meter.state === 'ok') return label + ': ' + meter.remaining + ' ' + m.left + (pending ? ' ' + m.before : '');
   return label + ': ' + meter.state;
 }
 
-export function liveView({ live, run = null, call, now, name, taskBudget }) {
-  const view = callView({ live, run, call, now, name, taskBudget });
+const amount = (micros, m) => micros === null ? m.na : '$' + (micros / 1e6).toFixed(6);
+
+// Only the checked status projection carries model details. The event journal
+// remains independent of phase selection, and Quick has no journal at all.
+export function codexLines(estimate, language = 'en') {
+  const m = cliMessages[language];
+  return (estimate?.phases ?? []).map(row => [
+    'Codex ' + row.phase + ' (' + row.role + ')', row.model + (row.fallback ? ' (' + m.fallback + ')' : ''),
+    m.reasoning + ': ' + row.effort, row.reason, m.forecast + ': ' + amount(row.forecastMicros, m),
+    m.calls + ': ' + row.calls + '/' + row.occurrences,
+    m.estimate + ': ' + row.state + (row.estimatedMicros === null ? '' : ' ' + amount(row.estimatedMicros, m)),
+  ].join(' | '));
+}
+
+export function liveView({ live, run = null, call, now, name, taskBudget, codexEstimate, language = 'en' }) {
+  const m = cliMessages[language];
+  const view = callView({ live, run, call, now, name, taskBudget, m });
+  if (codexEstimate?.phases) {
+    view.data.codexEstimate = codexEstimate;
+    for (const line of codexLines(codexEstimate, language)) view.lines.push(m.live + ' ' + name + ': ' + line);
+  }
   if (!taskBudget) return view;
   view.data.taskBudget = taskBudget;
-  const head = 'Live ' + name + ': task budget ';
+  const head = m.live + ' ' + name + ': ' + m.budget + ' ';
   if (taskBudget.state === 'unavailable') {
-    view.lines.push(head + 'unavailable');
+    view.lines.push(head + m.unavailable);
     return view;
   }
   const parts = ['tokens', 'timeMs', 'repairs', 'verify'].map(key => {
     const { cap, used, remaining } = taskBudget[key];
-    return key + ': ' + (used ?? 'unknown') + '/' + cap + ' used, ' + (remaining ?? 'unknown') + ' left';
+    return key + ': ' + (used ?? m.na) + '/' + cap + ' ' + m.used + ', ' + (remaining ?? m.na) + ' ' + m.left;
   });
-  const state = taskBudget.state === 'pending' ? 'pending (before this call)' : taskBudget.state;
+  const state = taskBudget.state === 'pending' ? m.pending : taskBudget.state;
   if (taskBudget.mode === 'advisory') {
-    parts.push('token/time target: advisory');
-    if (taskBudget.exceeded.length) parts.push('target exceeded: ' + taskBudget.exceeded.join(', '));
+    parts.push(m.advisory);
+    if (taskBudget.exceeded.length) parts.push(m.exceeded + ': ' + taskBudget.exceeded.join(', '));
   }
   if (taskBudget.usd?.codexEstimatedUsd != null) {
-    const model = run?.codexEstimate?.model;
-    parts.push('Codex token estimate' + (model ? ' (' + model + ')' : '') + ' $' + taskBudget.usd.codexEstimatedUsd);
+    const model = codexEstimate?.model;
+    parts.push(m.codex + (model ? ' (' + model + ')' : '') + ' $' + taskBudget.usd.codexEstimatedUsd);
   }
   view.lines.push(head + state + ' | ' + parts.join(' | '));
   return view;
 }
 
-function callView({ live, run, call, now, name, taskBudget }) {
-  const head = 'Live ' + name + ': ';
-  if (live?.state === 'absent') return { lines: [head + 'monitoring: no data'], data: { state: 'absent' } };
-  if (live?.state !== 'ok') return { lines: [head + 'monitoring: unknown (journal unreadable)'], data: { state: 'unreadable' } };
+function callView({ live, run, call, now, name, taskBudget, m }) {
+  const head = m.live + ' ' + name + ': ';
+  if (live?.state === 'absent') return { lines: [head + m.absent], data: { state: 'absent' } };
+  if (live?.state !== 'ok') return { lines: [head + m.unreadable], data: { state: 'unreadable' } };
   const { journal, record } = live;
   const entry = journal.calls.at(-1) ?? null;
   const callOpen = entry !== null && entry.endedAt === null;
@@ -347,7 +367,7 @@ function callView({ live, run, call, now, name, taskBudget }) {
   const lines = [];
   let callData = null;
   if (entry === null) {
-    lines.push(head + 'no call recorded');
+    lines.push(head + m.noCall);
   } else {
     const duration = callOpen
       ? (proven ? now - entry.startedAt : null)
@@ -359,23 +379,23 @@ function callView({ live, run, call, now, name, taskBudget }) {
       durationMs: duration, sinceLastEventMs: since, tokens: { ...entry.tokens },
     };
     const unproven = callOpen && !proven;
-    const state = callOpen ? (proven ? 'running' : 'unknown (no live proof)') : 'finished';
-    const durationText = unproven ? 'unknown (no live proof)' : (duration === null ? 'unknown' : span(duration));
-    const lastText = unproven ? instant(entry.lastEventAt) + ' (stale)' : (since === null ? 'unknown' : span(since) + ' ago');
+    const state = callOpen ? (proven ? m.running : m.unproven) : m.finished;
+    const durationText = unproven ? m.unproven : (duration === null ? m.na : span(duration));
+    const lastText = unproven ? instant(entry.lastEventAt, m) + ' (' + m.stale + ')' : (since === null ? m.na : m.ago.replace('{0}', span(since)));
     const pending = entry.tokens.state === 'pending';
     const parts = [
-      entry.role, 'executor: ' + entry.executor, 'phase: ' + entry.phase, 'action: ' + entry.action, 'state: ' + state,
-      'duration: ' + durationText, 'last event: ' + lastText, 'tokens in/out/total: ' + tokenText(entry.tokens, proven),
-      budgetText('budget tokens', budget.tokens, pending),
+      entry.role, m.executor + ': ' + entry.executor, m.phase + ': ' + entry.phase, m.action + ': ' + entry.action, m.state + ': ' + state,
+      m.duration + ': ' + durationText, m.last + ': ' + lastText, m.tokens + ': ' + tokenText(entry.tokens, proven, m),
+      budgetText(m.tokenBudget, budget.tokens, pending, m),
     ];
-    if (budget.costMicros.state !== 'unlimited') parts.push(budgetText('budget cost', budget.costMicros, pending));
-    if (budget.repairs.remaining !== null) parts.push('repairs left: ' + budget.repairs.remaining);
+    if (budget.costMicros.state !== 'unlimited') parts.push(budgetText(m.cost, budget.costMicros, pending, m));
+    if (budget.repairs.remaining !== null) parts.push(m.repairs + ': ' + budget.repairs.remaining);
     lines.push(head + parts.join(' | '));
   }
   if (journal.check !== null) {
-    lines.push(head + (checkOpen ? (proven ? 'plan-check running' : 'plan-check unknown (no live proof)') : 'plan-check finished'));
+    lines.push(head + 'plan-check ' + (checkOpen ? (proven ? m.running : m.unproven) : m.finished));
   }
-  if (journal.final !== null) lines.push(head + 'final phase: ' + journal.final.phase);
+  if (journal.final !== null) lines.push(head + m.final + ': ' + journal.final.phase);
   return {
     lines,
     data: {

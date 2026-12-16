@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { loadProviders } from '../scripts/factory-providers.mjs';
 import { budgetCheck, createBudget } from '../scripts/factory-task-budget.mjs';
 import { statusReport } from '../scripts/factory-status.mjs';
 import { runAgents } from '../scripts/factory-agents.mjs';
@@ -45,6 +46,10 @@ function fixture(t, { map = routes, limits = {}, replies = {} } = {}) {
     const tasks = fs.readFileSync(changeDir + '/tasks.md', 'utf8');
     const { reserved } = JSON.parse(fs.readFileSync('.agents/factory/agents/demo.json'));
     const call = { cli, role, reserved, tasks, identity, previous, remaining };
+    if (cli === 'codex') {
+      const arg = key => process.argv.includes(key) ? process.argv[process.argv.indexOf(key) + 1] : null;
+      call.pair = [arg('--model'), arg('-c')];
+    }
     fs.appendFileSync('calls', JSON.stringify(call) + '\n');
     const patch = ${JSON.stringify(replies)}[role];
     const summary = 'PRIVATE ' + role;
@@ -59,7 +64,7 @@ function fixture(t, { map = routes, limits = {}, replies = {} } = {}) {
       const badUsage = patch === 'bad-usage';
       fs.writeFileSync(last, patch === 'corrupt' || badUsage ? '{"summary":"PRIVATE malformed"' : JSON.stringify({ summary, verdict }));
       console.log(JSON.stringify({ type: 'thread.started', thread_id: agent }));
-      console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 5, output_tokens: badUsage ? -1 : 2 } }));
+      console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 5, cached_input_tokens: 2, output_tokens: badUsage ? -1 : 2 } }));
     } else if (cli === 'direct') console.log(JSON.stringify({
       agent, summary, verdict, tokens: 7, inputTokens: 5, outputTokens: 2, costMicros: 9, ...patch,
     }));
@@ -154,10 +159,12 @@ test('invalid Reviewer configuration blocks before any role reserves a call', t 
 test('an unpriced Codex role blocks a manual USD run before any provider can be charged', t => {
   const f = fixture(t, { map: { ...routes, Reviewer: { provider: 'codex' } }, limits: { costMicros: 10000 } });
   f.install('codex');
-  writeFileSync(join(f.bin, '../config.toml'), 'model = "gpt-5-unknown"\n');
+  put(join(f.bin, '../models_cache.json'), { models: [
+    { slug: 'gpt-5-unknown', visibility: 'list', supported_reasoning_levels: [{ effort: 'high' }] },
+  ] });
   const result = f.run();
   assert.equal(result.phase, 'blocked');
-  assert.match(result.next, /Codex.*config\.toml/);
+  assert.match(result.next, /review.*Codex/);
   assert.deepEqual(f.calls(), []);
   assert.ok(!existsSync(f.checkpoint));
 });
@@ -270,7 +277,7 @@ test('reply-usage: Cursor text APPROVE consumes exactly the remaining tokens and
 });
 
 test('reply-usage: Codex charges known tokens once for a broken answer file', t => {
-  checkReview(t, 'codex', 'corrupt', { costMicros: null });
+  checkReview(t, 'codex', 'corrupt', { costMicros: 27 });
 });
 
 test('reply-usage: zero cost without tokens closes the review without accepting its verdict', t => {
@@ -286,7 +293,8 @@ test('reply-usage: zero cost without tokens closes the review without accepting 
 test('reply-usage: exceeding the balance or missing a capped price takes priority over a bad review', t => {
   const limits = { tokens: 20, reviewerReserve: { tokens: 6 } };
   checkReview(t, 'cursor', { result: '{"verdict":"REQUEST CHANGES"}' }, { limits, phase: 'budget' });
-  checkReview(t, 'codex', 'corrupt', { limits: { ...exact, costMicros: 27 }, phase: 'budget', costMicros: null });
+  checkReview(t, 'codex', 'corrupt', { limits: { ...exact, costMicros: 44 }, phase: 'budget', costMicros: 27 });
+  checkReview(t, 'codex', 'corrupt', { limits: { ...exact, costMicros: 45 }, phase: 'uncertain', costMicros: 27 });
 });
 
 for (const [reason, patch] of [
@@ -400,12 +408,17 @@ for (const [provider, patch, phase, kind] of [
     const { calls, charges } = saved.taskBudget;
     assert.equal(calls.length, kind ? 3 : 2);
     assert.equal(charges.length, calls.length);
-    assert.deepEqual(result.usage, kind ? { tokens: 21, costMicros: null } : { tokens: 14, costMicros: 18 });
+    assert.deepEqual(result.usage, kind ? { tokens: 21, costMicros: provider === 'codex' ? 45 : null } : { tokens: 14, costMicros: 18 });
     if (kind) {
       assert.equal(calls[2].kind, kind);
       assert.equal(calls[2].fingerprint, kind === 'linked'
         ? createHash('sha256').update('SESSION-Reviewer').digest('hex') : null);
-      assert.equal(calls[2].costSource, null);
+      assert.equal(calls[2].costSource, provider === 'codex' ? 'estimated' : null);
+      if (provider === 'codex') {
+        assert.equal(result.codexEstimate.estimatedMicros, 27);
+        assert.deepEqual(saved.phaseCalls, [{ phase: 'review', occurrence: 1, model: 'gpt-6.2-sol', effort: 'high',
+          tokens: 7, inputTokens: 5, cacheReadTokens: 2, outputTokens: 2, costMicros: 27 }]);
+      }
     }
     assert.equal(f.journal().calls.at(-1).tokens.state, kind ? 'reported' : 'unknown');
     assert.deepEqual(statusReport(f.cwd, 'demo').agents.usage, result.usage);
@@ -479,11 +492,12 @@ for (const providers of [['claude', 'cursor', 'codex'], ...['claude', 'cursor', 
     const publicStatus = f.cli('status', '--json');
     assert.deepEqual(publicStatus.agents.byRole, output.byRole);
     assert.deepEqual(publicStatus.agents.usage, output.usage);
-    assert.deepEqual(output.usage, { tokens: 21, costMicros: providers.includes('codex') ? null : 27 });
+    const prices = providers.map((provider, i) => provider !== 'codex' ? 9 : i === 2 ? 27 : 14);
+    assert.deepEqual(output.usage, { tokens: 21, costMicros: prices.reduce((sum, price) => sum + price, 0) });
     const { calls } = read(f.checkpoint).taskBudget;
     const visible = JSON.stringify([output, status, publicStatus, f.journal()]);
     for (const [i, role] of roles.entries()) {
-      assert.deepEqual(output.byRole[role], { attempts: 1, tokens: 7, costMicros: providers[i] === 'codex' ? null : 9 });
+      assert.deepEqual(output.byRole[role], { attempts: 1, tokens: 7, costMicros: prices[i] });
       const hash = createHash('sha256').update('SESSION-' + role).digest('hex');
       assert.equal(calls[i].fingerprint, hash);
       assert.equal(visible.includes(hash), false);
@@ -562,3 +576,87 @@ for (const providers of [['claude', 'cursor', 'codex'], ...['claude', 'cursor', 
     assert.equal(f.history().accepted, 0);
   });
 }
+
+for (const priced of [true, false]) {
+  test('legacy ' + (priced ? 'priced' : 'unpriced') + ' routing preserves original binding and request shape', t => {
+    const limits = { repairs: 1, tokens: 30, ...(priced && { costMicros: 1000 }), reviewerReserve: { tokens: 10 } };
+    const f = fixture(t, { limits, map: { ...routes, Reviewer: { provider: 'codex' } } });
+    f.install('codex');
+    const original = loadProviders(f.providers).binding;
+    const pricing = { model: 'gpt-6-luna', usdPerMillion: { input: 0.1, cacheRead: 0.01, output: 0.5 },
+      source: 'config', roles: ['Reviewer'] };
+    const signature = binding => createHash('sha256').update(JSON.stringify([
+      'demo', 'ticket:PRIVATE', 'Standard', 'providers-v1', binding, limits, ...(priced ? [pricing] : []), 'byRole',
+    ])).digest('hex');
+    const legacy = {
+      providers: true, phase: 'review', binding: signature(original), repairs: 0, planningRepairs: 0, previous: 'legacy plan',
+      usage: { tokens: 7, costMicros: 9 }, ...(priced && { codexPricing: pricing }),
+      byRole: { Architect: { attempts: 1, tokens: 7, costMicros: 9 },
+        Implementer: { attempts: 0, tokens: 0, costMicros: 0 }, Reviewer: { attempts: 0, tokens: 0, costMicros: 0 } },
+    };
+    mkdirSync(join(f.state, 'agents'));
+    f.approve();
+    put(join(f.cwd, 'models_cache.json'), { models: [] });
+    for (const index of [1, 2]) {
+      const previous = structuredClone(original);
+      previous[index].sha256 = 'f'.repeat(64);
+      put(f.checkpoint, { ...legacy, binding: signature(previous) });
+      assert.equal(f.run().phase, 'blocked');
+      assert.equal(statusReport(f.cwd, 'demo').agents.phase, 'review');
+      assert.deepEqual(f.calls(), []);
+    }
+    put(f.checkpoint, legacy);
+    const finished = f.run();
+    assert.equal(finished.phase, 'verify', JSON.stringify(finished));
+    assert.equal(finished.byRole.Reviewer.costMicros, priced ? 2 : null);
+    assert.deepEqual(f.calls().at(-1).pair, [priced ? 'gpt-6-luna' : null, null]);
+    assert.equal(read(f.checkpoint).binding, legacy.binding);
+    assert.ok(!Object.hasOwn(read(f.checkpoint), 'phasePlan'));
+  });
+}
+
+test('a direct run does not overwrite a phase checkpoint changed during the reviewed start', t => {
+  const f = fixture(t, { map: { ...routes, Implementer: { provider: 'codex' } } });
+  f.install('codex');
+  assert.equal(f.run().phase, 'review');
+  f.approve();
+  const changed = read(f.checkpoint);
+  delete changed.phasePlan;
+  const result = f.run({ start() {
+    put(f.checkpoint, changed);
+    return f.start();
+  } });
+  assert.equal(result.phase, 'blocked');
+  assert.deepEqual(read(f.checkpoint), changed);
+  assert.deepEqual(f.calls().map(call => call.role), ['Architect']);
+});
+
+test('direct mixed runs freeze new unpriced routes and reject stripped plans or changed evidence', t => {
+  const f = fixture(t, { map: { ...routes, Implementer: { provider: 'codex' } } });
+  f.install('codex');
+  assert.equal(f.run().phase, 'review');
+  const saved = read(f.checkpoint);
+  assert.deepEqual(saved.phasePlan.roles, ['Implementer']);
+  assert.deepEqual(saved.phaseCalls, []);
+  f.approve();
+  put(join(f.cwd, 'models_cache.json'), { models: [] });
+  for (const edit of [
+    data => { delete data.phasePlan; delete data.phaseCalls; },
+    data => { data.phasePlan.version++; }, data => { data.phasePlan.roles.push('Reviewer'); },
+    data => { data.phasePlan.rows.reverse(); }, data => { data.phasePlan.rows[0].effort = 'high'; },
+  ]) {
+    const damaged = structuredClone(saved);
+    edit(damaged);
+    put(f.checkpoint, damaged);
+    assert.equal(f.run().phase, 'blocked');
+    assert.equal(f.calls().length, 1);
+  }
+  put(f.checkpoint, saved);
+  assert.equal(f.run().phase, 'verify');
+  assert.deepEqual(f.calls()[1].pair, ['gpt-6.1-terra', 'model_reasoning_effort="medium"']);
+  const finished = read(f.checkpoint);
+  finished.phaseCalls[0].inputTokens++;
+  put(f.checkpoint, finished);
+  assert.equal(f.run().phase, 'blocked');
+  assert.equal(f.calls().length, 3);
+});

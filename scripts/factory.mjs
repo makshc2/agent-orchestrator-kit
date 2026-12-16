@@ -2,9 +2,16 @@ import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { reviewVerdicts } from '../bin/review-verdict.js';
-import { readVerifierConfig } from '../bin/hooks/workflow/evidence.js';
+import { changedFiles, currentHead, kitCommand, selectTests } from '../bin/affected-tests.js';
+import { scopeIds } from '../bin/hooks/adapters/shared.js';
+import { bindSession } from '../bin/hooks/binding.js';
+import { withLease } from '../bin/hooks/workflow/jobs.js';
+import { classifyChecks } from '../bin/hooks/workflow/pr-report.js';
+import { fingerprint } from '../bin/hooks/workflow/fingerprint.js';
+import { readVerifierConfig, runVerification } from '../bin/hooks/workflow/evidence.js';
 import { confirmedFailure, PROOF_MARKER } from '../bin/hooks/workflow/learning-proof.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -64,13 +71,17 @@ export function checkDesign(dir, design) {
   throw designChanged;
 }
 
-export function readPlan(dir) {
+function planFiles(dir) {
   const specs = readdirSync(join(dir, 'specs')).sort().map(id => join('specs', id, 'spec.md'));
+  return ['proposal.md', 'design.md', 'review.md', 'apply-notes.md', 'tasks.md', ...specs];
+}
+
+export function readPlan(dir) {
   const hash = createHash('sha256');
   const design = designDigest(dir);
   if (design) hash.update(design);
   let task;
-  for (const file of ['proposal.md', 'design.md', 'review.md', 'apply-notes.md', 'tasks.md', ...specs]) {
+  for (const file of planFiles(dir)) {
     let text = read(join(dir, file));
     if (file === 'review.md') {
       const lines = reviewVerdicts(text);
@@ -91,9 +102,22 @@ function save(file, state) {
   renameSync(tmp, file);
 }
 
-function readReport(report) {
-  if (report.status !== 0) return null;
+export function readReport(report) {
+  if (report.status !== 0 || report.error || report.signal) return null;
   try { return JSON.parse(report.stdout); } catch { return null; }
+}
+
+export function currentPlan(dir, digest) {
+  try { return readPlan(dir).digest === digest; } catch { return false; }
+}
+
+export function matchesEvidence(name, evidence, report) {
+  if (report?.change !== name || evidence?.change !== name || evidence.scope !== 'full'
+      || typeof evidence.reused !== 'boolean' || typeof evidence.key !== 'string' || !/^[a-f0-9]{16}$/.test(evidence.key)
+      || typeof evidence.evidenceId !== 'string' || !/^[a-f0-9]{64}$/.test(evidence.evidenceId)
+      || !Array.isArray(report.checks) || !report.checks.every(row => row?.status === 'PASS')) return false;
+  const matches = report.checks.filter(row => row.key === evidence.key);
+  return matches.length === 1 && matches[0].scope === 'full' && matches[0].evidenceId === evidence.evidenceId;
 }
 
 function safeChecks(checks) {
@@ -104,9 +128,68 @@ function safeChecks(checks) {
   }));
 }
 
+function validateName(name) {
+  if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name ?? '') || name === 'archive') throw Error('Invalid change');
+}
+
+export async function intermediate([stage, name, ...extra], cwd = root, runner, map) {
+  validateName(name);
+  if (!['affected', 'module'].includes(stage) || extra.length) throw Error('Expected affected or module and a change');
+  const dir = join(cwd, 'openspec/changes', name);
+  const { digest, task } = reviewedPlan(dir, name, runner ?? ((...args) => runKit(cwd, ...args)));
+  const file = join(cwd, '.agents/factory', name + '.json');
+  const prior = existsSync(file) ? JSON.parse(read(file)) : null;
+  if (prior?.digest !== digest) throw Error('Matching reviewed start required');
+  if (!task) throw Error('No pending task');
+
+  const ids = scopeIds(cwd);
+  const session = randomUUID();
+  const { binding } = await bindSession({ projectDir: cwd, ids, change: name, role: 'implementer', task, session });
+  const { options } = readVerifierConfig(cwd);
+  const sameStart = () => isDeepStrictEqual(JSON.parse(read(file)), prior);
+  return withLease({ projectDir: cwd, ids, timeoutMs: options?.timeoutMs }, async ({ ownerToken, signal, renew }) => {
+    // Another job may have edited the tree while this invocation waited.
+    const plan = readPlan(dir);
+    if (!sameStart() || plan.digest !== digest || plan.task !== task) throw Error('Plan changed while waiting');
+
+    const verifierBefore = readVerifierConfig(cwd);
+    if (!isDeepStrictEqual(options, verifierBefore.options)) throw Error('Verification options changed while waiting');
+    const { baseCommand } = verifierBefore;
+    const exclusions = planFiles(dir).map(path => 'openspec/changes/' + name + '/' + path);
+    function selection() {
+      if (baseCommand !== kitCommand || !binding.files.length) return null;
+      const changes = changedFiles(cwd, prior.head, exclusions);
+      return changes && selectTests(cwd, changes, stage, map);
+    }
+    const tests = selection();
+    const scope = tests ? 'narrowed' : 'full';
+    const command = tests ? kitCommand.replace('test/*.test.js', tests.join(' ')) : baseCommand;
+    const { ok, record } = await runVerification({
+      projectDir: cwd, ids, changeId: name, sessionId: session, taskId: task,
+      ownerToken, transient: true,
+      ...(tests && { narrowCommand: command, reason: 'Factory ' + stage }),
+    });
+    const verifier = readVerifierConfig(cwd);
+    let passed = false;
+    if (ok && record?.exitCode === 0 && verifier.ok && isDeepStrictEqual(verifier, verifierBefore)
+        && record.actualDigest === createHash('sha256').update(command).digest('hex')
+        && record.scope?.mode === scope && record.status === scope
+        && (!tests || record.scope.reason === 'Factory ' + stage)) {
+      const current = await fingerprint(cwd, name, verifier.options);
+      const [check] = classifyChecks([{ key: record.key, ok: true, value: record }], {
+        ids, changeId: name, digest: current.digest, unstable: current.unstable, baseDigest: verifier.baseDigest, baseCommand,
+      });
+      const finalPlan = readPlan(dir);
+      passed = !signal.aborted && (await renew()).ok && check.status === 'PASS' && finalPlan.digest === digest && finalPlan.task === task
+        && sameStart() && isDeepStrictEqual(selection(), tests) && isDeepStrictEqual(readVerifierConfig(cwd), verifier);
+    }
+    return { stage, scope, passed };
+  });
+}
+
 export function factory([action, name, ...options], cwd = root, runner, onFailure) {
   const run = runner ?? ((...args) => runKit(cwd, ...args));
-  if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name ?? '') || name === 'archive') throw Error('Invalid change');
+  validateName(name);
   if (!['start', 'verify'].includes(action)) throw Error('Expected start or verify');
   let interventions = null;
   if (options.length) {
@@ -128,22 +211,19 @@ export function factory([action, name, ...options], cwd = root, runner, onFailur
     const binding = ['--change', name, '--session', session];
     const bind = run('hooks', 'bind', ...binding, '--role', 'implementer', '--task', task);
     if (bind.status !== 0) throw Error('Session binding failed');
-    const verify = ['hooks', 'verify', ...binding];
+    const verify = ['hooks', 'verify', ...binding, '--json'];
     const verification = onFailure && !runner ? kitProcess(cwd, verify, session) : run(...verify);
     const report = readReport(run('hooks', 'report', '--change', name, '--json'));
     const checks = safeChecks(report?.checks);
     // The hooks can see a newer plan than the one approved at start.
-    let planDrift;
-    try {
-      planDrift = readPlan(dir).digest !== digest;
-    } catch {
-      planDrift = true;
-    }
-    const passed = !planDrift && verification.status === 0 && checks.some(c => c.scope === 'full')
-      && checks.every(c => c.status === 'PASS');
+    const planDrift = !currentPlan(dir, digest);
+    const receipt = readReport(verification);
+    const passed = !planDrift && matchesEvidence(name, receipt, report);
+    const { key, evidenceId, scope, reused } = receipt ?? {};
     const state = {
-      digest, startedAt: prior.startedAt, elapsedMs: Date.now() - prior.startedAt,
+      digest, head: prior.head, startedAt: prior.startedAt, elapsedMs: Date.now() - prior.startedAt,
       attempts: prior.attempts + 1, retries: prior.attempts, interventions, checks, planDrift, passed,
+      ...(passed && { evidence: { change: name, key, evidenceId, scope, reused } }),
     };
     save(file, state);
     if (onFailure && !passed && !planDrift && verification.output?.[3]) {
@@ -157,18 +237,35 @@ export function factory([action, name, ...options], cwd = root, runner, onFailur
   if (prior?.digest === digest) return prior;
   if (!task) throw Error('No pending task');
   mkdirSync(store, { recursive: true });
-  const state = { digest, startedAt: Date.now(), attempts: 0 };
+  const state = { digest, head: currentHead(cwd), startedAt: Date.now(), attempts: 0 };
   save(file, state);
   return state;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const args = process.argv.slice(2);
+  const local = ['affected', 'module'].includes(args[0]);
   try {
-    const result = factory(process.argv.slice(2));
-    console.log(JSON.stringify(result));
-    if (process.argv[2] === 'verify' && !result.passed) process.exitCode = 1;
+    if (args.length === 1 && args[0] === '--help') {
+      console.log(`Standard in the kit checkout, after reviewed start:
+  node scripts/factory.mjs affected <name>    during development
+  node scripts/factory.mjs module <name>      after implementation and each repair
+The Factory map covers scripts/factory*.mjs and related tests. All uncommitted
+changes count, including edits before start. Unknown impact runs the full command.
+Intermediate results are temporary. Leave the last task unchecked.
+The parent chat must run final verification outside role calls:
+  node bin/agent-orchestrator.js factory verify <name>
+Completion requires a current full PASS and all checks passing.`);
+    } else {
+      const result = local ? await intermediate(args) : factory(args);
+      console.log(JSON.stringify(result));
+      if ((local || args[0] === 'verify') && !result.passed) process.exitCode = 1;
+    }
   } catch (error) {
-    console.error(error.message);
+    const { storedLanguage } = await import('./factory-language.mjs');
+    const { cliMessages } = await import('./factory-cli-messages.mjs');
+    const messages = cliMessages[storedLanguage(root, args[1]) ?? 'en'];
+    console.error(local ? messages.verify : messages === cliMessages.en ? error.message : messages.failure);
     process.exitCode = 1;
   }
 }

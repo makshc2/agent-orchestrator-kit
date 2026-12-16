@@ -2,45 +2,49 @@ import { execFileSync } from 'node:child_process';
 import { lstatSync, mkdirSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { planPrompt } from './factory-prompt-plan.mjs';
+import { detectLanguage, storedLanguage } from './factory-language.mjs';
+import { designMessages } from './factory-design-messages.mjs';
+import { promptText } from './factory-messages.mjs';
+import { planPrompt, promptAmount } from './factory-prompt-plan.mjs';
 import { captureDesign, checkDesignPath, saveDesign } from './factory-design.mjs';
 import { FigmaError } from '../bin/figma.js';
+import { designChanged } from './factory.mjs';
 import { runAgents } from './factory-agents.mjs';
 import { dispatchProvider } from './factory-providers.mjs';
 import { recordQuickCall, workflow } from './factory-workflow.mjs';
 import { INSTALLED_PREFIX, markRunning, readHold, validName } from './factory-status.mjs';
-import { spending, usdMicros } from './factory-usd.mjs';
-import { codexCostMicros } from '../bin/openai-cost-estimate.js';
+import { launchReport, quickEstimate, spending } from './factory-usd.mjs';
+import { codexArgs, phaseCharge, phaseRow } from './factory-phase-models.mjs';
 
 const info = path => lstatSync(path, { throwIfNoEntry: false });
 const write = (file, data) => writeFileSync(file, JSON.stringify(data) + '\n', { mode: 0o600, flag: 'wx' });
 const read = file => JSON.parse(readFileSync(file, 'utf8'));
 
-function pathsFor(cwd, name) {
-  if (!validName(name)) throw Error('Некоректна назва задачі.');
+function pathsFor(cwd, name, t) {
+  if (!validName(name)) throw Error(t.bad);
   const store = join(cwd, '.agents/factory');
   const base = join(store, 'prompts');
   const dir = join(base, name);
   for (const path of [join(cwd, '.agents'), store, base, dir, join(store, 'agents'), join(store, 'workflows')]) {
-    if (info(path)?.isDirectory() === false) throw Error('Перевірте каталоги Factory.');
+    if (info(path)?.isDirectory() === false) throw Error(t.storage);
   }
   const files = {
     providers: join(dir, 'providers.json'), limits: join(dir, 'limits.json'), ticket: join(dir, 'ticket.json'),
     workflow: join(store, 'workflows', name + '.json'), agents: join(store, 'agents', name + '.json'),
   };
-  if (Object.values(files).some(file => info(file)?.isFile() === false)) throw Error('Некоректний файл Factory.');
+  if (Object.values(files).some(file => info(file)?.isFile() === false)) throw Error(t.storage);
   return { base, dir, ...files };
 }
 
-function guidance(output) {
+function guidance(output, t) {
   if (output.usd?.spentUsd === null) {
-    return 'Вартість виклику невідома. Перевірте результат і витрати у провайдера. Наступний виклик зупинено. Як діяти далі?';
+    return t.unknown + ' ' + t.uncertain;
   }
-  if (output.phase === 'uncertain') return 'Витрати записано, але результат не підтверджено. Перевірте його без повторного запуску.';
-  if (output.phase === 'budget') {
-    return output.usd?.remainingUsd === 0
-      ? 'Вичерпано стелю витрат. Подальші виклики зупинено. Як діяти далі?'
-      : 'Вичерпано ліміт спроб. Перевірте результат перед продовженням.';
+  if (output.phase === 'uncertain') return t.uncertain;
+  if (output.phase === 'budget') return t.budget;
+  if (output.next === designChanged.message) return t.restoreDesign;
+  if (['blocked', 'planning-blocked', 'held'].includes(output.phase)) {
+    return output.operator?.operatorAction ?? t.uncertain;
   }
   return output.next;
 }
@@ -53,31 +57,39 @@ function quickRun(plan, paths, options) {
   try {
     if (readHold(cwd, name)) return { phase: 'held', next: INSTALLED_PREFIX + 'resume ' + name };
     // A single Quick session owns its own checks. A reservation is never replayed.
-    const pricing = plan.preview.codexPricing;
-    const pendingEstimate = pricing && { ...pricing, roles: ['Quick'], estimatedMicros: null };
-    const pending = { usd: spending(plan.limits, null, pendingEstimate),
-      ...(pendingEstimate && { codexEstimate: pendingEstimate }) };
-    recordQuickCall(paths.workflow, { phase: 'pending', ...pending });
+    const { phasePlan } = plan.preview;
+    const row = phaseRow(phasePlan, 'Quick', 1);
+    const workflow = read(paths.workflow);
+    function finish(phase, reply) {
+      const charge = row && reply && phaseCharge(row, reply);
+      const costMicros = charge ? charge.costMicros : reply?.costMicros ?? null;
+      const call = { phase: reply ? (costMicros === null || costMicros > plan.limits.costMicros ? 'budget' : 'quick') : phase,
+        ...(row && { phaseDigest: phasePlan.digest, phaseCalls: charge ? [charge] : [] }),
+        ...(reply && { usage: { tokens: reply.tokens, costMicros }, next: INSTALLED_PREFIX + 'resume ' + name }) };
+      const estimate = row && quickEstimate({ ...workflow, quickCall: call });
+      call.usd = spending(plan.limits, costMicros, estimate);
+      recordQuickCall(paths.workflow, call);
+      const { phaseDigest, phaseCalls, ...output } = call;
+      return { ...output, ...(estimate && { codexEstimate: estimate }) };
+    }
+    const { language } = plan.request;
+    if (language !== plan.ticket.language || language !== workflow.triage?.language
+        || language !== read(paths.ticket).language) throw Error(promptText(language).changed);
+    finish('pending');
     const request = {
+      language,
       identity: 'description:' + description, role: 'Quick', tier: 'Quick', name,
       changeDir: join(cwd, 'openspec/changes', name), previous: null,
       remaining: { repairs: 0, costMicros: plan.limits.initialCostMicros },
-      ...(pricing && { codexModel: pricing.model }),
+      ...codexArgs(row),
     };
-    let output;
+    let reply;
     try {
-      const reply = dispatchProvider({ provider: plan.preview.executors.Quick }, request, { cwd });
-      const { tokens } = reply;
-      const estimate = pricing && { ...pendingEstimate, estimatedMicros: codexCostMicros(reply, pricing) };
-      const costMicros = reply.costMicros ?? estimate?.estimatedMicros ?? null;
-      const phase = costMicros === null || costMicros > plan.limits.costMicros ? 'budget' : 'quick';
-      output = { phase, usage: { tokens, costMicros }, usd: spending(plan.limits, costMicros, estimate),
-        ...(estimate && { codexEstimate: estimate }), next: INSTALLED_PREFIX + 'resume ' + name };
+      reply = dispatchProvider({ provider: plan.preview.executors.Quick }, request, { cwd });
     } catch {
-      output = { phase: 'uncertain', ...pending };
+      return finish('uncertain');
     }
-    recordQuickCall(paths.workflow, output);
-    return output;
+    return finish('quick', reply);
   } finally {
     end();
   }
@@ -95,27 +107,29 @@ function launch(name, paths, options) {
 }
 
 export function continuePrompt(name, options) {
-  const paths = pathsFor(options.cwd, name);
+  const t = promptText(storedLanguage(options.cwd, name) ?? detectLanguage('', options.cwd));
+  const paths = pathsFor(options.cwd, name, t);
   if (!info(paths.agents) || !info(paths.ticket) || read(paths.ticket).tier === 'Quick') {
-    throw Error('Немає збереженого запуску Standard або Strict.');
+    throw Error(t.missing);
   }
   const output = launch(name, paths, options);
-  return { ...output, name, message: guidance(output) };
+  return { ...output, name, message: guidance(output, t) };
 }
 
 export function promptStep(input, options) {
   const { cwd, prepareStore } = options;
   const plan = planPrompt(input, cwd);
   if (!plan.preview) return plan;
+  const t = promptText(plan.request.language);
   const { ticket, limits, confirmation, ...publicPlan } = plan;
   if (plan.phase === 'over-budget') return publicPlan;
-  if (input.confirm !== confirmation) {
-    if (input.confirm !== undefined) publicPlan.message = 'Налаштування змінилися. Підтвердьте новий план.\n' + plan.message;
+  if (input.confirm !== confirmation || (input.analysisDecision && !plan.request.analysisDecision)) {
+    if (input.confirm !== undefined) publicPlan.message = t.changed + '\n' + plan.message;
     return { ...publicPlan, confirmation };
   }
   const { name } = plan.request;
-  if (ticket.design) checkDesignPath(cwd);
-  const paths = freshPaths(cwd, name);
+  if (ticket.design) checkDesignPath(cwd, ticket.language);
+  const paths = freshPaths(cwd, name, t);
   if (ticket.design && readHold(cwd, name)) return { name, phase: 'held', message: INSTALLED_PREFIX + 'resume ' + name };
   prepareStore(cwd);
   execFileSync('git', ['check-ignore', '--quiet', '--', paths.ticket], { cwd, stdio: 'ignore' });
@@ -123,10 +137,10 @@ export function promptStep(input, options) {
   return startApproved(plan, paths, options);
 }
 
-function freshPaths(cwd, name) {
-  const paths = pathsFor(cwd, name);
+function freshPaths(cwd, name, t) {
+  const paths = pathsFor(cwd, name, t);
   if ([paths.dir, paths.workflow, paths.agents, join(cwd, 'openspec/changes', name)].some(path => info(path))) {
-    throw Error('Задача вже існує. Перевірте factory status ' + name + '. Повторного запуску не було.');
+    throw Error(t.exists + ' factory status ' + name);
   }
   return paths;
 }
@@ -134,29 +148,31 @@ function freshPaths(cwd, name) {
 async function withDesign(plan, options) {
   const { cwd } = options;
   const { name } = plan.request;
+  const t = promptText(plan.request.language);
   const end = markRunning(cwd, name, 'run');
   let capture;
   try {
-    capture = await captureDesign(plan.ticket.design, name, options);
+    capture = await captureDesign(plan.ticket.design, name, { ...options, language: plan.request.language });
   } catch (error) {
-    const reason = error instanceof FigmaError ? error.message : 'Не вдалося отримати макет. Перевірте з’єднання, права доступу та джерело.';
-    return { phase: 'design-blocked', request: plan.request, message: reason + ' Виклики агентів не розпочато. Оновіть план або виберіть інше джерело.' };
+    const reason = error instanceof FigmaError ? error.message : t.designFailed;
+    return { phase: 'design-blocked', request: plan.request, message: reason + ' ' + t.blocked };
   } finally { end(); }
   // The model, limits, source image or approval may have changed during I/O.
   const refreshed = planPrompt(plan.request, cwd);
   if (refreshed.confirmation !== plan.confirmation) return promptStep(plan.request, options);
   if (readHold(cwd, name)) return { name, phase: 'held', message: INSTALLED_PREFIX + 'resume ' + name };
-  return startApproved(refreshed, freshPaths(cwd, name), options, capture);
+  return startApproved(refreshed, freshPaths(cwd, name, t), options, capture);
 }
 
 function startApproved(plan, paths, options, capture) {
   const { cwd } = options;
   const { ticket, limits, request: { name } } = plan;
+  const t = promptText(ticket.language);
   mkdirSync(paths.base, { recursive: true, mode: 0o700 });
   mkdirSync(paths.dir, { mode: 0o700 });
   let design;
   if (capture) {
-    try { design = { source: ticket.design.source, ...saveDesign(cwd, name, capture) }; }
+    try { design = { source: ticket.design.source, ...saveDesign(cwd, name, capture, ticket.language) }; }
     catch (error) {
       rmdirSync(paths.dir);
       throw error;
@@ -167,27 +183,35 @@ function startApproved(plan, paths, options, capture) {
   write(paths.providers, Object.fromEntries(Object.entries(plan.preview.executors).map(([role, provider]) => [role, { provider }])));
   const { analysisDecision } = plan.request;
   const enhanced = analysisDecision?.answer === 'yes';
-  const prompt = enhanced ? { limits, analysisDecision } : limits;
+  const { phasePlan } = plan.preview;
+  const prompt = phasePlan || enhanced
+    ? { limits, ...(phasePlan && { phasePlan }), ...(analysisDecision && { analysisDecision }) } : limits;
   const intake = workflow(['intake', name, paths.ticket], { cwd, commandPrefix: INSTALLED_PREFIX, prompt, design });
-  if (intake.tier !== ticket.tier || intake.failed) throw Error('План змінився під час підготовки. Запуск зупинено.');
+  if (intake.tier !== ticket.tier || intake.failed) throw Error(t.changed);
   const result = ticket.tier === 'Quick' ? quickRun(plan, paths, options)
-    : launch(name, paths, { ...options, confirmedPricing: plan.preview.codexPricing,
+    : launch(name, paths, { ...options, confirmedPlan: phasePlan,
       ...(enhanced && { confirmedAnalysis: analysisDecision }) });
-  const message = design ? ['Дизайн збережено в ' + design.brief, ...design.warnings, guidance(result)].join('\n') : guidance(result);
+  const message = design ? [t.saved + ' ' + design.brief, ...design.warnings, guidance(result, t)].join('\n') : guidance(result, t);
   return { ...result, name, message, ...(design && { design }) };
 }
 
-function answer(step, line) {
+function action(line, keys, t) {
+  const value = line.normalize('NFC').toLowerCase();
+  return keys.find(key => key.toLowerCase() === value || t[key]?.toLowerCase() === value
+    || (['yes', 'no', 'cancel'].includes(key) && promptText('uk')[key] === value));
+}
+
+function answer(step, line, t) {
   const { choices, suggested, field } = step;
   if (!line && suggested !== undefined) return suggested;
   if (choices) {
-    const choice = choices.find(item => item.toLowerCase() === line.toLowerCase()) ?? choices[Number(line) - 1];
-    if (choice === undefined) throw Error('Виберіть один з варіантів.');
+    const choice = action(line, choices, t) ?? (/^[1-9]\d*$/.test(line) ? choices[Number(line) - 1] : undefined);
+    if (choice === undefined) throw Error(t.badChoice);
     return choice;
   }
-  if (field === 'ceilingUsd') return usdMicros(line) / 1e6;
-  if (field === 'designSource') return line;
-  if (!/^\d+$/.test(line)) throw Error('Введіть ціле число.');
+  if (field === 'ceilingUsd') return promptAmount(line, t) / 1e6;
+  if (field === 'designSource') return action(line, ['project', 'none'], designMessages[step.request.language]) ?? line;
+  if (!/^\d+$/.test(line)) throw Error(t.integer);
   return Number(line);
 }
 
@@ -199,21 +223,24 @@ async function interactive(description, options) {
     const { value, done } = await lines.next();
     return done ? 'cancel' : value.trim();
   }
-  const cancel = line => ['cancel', 'скасувати'].includes(line.toLowerCase());
+  let t = promptText(detectLanguage('', options.cwd));
+  const cancel = line => action(line, ['cancel'], t);
   try {
-    const task = description ?? await ask('Опишіть задачу.');
-    if (cancel(task)) return null;
-    let request = { description: task };
+    const task = description ?? await ask(t.describe);
+    const language = detectLanguage(task, options.cwd);
+    t = promptText(language);
+    if (cancel(task)) return { cancelled: t.cancelled };
+    let request = { description: task, language };
     while (true) {
       const step = await promptStep(request, options);
       if (step.phase === 'unavailable') return step;
       request = step.request;
       if (step.phase === 'question') {
-        const choices = step.choices?.map((item, i) => (i + 1) + ') ' + item).join('  ') ?? '';
-        const line = await ask([step.message, choices, step.suggested === undefined ? '' : '[' + step.suggested + ']'].filter(Boolean).join(' '));
-        if (cancel(line)) return null;
+        const choices = step.choices?.map((item, i) => (i + 1) + ') ' + (t[item] ?? item)).join('  ') ?? '';
+        const line = await ask([step.message, choices, step.suggested === undefined ? '' : '[' + (t[step.suggested] ?? step.suggested) + ']'].filter(Boolean).join(' '));
+        if (cancel(line)) return { cancelled: t.cancelled };
         try {
-          const value = answer(step, line);
+          const value = answer(step, line, t);
           const updated = { ...request, answers: { ...request.answers, [step.field]: value } };
           planPrompt(updated, options.cwd);
           request = updated;
@@ -221,48 +248,52 @@ async function interactive(description, options) {
         continue;
       }
       const choosingAnalysis = step.phase === 'analysis-decision';
-      const prompt = choosingAnalysis ? step.message : step.message + '\n' + (step.confirmation ? 'Запустити (так)? ' : '')
-        + 'Стеля (usd), джерело дизайну (source), налаштування (edit), опис (scope) або скасувати (cancel).';
-      const line = (await ask(prompt)).toLowerCase();
-      if (cancel(line)) return null;
+      const commands = ['ceiling', 'source', 'edit', 'scope', 'cancel'];
+      const menu = commands.map(key => t[key] + ' (' + (key === 'ceiling' ? 'usd' : key) + ')').join(', ');
+      const prompt = choosingAnalysis ? step.message : step.message + '\n'
+        + (step.confirmation ? t.run + ' (' + t.yes + ')? ' : '') + menu;
+      const raw = await ask(prompt);
+      const line = action(raw, [...commands, 'yes', 'no'], t) ?? raw.toLowerCase();
+      if (cancel(line)) return { cancelled: t.cancelled };
       if (line === 'scope') {
-        const description = await ask('Уточніть опис задачі.');
-        if (cancel(description)) return null;
-        request = { name: request.name, description, answers: { mode: request.answers.mode, ceilingUsd: request.answers.ceilingUsd } };
+        const description = await ask(t.clarify);
+        if (cancel(description)) return { cancelled: t.cancelled };
+        request = { name: request.name, language: request.language, description, answers: { mode: request.answers.mode, ceilingUsd: request.answers.ceilingUsd } };
         continue;
       }
       if (choosingAnalysis) {
-        if (['так', 'yes', 'ні', 'no'].includes(line)) {
-          request.analysisDecision = { offerDigest: step.offer.offerDigest, answer: ['так', 'yes'].includes(line) ? 'yes' : 'no' };
+        if (['yes', 'no'].includes(line)) {
+          request.analysisDecision = { offerDigest: step.offer.offerDigest, answer: line };
         }
         continue;
       }
-      if (step.phase === 'over-budget' && request.analysisDecision?.answer === 'yes' && ['ні', 'no'].includes(line)) {
+      if (step.phase === 'over-budget' && request.analysisDecision?.answer === 'yes' && line === 'no') {
         request.analysisDecision.answer = 'no';
         continue;
       }
-      if (['no', 'ні', ''].includes(line)) return null;
-      if (step.confirmation && ['так', 'yes'].includes(line)) {
+      if (['no', ''].includes(line)) return { cancelled: t.cancelled };
+      if (step.confirmation && line === 'yes') {
         const result = await promptStep({ ...request, confirm: step.confirmation }, options);
         if (!result.request) return result;
         request = result.request;
         if (result.phase === 'design-blocked') {
-          const next = await ask(result.message + '\nОновити план (retry), інше джерело (source) або скасувати (cancel).');
-          if (!['source', 'retry'].includes(next)) return null;
+          const keys = ['retry', 'source', 'cancel'];
+          const next = action(await ask(result.message + '\n' + keys.map(k => t[k] + ' (' + k + ')').join(', ')), keys, t);
+          if (!['source', 'retry'].includes(next)) return { cancelled: t.cancelled };
           delete request.analysisDecision;
           if (next === 'source') request.answers.designSource = '';
           continue;
         }
-        console.log('План змінився. Перевірте його ще раз.');
+        console.log(t.changed);
       } else if (line === 'source') {
         request.answers.designSource = '';
         if (request.answers.tier === 'Quick') delete request.answers.tier;
         delete request.analysisDecision;
-      } else if (line === 'usd') {
-        const amount = await ask('Нова стеля в доларах лише для цієї задачі?');
-        if (cancel(amount)) return null;
+      } else if (line === 'usd' || line === 'ceiling') {
+        const amount = await ask(t.cap);
+        if (cancel(amount)) return { cancelled: t.cancelled };
         try {
-          request.answers.ceilingUsd = usdMicros(amount) / 1e6;
+          request.answers.ceilingUsd = promptAmount(amount, t) / 1e6;
           delete request.analysisDecision;
         } catch (error) { console.error(error.message); }
       } else if (line === 'edit') {
@@ -275,20 +306,26 @@ async function interactive(description, options) {
 
 export async function promptCommand(description, opts, options) {
   if (description !== undefined && (opts.continue !== undefined || opts.json)) {
-    throw Error('Використовуйте окремо опис, --json (stdin) або --continue NAME.');
+    throw Error(promptText(detectLanguage(description, options.cwd)).bad + ' · --json / --continue NAME');
+  }
+  let input;
+  if (opts.json && opts.continue === undefined) {
+    try { input = JSON.parse(readFileSync(0, 'utf8')); }
+    catch { throw Error(promptText(detectLanguage('', options.cwd)).bad + ' · JSON'); }
   }
   const result = opts.continue !== undefined ? continuePrompt(opts.continue, options) : opts.json
-    ? await promptStep(JSON.parse(readFileSync(0, 'utf8')), options)
+    ? await promptStep(input, options)
     : await interactive(description, options);
-  if (!result) return console.log('Скасовано.');
-  if (opts.json) console.log(JSON.stringify(result));
+  if (result.cancelled) return console.log(result.cancelled);
+  if (opts.json) console.log(JSON.stringify(launchReport(result, options.cwd)));
   else {
+    const t = promptText(result.request?.language ?? storedLanguage(options.cwd, result.name) ?? detectLanguage(description, options.cwd));
     if (result.name) console.log(result.name);
     console.log(result.message);
-    if (result.usd) console.log('Враховано ' + (result.usd.spentUsd === null ? 'невідомо' : '$' + result.usd.spentUsd)
-      + ', стеля $' + result.usd.ceilingUsd + '.');
+    if (result.usd) console.log(t.spent + ' ' + (result.usd.spentUsd === null ? t.unknown : '$' + result.usd.spentUsd)
+      + ', ' + t.ceiling + ' $' + result.usd.ceilingUsd + '.');
     if (result.usd?.codexEstimatedUsd != null) {
-      console.log('З них оцінка Codex (' + result.codexEstimate.model + ') за токенами — $' + result.usd.codexEstimatedUsd + '.');
+      console.log('Codex · ' + t.estimate + ' $' + result.usd.codexEstimatedUsd + '.');
     }
     if (result.learningSuggestion || result.learningWarning) {
       const { printLearning } = await import('../bin/factory-learning.js');

@@ -7,12 +7,15 @@ import { ratesForModel as cursorRates } from '../bin/cursor-cost-estimate.js';
 import { ratesForModel as claudeRates } from '../bin/claude-cost-estimate.js';
 import { closed } from '../bin/project-knowledge.js';
 import { buildAnalysisPrompt, buildPrompt, CODEX_RESPONSE_EXIT, executeCodexAnalysis } from './factory-codex-adapter.mjs';
+import { adapterEnvironment, messagesForAgent } from './factory-agent-messages.mjs';
+import { supportedPair } from './factory-phase-models.mjs';
 
 const codex = fileURLToPath(new URL('./factory-codex-adapter.mjs', import.meta.url));
 const roles = ['Architect', 'Implementer', 'Reviewer'];
 const model = /^grok-[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
 const text = (value, max) => typeof value === 'string' && value.trim().length > 0 && value.length <= max;
-const meter = value => value === null || (Number.isSafeInteger(value) && value >= 0);
+const count = value => Number.isSafeInteger(value) && value >= 0;
+const meter = value => value === null || count(value);
 
 function check(ok) {
   if (!ok) throw Error('Invalid provider data');
@@ -77,8 +80,12 @@ export function supportsAnalysis(route) {
 
 function invocation(route, request, cwd, analysis) {
   const { provider } = route;
-  if (provider === 'codex' || provider === 'grok') {
-    const args = provider === 'codex' ? [codex, '--defer-verdict'] : [route.adapter];
+  if (provider === 'grok') {
+    const { language, ...payload } = request;
+    return { command: process.execPath, args: [route.adapter], input: JSON.stringify(payload) };
+  }
+  if (provider === 'codex') {
+    const args = [codex, '--defer-verdict'];
     return { command: process.execPath, args, input: JSON.stringify(request) };
   }
 
@@ -92,9 +99,8 @@ function invocation(route, request, cwd, analysis) {
     if (review || analysis) args.push('--mode', 'ask');
     if (provider === 'grok-cursor') args.push('--model', route.model);
   }
-  const format = review
-    ? 'Return only one JSON object with exactly two fields, a string "summary" and "verdict" ("APPROVE" or "REQUEST CHANGES").'
-    : 'Return only one JSON object with exactly one field, a string "summary".';
+  const m = messagesForAgent(request.language);
+  const format = review ? m.verdict : m.json;
   const input = format + '\n' + (analysis ? buildAnalysisPrompt(request, cwd) : buildPrompt(request, cwd));
   return { command: provider === 'claude' ? 'claude' : 'cursor-agent', args, input };
 }
@@ -223,14 +229,22 @@ function cliReply(result, review, provider, analysis) {
 
 export function dispatchProvider(route, request, options = {}) {
   check(request?.kind === undefined && (request?.proposals === undefined || supportsAnalysis(route)));
+  if (request?.codexEffort !== undefined) {
+    check(route?.provider === 'codex' && supportedPair(request.codexModel, request.codexEffort));
+  }
   return dispatch(route, request, options, false);
 }
 
 export function dispatchAnalysis(route, request, options = {}) {
   check(supportsAnalysis(route));
   if (route.provider === 'codex') return executeCodexAnalysis(request, options);
-  check(request?.codexModel === undefined);
+  check(request?.codexModel === undefined && request?.codexEffort === undefined);
   return dispatch(route, request, options, true);
+}
+
+function validSplit({ tokens, inputTokens, outputTokens, cacheReadTokens = 0 }) {
+  return [tokens, inputTokens, outputTokens, cacheReadTokens].every(count)
+    && inputTokens + outputTokens === tokens && cacheReadTokens <= inputTokens;
 }
 
 function dispatch(route, request, { cwd = process.cwd(), timeout = 300000, env = process.env, reviewEvidence }, analysis) {
@@ -238,6 +252,7 @@ function dispatch(route, request, { cwd = process.cwd(), timeout = 300000, env =
   let invalidResponse;
   try {
     const { command, args, input } = invocation(route, request, cwd, analysis);
+    if (route.provider === 'grok') env = adapterEnvironment(env, request.language);
     child = spawnSync(command, args, {
       cwd, env, input, encoding: 'utf8', timeout, killSignal: 'SIGKILL', shell: false, maxBuffer: 4 * 1024 * 1024,
     });
@@ -249,14 +264,20 @@ function dispatch(route, request, { cwd = process.cwd(), timeout = 300000, env =
 
   try {
     const review = request.role === 'Reviewer';
+    const paired = route.provider === 'codex' && request.codexEffort !== undefined;
     const result = JSON.parse(child.stdout);
     // Legacy provider envelopes may include both metering-only and otherwise
     // complete fields. Exclude those claims without changing the role protocol.
     if (review && reviewEvidence && result?.usageOnly) reviewEvidence.usageOnly = true;
     if (invalidResponse) {
-      check(review && closed(result, ['tokens', 'costMicros']) && result.costMicros === null
-        && result.tokens !== null && meter(result.tokens));
-      return { usageOnly: true, tokens: result.tokens, costMicros: null };
+      const keys = ['tokens', 'costMicros'];
+      if (paired) {
+        keys.push('inputTokens', 'outputTokens');
+        if (result?.cacheReadTokens !== undefined) keys.push('cacheReadTokens');
+      }
+      check(review && closed(result, keys) && result.costMicros === null
+        && (paired ? validSplit(result) : count(result.tokens)));
+      return { usageOnly: true, ...result };
     }
     let reply = result;
     if (route.provider === 'codex' || route.provider === 'grok') {
@@ -270,13 +291,17 @@ function dispatch(route, request, { cwd = process.cwd(), timeout = 300000, env =
       return reply;
     }
     const { agent, summary, tokens, costMicros, verdict } = reply;
+    if (paired) {
+      check(tokens === null
+        ? [reply.inputTokens, reply.outputTokens, reply.cacheReadTokens].every(value => value === undefined)
+        : validSplit(reply));
+    }
     // The conductor accounts for a completed review before checking its verdict.
     const response = { agent, summary, tokens, costMicros };
-    if (['codex', 'grok'].includes(route.provider) && Number.isSafeInteger(reply.inputTokens) && reply.inputTokens >= 0
-        && Number.isSafeInteger(reply.outputTokens) && reply.outputTokens >= 0 && reply.inputTokens + reply.outputTokens === tokens) {
+    if (count(reply.inputTokens) && count(reply.outputTokens) && reply.inputTokens + reply.outputTokens === tokens) {
       response.inputTokens = reply.inputTokens;
       response.outputTokens = reply.outputTokens;
-      if (Number.isSafeInteger(reply.cacheReadTokens) && reply.cacheReadTokens >= 0 && reply.cacheReadTokens <= reply.inputTokens) {
+      if (count(reply.cacheReadTokens) && reply.cacheReadTokens <= reply.inputTokens) {
         response.cacheReadTokens = reply.cacheReadTokens;
       }
     }

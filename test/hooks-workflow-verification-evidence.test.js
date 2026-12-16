@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile, spawnSync } from 'node:child_process';
-import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { closeSync, existsSync, openSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -458,4 +458,118 @@ test('PR evidence pilot: real verification, Quick reuse, dirty edits and failure
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('shared verification identity across sessions requires one intact primary success', async t => {
+  const outside = await mkdtemp(join(tmpdir(), 'verify-counter-'));
+  const counter = join(outside, 'calls');
+  const command = 'node probe.cjs';
+  const {dir, ids} = await makeProject(yaml({ command, options }));
+  t.after(async () => {
+    for (const path of [dir, outside]) await rm(path, { recursive: true, force: true });
+  });
+  await writeFile(join(dir, 'probe.cjs'), "require('fs').appendFileSync(" + JSON.stringify(counter) + ", '1')");
+  const change = 'demo-change';
+  const tasks = join(dir, 'openspec/changes', change, 'tasks.md');
+  await writeFile(tasks, '- [ ] 1.1 First\n  Files: src/a.js, src/b.js\n- [ ] 1.2 Second\n  Files: src/b.js, src/a.js\n- [ ] 1.3 Third\n  Files: src/b.js\n');
+  const bind = (session, task) => bindSession({ projectDir: dir, ids, change, role: 'implementer', session, task });
+  await bind('sess-1', '1.1');
+  await bind('sess-2', '1.2');
+  const pair = await Promise.all([verify(dir, ids), verify(dir, ids, {sessionId:'sess-2', taskId:'1.2'})]);
+  const first = pair.find(r => !r.reused);
+  assert.match(first.record.evidenceId, /^[a-f0-9]{64}$/);
+  assert.equal(pair.filter(r => r.reused).length, 1);
+  assert.equal(pair[0].record.evidenceId, pair[1].record.evidenceId);
+  assert.equal(await readFile(counter, 'utf8'), '1');
+  const store = changeStore(dir, ids, change);
+  let last = first;
+  for (const patch of [{postDigest:'bad'}, {exitCode:1}, {signal:'SIGTERM'}, {reusable:false},
+    {evidenceId:null}, {scope:{mode:'narrowed',files:[]}}, {key:'other'}]) {
+    await store.transact('verification-evidence', last.key, old => ({...old, ...patch}));
+    const next = await verify(dir, ids);
+    assert.equal(next.reused, false);
+    assert.notEqual(next.record.evidenceId, last.record.evidenceId);
+    last = next;
+  }
+  // A backup alone cannot authorize a hit, even when it contains the exact proof.
+  await store.transact('verification-evidence', last.key, old => old);
+  const root = await store.root();
+  const primary = (await readdir(root, { recursive: true })).find(path => path.endsWith('/' + last.key + '.json'));
+  await rm(join(root, primary));
+  assert.equal(JSON.parse(await readFile(join(root, primary + '.last-good'), 'utf8')).evidenceId, last.record.evidenceId);
+  assert.equal((await verify(dir, ids)).reused, false);
+  const other = 'other-change';
+  await mkdir(join(dir, 'openspec/changes', other));
+  await writeFile(join(dir, 'openspec/changes', other, 'tasks.md'), await readFile(tasks));
+  await bindSession({projectDir:dir, ids, change:other, role:'implementer', task:'1.1', session:'other'});
+  await verify(dir,ids);
+  assert.equal((await verify(dir,ids,{changeId:other,sessionId:'other'})).reused,false);
+  const otherIds = { ...ids, worktreeId: 'different-tree' };
+  await bindSession({projectDir:dir, ids:otherIds, change, role:'implementer', task:'1.1', session:'sess-1'});
+  assert.equal((await verify(dir, otherIds)).reused,false);
+  const narrowed = {narrowCommand:command, reason:'local'};
+  assert.equal((await verify(dir, ids, narrowed)).reused, false);
+  assert.equal((await verify(dir, ids, narrowed)).reused, true);
+  assert.equal((await verify(dir, ids, {...narrowed, reason:'module'})).reused, false);
+  assert.equal((await verify(dir, ids, {...narrowed, narrowCommand:command+' b'})).reused, false);
+  assert.equal((await verify(dir, ids)).reused, true);
+  assert.equal((await store.read('verification-evidence', 'latest')).key, last.key);
+  await bind('sess-2','1.3');
+  assert.equal((await verify(dir, ids, {sessionId:'sess-2', taskId:'1.3'})).reused, false);
+  const {withLease} = await import('../bin/hooks/workflow/jobs.js');
+  let pending;
+  await withLease({projectDir:dir,ids}, async () => {
+    pending = verify(dir, ids);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    await bind('sess-1','1.3');
+  });
+  assert.equal((await pending).ok,false);
+});
+
+test('verification snapshots detect installed packages, executables, environment and Git state', async t => {
+  const { dir, ids } = await makeProject(yaml({ command: 'probe-tool', options }));
+  const bin = await mkdtemp(join(tmpdir(), 'hook-path-'));
+  const original = process.env.PATH;
+  t.after(async () => {
+    process.env.PATH = original;
+    delete process.env.AOK_UNKNOWN_INPUT;
+    for (const path of [dir, bin]) await rm(path, { recursive: true, force: true });
+  });
+  process.env.PATH = bin + ':' + original;
+  const tool = join(bin,'probe-tool');
+  await writeFile(tool, '#!/bin/sh\nnode probe.cjs\n', { mode: 0o755 });
+  await writeFile(join(dir,'.gitignore'), 'node_modules/\nignored.txt\n');
+  const pkg = join(dir, 'node_modules', 'demo');
+  await mkdir(pkg, {recursive:true});
+  const file = join(pkg, 'index.js');
+  await writeFile(file, 'one');
+  const run = async reused => {
+    const result = await verify(dir, ids);
+    assert.equal(result.record?.status, 'full', result.reason);
+    assert.equal(result.reused, reused);
+  };
+  await run(false);
+  await run(true);
+  await writeFile(file, 'two');
+  await run(false);
+  await writeFile(tool, '#!/bin/sh\nnode probe.cjs\n# revision\n');
+  await run(false);
+  process.env.AOK_UNKNOWN_INPUT = '';
+  await run(false);
+  process.env.AOK_UNKNOWN_INPUT = 'value';
+  await run(false);
+  delete process.env.AOK_UNKNOWN_INPUT;
+  await run(false);
+  await git(dir, ['commit', '--allow-empty', '-qm', 'head']);
+  await run(false);
+  const task = 'openspec/changes/demo-change/tasks.md';
+  await writeFile(join(dir,task), '- [x] 1.1 Sample\n  Files: src/a.js\n');
+  await git(dir,['add',task]);
+  await run(true);
+  await symlink('missing', join(pkg,'broken'));
+  assert.equal((await verify(dir,ids)).ok,false);
+  await rm(join(pkg,'broken'));
+  await rm(join(dir,'.git'), {recursive:true});
+  await bindSession({projectDir:dir, ids, change:'demo-change',role:'implementer',task:'1.1',session:'sess-1'});
+  assert.equal((await verify(dir,ids)).ok,false);
 });

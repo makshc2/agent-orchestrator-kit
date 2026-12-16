@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
-test('offline packed Factory operates in a separate consumer without kit sources', t => {
+test('offline packed Factory operates in a separate consumer without kit sources', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'factory consumer '));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const cwd = join(dir, 'consumer');
@@ -17,8 +17,11 @@ test('offline packed Factory operates in a separate consumer without kit sources
     ...process.env, npm_config_cache: join(dir, 'cache'), npm_config_offline: 'true',
     npm_config_audit: 'false', npm_config_fund: 'false', npm_config_loglevel: 'error',
     OPENSPEC_TELEMETRY: '0', DO_NOT_TRACK: '1', GIT_CONFIG_GLOBAL: '/dev/null',
-    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_NOSYSTEM: '1', HOME: join(dir, 'home'), CODEX_HOME: join(dir, 'offline-codex'),
   };
+  mkdirSync(env.HOME);
+  delete env.CODEX_THREAD_ID;
+  delete env.CODEX_SESSION_ID;
   function run(cmd, args, status = 0, at = cwd) {
     const child = spawnSync(cmd, args, { cwd: at, env, encoding: 'utf8', timeout: 60000 });
     assert.equal(child.status, status, [args.join(' '), child.error, child.stderr, child.stdout].join('\n'));
@@ -60,7 +63,11 @@ test('offline packed Factory operates in a separate consumer without kit sources
   for (const [, link] of readme.matchAll(/\]\((docs\/[^)#]+|LICENSE|CHANGELOG\.md)(?:#[^)]*)?\)/g)) {
     assert.ok(existsSync(join(kit, link)), 'Missing packaged README target ' + link);
   }
-  assert.ok(existsSync(join(kit, 'templates/.agents/commands/factory-prompt.md')));
+  const instructions = readFileSync(join(kit, 'templates/.agents/commands/factory-prompt.md'), 'utf8');
+  for (const field of ['offer.phasePlans.ordinary', 'offer.phasePlans.enhanced', 'preview.phasePlan.rows']) {
+    assert.ok(instructions.includes(field), 'Installed chat must disclose ' + field);
+  }
+  assert.ok(existsSync(join(kit, 'scripts/factory-phase-models.mjs')));
   const snapshot = () => readdirSync(kit, { recursive: true, withFileTypes: true })
     .filter(file => file.isFile()).map(file => {
       const path = join(file.parentPath ?? file.path, file.name);
@@ -250,7 +257,6 @@ test('offline packed Factory operates in a separate consumer without kit sources
 
   // Exercise the chat entrypoint and real plan/review gates from the installed tarball.
   env.XDG_CONFIG_HOME = join(dir, 'config');
-  env.CODEX_HOME = join(dir, 'offline-codex');
   env.PATH = join(cwd, 'bin') + ':' + env.PATH;
   writeFileSync(join(cwd, 'bin/claude'), `#!/usr/bin/env node
     const fs = require('node:fs');
@@ -271,7 +277,23 @@ test('offline packed Factory operates in a separate consumer without kit sources
     assert.equal(child.status, 0, child.stderr + child.stdout);
     return JSON.parse(child.stdout);
   }
-  const prompt = chat({ name: 'chat-demo', description: 'Add a greeting', answers: { mode: 'auto' } });
+  // Reuse the packed Standard, Strict and design runs below to exercise separate CLI processes.
+  function begin(name, description, language) {
+    const first = chat({ name, description });
+    assert.equal(first.request.language, language);
+    assert.equal(first.field, 'mode');
+    return { ...first.request, answers: { mode: 'auto' } };
+  }
+  function checkLanguage(name, language, title) {
+    assert.equal(result(['status', name, '--json']).workflow.language, language);
+    assert.ok(factory(['report', name]).includes(title));
+  }
+  const legacy = '.agents/factory/workflows/legacy-language.json';
+  put(legacy, JSON.stringify({ identity: 'description:Dodaj wyszukiwanie', tier: 'Standard', phase: 'proposal' }));
+  const beforeRead = readFileSync(join(cwd, legacy));
+  assert.equal(result(['status', 'legacy-language', '--json']).workflow.language, undefined);
+  assert.deepEqual(readFileSync(join(cwd, legacy)), beforeRead);
+  const prompt = chat(begin('chat-demo', 'Add a greeting', 'en'));
   assert.equal(prompt.preview.executors.Architect, 'claude');
   assert.equal(chat({ ...prompt.request, confirm: prompt.confirmation }).phase, 'review');
   const again = ['prompt', '--continue', 'chat-demo', '--json'];
@@ -280,11 +302,12 @@ test('offline packed Factory operates in a separate consumer without kit sources
   const continuation = result(again);
   assert.equal(continuation.phase, 'verify');
   assert.equal(continuation.usd.spentUsd, 0.75);
+  checkLanguage('chat-demo', 'en', 'PR evidence');
   for (const answer of ['yes', 'no']) {
     const name = 'strict-' + answer;
     const calls = () => readFileSync(join(dir, 'chat-calls'), 'utf8').trim().split('\n')
       .map(JSON.parse).filter(row => row[0] === name);
-    const quote = chat({ name, description: 'Database migration', answers: { mode: 'auto' } });
+    const quote = chat(begin(name, 'Міграція бази даних', 'uk'));
     assert.equal(quote.phase, 'analysis-decision');
     assert.equal(quote.confirmation, undefined);
     const plan = chat({ ...quote.request, analysisDecision: { offerDigest: quote.offer.offerDigest, answer } });
@@ -304,6 +327,7 @@ test('offline packed Factory operates in a separate consumer without kit sources
       const complete = result(['prompt', '--continue', name, '--json']);
       assert.equal(complete.phase, 'verify');
       assert.equal(complete.usd.spentUsd, 1.5);
+      checkLanguage(name, 'uk', 'Докази для PR');
       rmSync(join(dir, 'fail'));
       assert.equal(result(['verify', name, '--reviewed']).phase, 'verified');
       assert.equal(calls().length, 6);
@@ -326,7 +350,7 @@ test('offline packed Factory operates in a separate consumer without kit sources
   `);
   const designChat = data => chat(data, ['--require', './figma-offline.cjs']);
   put('.agents/figma.local.env', 'FIGMA_ACCESS_TOKEN=figd_offline\n');
-  const ui = designChat({ name: 'ui-demo', description: 'Match https://www.figma.com/design/Demo/Screen?node-id=1-2', answers: { mode: 'auto' } });
+  const ui = designChat(begin('ui-demo', 'Dodaj przycisk https://www.figma.com/design/Demo/Screen?node-id=1-2', 'pl'));
   assert.equal(ui.preview.design.source, 'figma');
   assert.ok(!existsSync(join(cwd, 'figma-requests')));
   const uiPlanned = designChat({ ...ui.request, confirm: ui.confirmation });
@@ -336,17 +360,147 @@ test('offline packed Factory operates in a separate consumer without kit sources
   rmSync(join(cwd, '.agents/figma.local.env'));
   put('openspec/changes/ui-demo/review.md', 'Verdict: APPROVE\n## Previous findings\nnone\n');
   assert.equal(result(['prompt', '--continue', 'ui-demo', '--json']).phase, 'verify');
-  // Detect the caller's current model from the installed package, without a paid probe.
+  checkLanguage('ui-demo', 'pl', 'Dowody do PR');
+  // Session detection orders providers. The selected phase models come from the local catalog.
   env.CODEX_THREAD_ID = 'offline-fixture';
   mkdirSync(join(env.CODEX_HOME, 'sessions'), { recursive: true });
   writeFileSync(join(env.CODEX_HOME, 'sessions/rollout-offline-fixture.jsonl'), [
     { type: 'session_meta', payload: { id: 'offline-fixture' } },
     { type: 'turn_context', payload: { model: 'gpt-6.3-astra' } },
   ].map(row => JSON.stringify(row)).join('\n'));
-  writeFileSync(join(cwd, 'bin/codex'), '#!/bin/sh\ntouch decoy\nexit 1\n', { mode: 0o700 });
-  const codexPlan = chat({ name: 'codex-preview', description: 'Add a greeting', answers: { mode: 'auto' } });
+  const catalog = join(env.CODEX_HOME, 'models_cache.json');
+  writeFileSync(catalog, JSON.stringify({ models: ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.3-astra'].map(slug =>
+    ({ slug, visibility: 'list', supported_reasoning_levels: ['low', 'medium', 'high'].map(effort => ({ effort })) })) }));
+  writeFileSync(join(cwd, 'bin/codex'), `#!/usr/bin/env node
+    const fs = require('node:fs');
+    const req = JSON.parse(fs.readFileSync(0, 'utf8').trim().split('\\n').pop());
+    const arg = flag => process.argv[process.argv.indexOf(flag) + 1];
+    fs.appendFileSync('../codex-calls', JSON.stringify([req.role, arg('--model'), arg('-c')]) + '\\n');
+    if (req.role === 'Quick' || req.role === 'Architect') {
+      fs.writeFileSync('../' + req.name + '-ready', '');
+      const deadline = Date.now() + 20000;
+      while (!fs.existsSync('../' + req.name + '-release') && Date.now() < deadline) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+    }
+    if (req.role === 'Architect') {
+      fs.cpSync('openspec/changes/demo', req.changeDir, { recursive: true });
+      fs.rmSync(req.changeDir + '/review.md');
+    }
+    fs.writeFileSync(arg('--output-last-message'), JSON.stringify({ summary: 'PRIVATE answer',
+      verdict: req.role === 'Reviewer' ? 'APPROVE' : undefined }));
+    console.log(JSON.stringify({ type: 'thread.started', thread_id: 'PRIVATE-' + req.role }));
+    console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 5, cached_input_tokens: 2, output_tokens: 2 } }));
+  `, { mode: 0o700 });
+  const codexPlan = chat({ name: 'codex-preview', description: 'Add a PRIVATE greeting', answers: { mode: 'auto' } });
+  const quickPlan = chat({ name: 'codex-quick', description: 'Fix PRIVATE typo in hello.js', answers: { mode: 'auto' } });
   assert.equal(codexPlan.preview.executors.Architect, 'codex');
-  assert.equal(codexPlan.preview.codexPricing.model, 'gpt-6.3-astra');
+  assert.equal(codexPlan.preview.phasePlan.rows[0].model, 'gpt-6.1-terra');
+  assert.equal(quickPlan.preview.phasePlan.rows[0].model, 'gpt-6-luna');
+  assert.ok(!existsSync(join(dir, 'codex-calls')));
+
+  function follow(args, input) {
+    const child = spawn(process.execPath, [entry, 'factory', ...args], { cwd, env, timeout: 30000 });
+    let output = '';
+    child.stdout.on('data', chunk => { output += chunk; });
+    child.stderr.on('data', chunk => { output += chunk; });
+    child.stdin.end(input);
+    const closed = new Promise(resolve => child.on('close', resolve));
+    async function until(ready) {
+      const deadline = Date.now() + 15000;
+      while (!ready(output) && child.exitCode === null && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      assert.ok(ready(output), args.join(' ') + '\n' + output);
+    }
+    return { until, closed, text: () => output };
+  }
+  async function observe(plan) {
+    const { name } = plan.request;
+    const { rows } = plan.preview.phasePlan;
+    const first = rows[0];
+    const quick = first.phase === 'quick';
+    const inspect = () => result(['status', name, '--json', '--live']);
+    const run = follow(['prompt', '--json'], JSON.stringify({ ...plan.request, confirm: plan.confirmation }));
+    let watch;
+    try {
+      await run.until(() => existsSync(join(dir, name + '-ready')));
+      const pending = inspect();
+      if (quick) {
+        assert.equal(pending.agents, null);
+        assert.equal(pending.taskBudget, undefined);
+        assert.equal(pending.live.state, 'absent');
+        assert.ok(!existsSync(join(cwd, '.agents/factory/events', name + '.json')));
+      }
+      if (existsSync('/proc/self/stat')) {
+        assert.equal(pending.live.codexEstimate.phases[0].state, 'pending');
+        assert.equal(pending.live.codexEstimate.estimatedMicros, null);
+        const plain = result(['status', name, '--json']);
+        assert.deepEqual((quick ? plain.quickCall : plain.agents).codexEstimate, pending.live.codexEstimate);
+        assert.match(factory(['status', name]), /incurred estimate: pending/);
+        assert.match(factory(['status', name, '--live']), /incurred estimate: pending/);
+        watch = follow(['watch', name, '--live', '--interval', '0.05', '--timeout', '15']);
+        await watch.until(output => output.includes('incurred estimate: pending'));
+      }
+    } finally {
+      put('../' + name + '-release', '');
+    }
+    assert.equal(await run.closed, 0, run.text());
+    assert.ok(!run.text().includes(first.model), 'Launch output must leave selection details to status');
+    if (watch) {
+      assert.equal(await watch.closed, 0, watch.text());
+      assert.match(watch.text(), /incurred estimate: pending.*incurred estimate: charged/s);
+      assert.doesNotMatch(watch.text(), /PRIVATE|offline-fixture/);
+    }
+    const finished = inspect();
+    const estimate = (quick ? finished.quickCall : finished.agents).codexEstimate;
+    assert.deepEqual(finished.live.codexEstimate, estimate);
+    assert.deepEqual(estimate.phases[0], { ...first, state: 'charged', calls: 1, estimatedMicros: quick ? 2 : 14 });
+    assert.ok(estimate.phases.slice(1).every(row => row.state === 'unused' && row.estimatedMicros === null));
+    for (const flags of [[], ['--live']]) {
+      const text = factory(['status', name, ...flags]);
+      assert.ok(text.includes(first.model) && text.includes(first.effort) && text.includes(first.reason));
+      assert.match(text, /forecast per call: \$.*incurred estimate: charged/);
+      assert.doesNotMatch(text + JSON.stringify(finished), /PRIVATE|offline-fixture|answer\.json|gpt-6\.3-astra/);
+    }
+  }
+  await observe(quickPlan);
+  await observe(codexPlan);
+  writeFileSync(catalog, '{"models":[]}');
+  put('openspec/changes/codex-preview/review.md', 'Verdict: APPROVE\n## Previous findings\nnone\n');
+  assert.equal(result(['prompt', '--continue', 'codex-preview', '--json']).phase, 'verify');
+  const resumed = result(['status', 'codex-preview', '--json']);
+  const { phases, byModel, estimatedMicros } = resumed.agents.codexEstimate;
+  assert.deepEqual(phases.map(({ calls, state, estimatedMicros, ...row }) => row), codexPlan.preview.phasePlan.rows);
+  assert.equal(estimatedMicros, 55);
+  assert.equal(byModel['gpt-6.1-terra'].estimatedMicros, 28);
+  assert.equal(byModel['gpt-6.2-sol'].estimatedMicros, 27);
+  assert.equal(resumed.taskBudget.usd.codexEstimatedUsd, 55 / 1e6);
+  const actual = readFileSync(join(dir, 'codex-calls'), 'utf8').trim().split('\n').map(JSON.parse);
+  const used = [quickPlan.preview.phasePlan.rows[0], ...phases.filter(row => row.state === 'charged')];
+  assert.deepEqual(actual, used.map(row => [row.role, row.model, 'model_reasoning_effort=' + JSON.stringify(row.effort)]));
+  const journal = JSON.parse(readFileSync(join(cwd, '.agents/factory/events/codex-preview.json')));
+  assert.deepEqual(Object.keys(journal).sort(), ['calls', 'check', 'final', 'limits', 'runId', 'version']);
+  for (const call of journal.calls) {
+    assert.deepEqual(Object.keys(call).sort(), ['action', 'endedAt', 'executor', 'lastEventAt', 'phase', 'role', 'seq', 'startedAt', 'tokens']);
+  }
+  assert.doesNotMatch(JSON.stringify(journal), /PRIVATE|gpt-|effort/);
+  for (const [name, store] of [['codex-quick', 'workflows'], ['codex-preview', 'agents']]) {
+    const path = '.agents/factory/' + store + '/' + name + '.json';
+    const original = readFileSync(join(cwd, path), 'utf8');
+    const damaged = JSON.parse(original);
+    if (damaged.quickCall) {
+      damaged.prompt.phasePlan.rows[0].reason = 'PRIVATE forged reason';
+      damaged.quickCall.codexEstimate = { model: 'claude-other' };
+    } else {
+      damaged.phasePlan.rows[0].model = 'gpt-6.3-astra';
+    }
+    put(path, JSON.stringify(damaged));
+    const status = factory(['status', name, '--live', '--json']);
+    assert.equal(JSON.parse(status).live.codexEstimate, undefined);
+    assert.doesNotMatch(status + factory(['watch', name, '--live']), /PRIVATE|claude-other|gpt-/);
+    put(path, original);
+  }
   // Run two complete learning cycles through the installed CLI. The local adapter
   // asks for one repair, and the real verifier fails at the same test declaration.
   delete env.NODE_TEST_CONTEXT;
@@ -402,4 +556,28 @@ test('offline packed Factory operates in a separate consumer without kit sources
   assert.equal(existsSync(join(cwd, 'openspec/learning.json')), false);
   assert.ok(!existsSync(join(cwd, 'decoy')));
   assert.deepEqual(snapshot(), before);
+});
+
+test('Factory localizes stored-language Markdown only and leaves evidence bytes unchanged', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'factory-report-language-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const run = (command, args) => {
+    const result = spawnSync(command, args, { cwd, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  run('git', ['init', '-q']);
+  mkdirSync(join(cwd, 'openspec/changes/demo'), { recursive: true });
+  mkdirSync(join(cwd, '.agents/factory/workflows'), { recursive: true });
+  const file = join(cwd, '.agents/factory/workflows/demo.json');
+  const report = (factory, ...options) => run(process.execPath, [
+    join(root, 'bin/agent-orchestrator.js'),
+    ...(factory ? ['factory', 'report', 'demo'] : ['hooks', 'report', '--change', 'demo']), ...options,
+  ]);
+  writeFileSync(file, JSON.stringify({ triage: { language: 'uk' } }));
+  assert.match(report(true), /## Поточні перевірки\n\nПеревірки: успішно 0, невдало 0, недоступно 0/);
+  assert.match(report(false), /## Current checks/);
+  assert.equal(report(true, '--json'), report(false, '--json'));
+  writeFileSync(file, JSON.stringify({ identity: 'description:додай кнопку' }));
+  assert.match(report(true), /Checks: 0 passed/);
 });

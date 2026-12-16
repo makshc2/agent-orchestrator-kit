@@ -8,7 +8,9 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { factory } from '../scripts/factory.mjs';
+import { phasePlanFor, phaseCharge, phaseRow, validatePhaseCalls } from '../scripts/factory-phase-models.mjs';
+import { codexEstimate } from '../scripts/factory-usd.mjs';
+import { factory, readPlan } from '../scripts/factory.mjs';
 import { runAgents } from '../scripts/factory-agents.mjs';
 import { liveView, readLive } from '../scripts/factory-live.mjs';
 import { statusReport } from '../scripts/factory-status.mjs';
@@ -25,7 +27,8 @@ const labels = provider => ({ Architect: provider, Implementer: provider, Review
 const base = vector(80, 500, 1, 2);
 const strict = vector(120, 600, 2, 4);
 const empty = { accepted: 0, missing: 0, unreliable: 0, invalid: 0, duplicate: 0, maximum: null };
-const checks = [{ status: 'PASS', scope: 'full' }];
+const evidence = { change: 'demo', key: 'a'.repeat(16), evidenceId: 'b'.repeat(64), scope: 'full', reused: true };
+const checks = [{ status: 'PASS', ...evidence }];
 const config = (executors = labels('adapter'), Standard = base) => ({
   profile: { executors, Standard, Strict: strict }, global: vector(200, 700, 3, 5), mode: 'hard',
 });
@@ -46,7 +49,7 @@ function project(t) {
     return workflow([action, name, input], { cwd });
   }
   const preview = (budget, patch) => assess('triage', budget, patch).taskBudget;
-  const record = { digest: 'approved', startedAt: 1, attempts: 0, checks, planDrift: false, passed: false };
+  const record = { startedAt: 1, attempts: 0, evidence, checks, planDrift: false, passed: false };
   function execute([action]) {
     if (action === 'verify') {
       assert.equal(read(files.state).reservation, record.attempts);
@@ -56,10 +59,14 @@ function project(t) {
     return record;
   }
   function tasks(done = false) {
-    mkdirSync(dirname(files.tasks), { recursive: true });
-    writeFileSync(files.tasks, done ? '- [x] done' : '- [ ] pending');
+    const dir = dirname(files.tasks);
+    mkdirSync(join(dir, 'specs/demo'), { recursive: true });
+    for (const file of ['design', 'proposal', 'apply-notes', 'specs/demo/spec']) writeFileSync(join(dir, file + '.md'), file);
+    writeFileSync(join(dir, 'review.md'), 'Verdict: APPROVE');
+    writeFileSync(files.tasks, done ? '- [x] 1.1 implement' : '- [ ] 1.1 implement');
+    record.digest ??= readPlan(dir).digest;
   }
-  const invoke = (...args) => workflow([args[0], 'demo', ...args.slice(1)], { cwd, execute, report: () => record.checks });
+  const invoke = (...args) => workflow([args[0], 'demo', ...args.slice(1)], { cwd, execute, report: () => ({ change: 'demo', checks: record.checks }) });
   return { cwd, paths, ...files, assess, preview, invoke, tasks, evidence: record, status: () => statusReport(cwd, 'demo') };
 }
 
@@ -183,7 +190,9 @@ test('verify-counter: Strict spends one attempt even when Factory already verifi
   }
   writeFileSync(join(dir, 'review.md'), 'Verdict: APPROVE\n');
   writeFileSync(tasks, '- [ ] 1.1 test\n');
-  const direct = args => factory(args, f.cwd, () => ({ status: 0, stdout: JSON.stringify({ checks }) }));
+  const direct = args => factory(args, f.cwd, (_, step) => ({
+    status: 0, stdout: JSON.stringify(step === 'verify' ? evidence : { change: 'demo', checks }),
+  }));
   direct(['start', 'demo']);
   const first = direct(['verify', 'demo']);
   let reserved;
@@ -192,7 +201,7 @@ test('verify-counter: Strict spends one attempt even when Factory already verifi
     if (args[0] === 'verify') reserved = read(f.state);
     return direct(args);
   }
-  const step = (action, ...args) => workflow([action, 'demo', ...args], { cwd: f.cwd, execute, report: () => checks });
+  const step = (action, ...args) => workflow([action, 'demo', ...args], { cwd: f.cwd, execute, report: () => ({ change: 'demo', checks }) });
   step('start');
   assert.equal(step('verify', '--reviewed').phase, 'verified');
   const verified = read(f.state);
@@ -1094,5 +1103,33 @@ test('an interrupted call remains reserved without a fabricated zero charge or r
     const live = readLive(f.cwd, 'demo');
     const view = liveView({ name: 'demo', live, run: agents, taskBudget, now: Date.now(), call: 'gone' });
     assert.equal(view.data.budget.tokens.remaining, null);
+  }
+});
+
+test('a partial Codex batch keeps known evidence, never prices an unknown slot or counts synthesis', () => {
+  const phasePlan = phasePlanFor({ tier: 'Strict', executors: labels('codex'), repairs: 2, enhanced: true,
+    tokens: 180000 }, { source: 'bundled' });
+  const phaseCalls = [1, 2, 3].map(slot => phaseCharge(phaseRow(phasePlan, 'Architect', 1, slot),
+    slot === 2 ? null : { tokens: 7, inputTokens: 5, cacheReadTokens: 2, outputTokens: 2, costMicros: 100 }));
+  const unused = { attempts: 0, tokens: 0, costMicros: 0 };
+  const usage = { tokens: null, costMicros: null };
+  const run = { phasePlan, phaseCalls, phase: 'budget', usage, analysis: { slots: [1, 2, 3] },
+    byRole: { Architect: { attempts: 1, ...usage }, Implementer: unused, Reviewer: unused } };
+  assert.deepEqual(validatePhaseCalls(run), []);
+  const summary = codexEstimate(run);
+  assert.equal(summary.estimatedMicros, null);
+  assert.equal(summary.byModel['gpt-6.2-sol'].estimatedMicros, null);
+  assert.deepEqual(summary.phases.slice(0, 4).map(r => [r.state, r.estimatedMicros]), [
+    ['charged', 27], ['unknown', null], ['charged', 27], ['unused', null],
+  ]);
+  for (const mutate of [
+    r => { r.phaseCalls[0].costMicros = 0; }, r => { r.phaseCalls.reverse(); },
+    r => { r.phaseCalls[0].effort = 'medium'; }, r => { r.phaseCalls[0].inputTokens++; },
+    r => { r.phasePlan = null; r.phaseCalls = null; r.codexPricing = { model: 'gpt-6-sol', roles: ['Architect'] }; },
+  ]) {
+    const altered = structuredClone(run);
+    mutate(altered);
+    assert.throws(() => validatePhaseCalls(altered));
+    assert.equal(codexEstimate(altered), undefined);
   }
 });

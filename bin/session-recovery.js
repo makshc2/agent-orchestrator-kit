@@ -42,11 +42,11 @@ function fitBytes(item, budget) {
   return { ...item, text: `${cutBytes(item.text, room)}…` };
 }
 
-function capSection(items, cap, protectedSection) {
+function capSection(items, cap, protectedSection, m) {
   if (items.length <= cap) return { items, dropped: 0 };
   if (protectedSection) {
     const kept = items.slice(0, cap - 1);
-    kept.push({ text: `(${items.length - (cap - 1)} more omitted; see the files below)`, tags: 'DETAILS' });
+    kept.push({ text: `(${items.length - (cap - 1)} ${m?.omitted ?? 'more omitted; see the files below'})`, tags: 'DETAILS' });
     return { items: kept, dropped: 0 };
   }
   return { items: items.slice(0, cap), dropped: items.length - cap };
@@ -57,7 +57,7 @@ function joinUpTo(values, limit) {
   return values.length > limit ? `${shown}, …` : shown;
 }
 
-export function buildRecoveryBriefing(sources, { changeName } = {}) {
+export function buildRecoveryBriefing(sources, { changeName, messages: m } = {}) {
   const s = sources || {};
   const name = cutBytes(oneLine(changeName || s.name || ''), 60);
   const tasks = s.tasks || { present: false, done: 0, total: 0, items: [] };
@@ -78,26 +78,26 @@ export function buildRecoveryBriefing(sources, { changeName } = {}) {
 
   // FACTS
   const facts = [];
-  if (tasks.present) facts.push({ text: `tasks: ${tasks.done}/${tasks.total} boxes ticked`, tags: 'tasks.md' });
+  if (tasks.present) facts.push({ text: m ? `${m.checked}: ${tasks.done}/${tasks.total}` : `tasks: ${tasks.done}/${tasks.total} boxes ticked`, tags: 'tasks.md' });
   if (s.pending) {
     facts.push({
-      text: `open session: ${oneLine(s.pending.role) || 'unknown role'} started ${oneLine(s.pending.startedAt)}`,
+      text: m ? `${m.pending}: ${oneLine(s.pending.role) || m.unknown} (${oneLine(s.pending.startedAt)})` : `open session: ${oneLine(s.pending.role) || 'unknown role'} started ${oneLine(s.pending.startedAt)}`,
       tags: 'metrics.json',
     });
   }
   if (usable && !s.handoff?.present) {
     facts.push({
-      text: `checkpoint seq ${checkpointRecord.seq} saved ${oneLine(checkpointRecord.savedAt)} (reported by the agent, not verified)`,
+      text: m ? `checkpoint #${checkpointRecord.seq} · ${oneLine(checkpointRecord.savedAt)} (${m.reported})` : `checkpoint seq ${checkpointRecord.seq} saved ${oneLine(checkpointRecord.savedAt)} (reported by the agent, not verified)`,
       tags: 'checkpoint.json',
     });
   } else if (usable) {
     facts.push({
-      text: `checkpoint seq ${checkpointRecord.seq} saved ${oneLine(checkpointRecord.savedAt)}, newer than handoff.md (reported by the agent, not verified)`,
+      text: m ? `checkpoint #${checkpointRecord.seq} · ${oneLine(checkpointRecord.savedAt)}, ${m.newer} (${m.reported})` : `checkpoint seq ${checkpointRecord.seq} saved ${oneLine(checkpointRecord.savedAt)}, newer than handoff.md (reported by the agent, not verified)`,
       tags: 'checkpoint.json, handoff.md',
     });
   } else if (superseded) {
     facts.push({
-      text: `checkpoint seq ${checkpointRecord.seq} saved ${oneLine(checkpointRecord.savedAt)}, superseded by a later handoff.md (only its reported decisions are used)`,
+      text: m ? `checkpoint #${checkpointRecord.seq} · ${oneLine(checkpointRecord.savedAt)}, ${m.replaced}` : `checkpoint seq ${checkpointRecord.seq} saved ${oneLine(checkpointRecord.savedAt)}, superseded by a later handoff.md (only its reported decisions are used)`,
       tags: 'checkpoint.json, handoff.md',
     });
   }
@@ -110,34 +110,34 @@ export function buildRecoveryBriefing(sources, { changeName } = {}) {
     ];
     for (const [label, value] of reported) {
       if (value === null || value === undefined || String(value).trim() === '') continue;
-      facts.push({ text: `reported ${label}: ${firstLine(value)}`, tags: 'checkpoint.json' });
+      facts.push({ text: m ? `${m[label]} (${m.reported}): ${firstLine(value)}` : `reported ${label}: ${firstLine(value)}`, tags: 'checkpoint.json' });
     }
   }
   if (s.handoff?.present && !usable) {
-    if (nextCommand) facts.push({ text: `handoff next: ${nextCommand} (${nextRole || 'unknown role'})`, tags: 'handoff.md' });
+    if (nextCommand) facts.push({ text: m ? `handoff · ${m.next}: ${nextCommand} (${nextRole || m.unknown})` : `handoff next: ${nextCommand} (${nextRole || 'unknown role'})`, tags: 'handoff.md' });
     const blocked = firstLine((fields && fields.blocked) || '');
     if (blocked && blocked.trim().toLowerCase() !== 'none') {
-      facts.push({ text: `handoff blocker: ${blocked}`, tags: 'handoff.md' });
+      facts.push({ text: m ? `handoff · ${m.blocker}: ${blocked}` : `handoff blocker: ${blocked}`, tags: 'handoff.md' });
     }
   }
-  if (review.present) facts.push({ text: `review: ${oneLine(verdict)}`, tags: 'review.md' });
+  if (review.present) facts.push({ text: m ? `review.md: ${oneLine(verdict)}` : `review: ${oneLine(verdict)}`, tags: 'review.md' });
   if (isApprove && currency.state === 'current') {
-    facts.push({ text: `review covers the current planning artifacts (git, ${sha7})`, tags: 'review.md, git' });
+    facts.push({ text: m ? `${m.current} (git, ${sha7})` : `review covers the current planning artifacts (git, ${sha7})`, tags: 'review.md, git' });
   }
   if (decisions.entries.length > 0) {
     const newest = decisions.entries[decisions.entries.length - 1];
     const text = typeof newest === 'string' ? newest : (newest && (newest.text || newest.decision)) || '';
-    facts.push({ text: `decisions: ${decisions.entries.length} recorded; newest: ${firstLine(text)}`, tags: 'decisions.md' });
+    facts.push({ text: m ? `${m.latest} (${decisions.entries.length}): ${firstLine(text)}` : `decisions: ${decisions.entries.length} recorded; newest: ${firstLine(text)}`, tags: 'decisions.md' });
   }
   if (git.changed.length > 0) {
-    facts.push({ text: `git: ${git.changed.length} changed path(s): ${joinUpTo(git.changed.map(oneLine), 3)}`, tags: 'git' });
+    facts.push({ text: m ? `git · ${m.changed} (${git.changed.length}): ${joinUpTo(git.changed.map(oneLine), 3)}` : `git: ${git.changed.length} changed path(s): ${joinUpTo(git.changed.map(oneLine), 3)}`, tags: 'git' });
   }
   if (git.available && git.commits.length > 0) {
     const subjects = git.commits.map((commit) => oneLine(commit.subject)).join('; ');
     if (git.refKind !== 'none') {
-      facts.push({ text: `git: ${git.commits.length} commit(s) since ${oneLine(git.ref)}: ${subjects}`, tags: 'git' });
+      facts.push({ text: m ? `git · ${m.commits} (${git.commits.length}, ${oneLine(git.ref)}..HEAD): ${subjects}` : `git: ${git.commits.length} commit(s) since ${oneLine(git.ref)}: ${subjects}`, tags: 'git' });
     } else {
-      facts.push({ text: `git: last ${git.commits.length} commit(s), unscoped: ${subjects}`, tags: 'git' });
+      facts.push({ text: m ? `git · ${m.commits} (${git.commits.length}): ${subjects}` : `git: last ${git.commits.length} commit(s), unscoped: ${subjects}`, tags: 'git' });
     }
   }
   if (git.shortstat) facts.push({ text: `git: ${oneLine(git.shortstat)}`, tags: 'git' });
@@ -145,11 +145,11 @@ export function buildRecoveryBriefing(sources, { changeName } = {}) {
   // UNKNOWN
   const unknown = [];
   if (s.handoff?.stale) {
-    unknown.push({ text: 'handoff.md predates the edits: its Done and Next command may be outdated', tags: 'handoff.md, file mtimes' });
+    unknown.push({ text: m ? `${m.stale}` : 'handoff.md predates the edits: its Done and Next command may be outdated', tags: 'handoff.md, file mtimes' });
   }
   if (isApprove && currency.state === 'unknown') {
     unknown.push({
-      text: `review currency unknown: ${oneLine(verdict)} may not cover the current artifacts (${oneLine(currency.reason) || 'unknown'})`,
+      text: m ? `${m.uncertain}: ${oneLine(verdict)} (${currency.reason === "git command failed" ? m.gitFail : currency.reason === "no git" ? m.missing + " git" : m.dirty})` : `review currency unknown: ${oneLine(verdict)} may not cover the current artifacts (${oneLine(currency.reason) || 'unknown'})`,
       tags: 'review.md, git',
     });
   }
@@ -159,16 +159,16 @@ export function buildRecoveryBriefing(sources, { changeName } = {}) {
     : 'reported decision not in decisions.md yet';
   for (const decision of unrecorded.slice(0, 3)) {
     unknown.push({
-      text: `${lead} (recorded when Session Exit persists ## Decisions): ${firstLine(decision)}`,
+      text: m ? `${superseded ? m.replaced + ". " : ""}${m.decision}: ${firstLine(decision)}` : `${lead} (recorded when Session Exit persists ## Decisions): ${firstLine(decision)}`,
       tags: 'checkpoint.json, decisions.md',
     });
   }
   if (unrecorded.length > 3) {
-    unknown.push({ text: `${unrecorded.length - 3} more reported decisions are not in decisions.md`, tags: 'checkpoint.json, decisions.md' });
+    unknown.push({ text: m ? `${m.decision}: +${unrecorded.length - 3}` : `${unrecorded.length - 3} more reported decisions are not in decisions.md`, tags: 'checkpoint.json, decisions.md' });
   }
   if (ticked > 0) {
     unknown.push({
-      text: `${ticked} boxes ticked; a ticked box does not confirm that tests passed; no test result is evaluated`,
+      text: m ? `${m.checked}: ${ticked}. ${m.tests}` : `${ticked} boxes ticked; a ticked box does not confirm that tests passed; no test result is evaluated`,
       tags: 'tasks.md',
     });
   }
@@ -185,32 +185,43 @@ export function buildRecoveryBriefing(sources, { changeName } = {}) {
     if (hit) modifiedTasks.push({ id: item.id, path: hit });
   }
   for (const entry of modifiedTasks.slice(0, 4)) {
-    unknown.push({ text: `task ${oneLine(entry.id)} lists ${oneLine(entry.path)}, which is modified; completion is not confirmed`, tags: 'tasks.md, git' });
+    unknown.push({ text: m ? `${m.task} ${oneLine(entry.id)} · ${m.incomplete}: ${oneLine(entry.path)}` : `task ${oneLine(entry.id)} lists ${oneLine(entry.path)}, which is modified; completion is not confirmed`, tags: 'tasks.md, git' });
   }
   if (modifiedTasks.length > 4) {
-    unknown.push({ text: `${modifiedTasks.length - 4} more unticked tasks list modified paths`, tags: 'tasks.md, git' });
+    unknown.push({ text: m ? `+${modifiedTasks.length - 4} · ${m.incomplete}` : `${modifiedTasks.length - 4} more unticked tasks list modified paths`, tags: 'tasks.md, git' });
   }
 
   // CONTRADICTIONS
   const contradictions = [];
   if (isApprove && currency.state === 'stale') {
     contradictions.push({
-      text: `review.md says ${oneLine(verdict)} but ${joinUpTo((currency.files || []).map(oneLine), 3)} changed after commit ${sha7}, the last commit that touched review.md; the verdict does not cover the current artifacts`,
+      text: m ? `review.md: ${oneLine(verdict)} · ${m.invalid} ${sha7}: ${joinUpTo((currency.files || []).map(oneLine), 3)}` : `review.md says ${oneLine(verdict)} but ${joinUpTo((currency.files || []).map(oneLine), 3)} changed after commit ${sha7}, the last commit that touched review.md; the verdict does not cover the current artifacts`,
       tags: 'review.md, git',
     });
   }
   const reportedDone = usable && checkpointRecord.snapshot && checkpointRecord.snapshot.tasks ? checkpointRecord.snapshot.tasks.done : null;
   const fewerTicked = usable && Number.isInteger(reportedDone) && ticked < reportedDone;
   if (fewerTicked) {
-    contradictions.push({ text: `tasks.md shows ${ticked} ticked boxes, the checkpoint reported ${reportedDone}`, tags: 'tasks.md, checkpoint.json' });
+    contradictions.push({ text: m ? `${m.checked} · tasks.md: ${ticked}, checkpoint: ${reportedDone}` : `tasks.md shows ${ticked} ticked boxes, the checkpoint reported ${reportedDone}`, tags: 'tasks.md, checkpoint.json' });
   }
   const handoffNext = oneLine((fields && (fields.nextCommand || fields.next_command)) || '');
   if (/^\/opsx:(explore|design|propose|review)/.test(handoffNext) && ticked > 0) {
-    contradictions.push({ text: `handoff.md next command ${handoffNext} precedes apply, but ${ticked} boxes are ticked`, tags: 'handoff.md, tasks.md' });
+    contradictions.push({ text: m ? `handoff.md: ${handoffNext} (${m.before}) · ${m.checked}: ${ticked}` : `handoff.md next command ${handoffNext} precedes apply, but ${ticked} boxes are ticked`, tags: 'handoff.md, tasks.md' });
   }
 
   // GAPS
-  const gapItems = (s.gaps || []).map((gap) => ({ text: oneLine(gap.text), tags: oneLine(gap.source) }));
+  const gapItems = (s.gaps || []).map(({ source, text }) => {
+    const tags = oneLine(source);
+    if (!m) return { text: oneLine(text), tags };
+    if (source === 'git') return { text: text.includes('command failed') ? m.gitFail : m.missing + ' .git', tags };
+    if (source === 'checkpoint.json.tmp') return { text: m.ignored, tags };
+    if (source === 'checkpoint.json, handoff.md') return { text: m.replaced, tags };
+    if (source === 'handoff.md' && s.handoff?.missingSections?.length) {
+      return { text: m.missing + ': ' + s.handoff.missingSections.map(oneLine).join(', '), tags };
+    }
+    if (text === 'no ' + source) return { text: m.missing + ': ' + tags, tags };
+    return { text: text.includes('unreadable') ? m.unreadable : oneLine(text), tags };
+  });
 
   // QUESTIONS
   const questions = [];
@@ -221,17 +232,17 @@ export function buildRecoveryBriefing(sources, { changeName } = {}) {
   );
   if (unmatched.length > 0 && !/^\/opsx:apply/.test(handoffNext)) {
     questions.push({
-      text: `${unmatched.length} modified path(s) match no task Files: (${joinUpTo(unmatched.map(oneLine), 3)}): do they belong to this change?`,
+      text: m ? `${m.belongs} (${unmatched.length}): ${joinUpTo(unmatched.map(oneLine), 3)}` : `${unmatched.length} modified path(s) match no task Files: (${joinUpTo(unmatched.map(oneLine), 3)}): do they belong to this change?`,
       tags: 'git, tasks.md',
     });
   }
   if (fewerTicked) {
-    questions.push({ text: `tasks.md shows ${ticked} ticked boxes but the checkpoint reported ${reportedDone}: which is right?`, tags: 'tasks.md, checkpoint.json' });
+    questions.push({ text: m ? `${m.checked} · tasks.md: ${ticked}, checkpoint: ${reportedDone}. ${m.right}` : `tasks.md shows ${ticked} ticked boxes but the checkpoint reported ${reportedDone}: which is right?`, tags: 'tasks.md, checkpoint.json' });
   }
   const hasRole = (s.pending && oneLine(s.pending.role).trim()) || nextRole.trim() || (usable && checkpointRecord.role);
   if (!hasRole) {
     questions.push({
-      text: 'Which role was running? No open session, handoff next role or usable checkpoint names it.',
+      text: m ? `${m.role}` : 'Which role was running? No open session, handoff next role or usable checkpoint names it.',
       tags: 'metrics.json, handoff.md, checkpoint.json',
     });
   }
@@ -239,9 +250,9 @@ export function buildRecoveryBriefing(sources, { changeName } = {}) {
   const capped = {
     FACTS: capSection(facts, CAPS.FACTS, false),
     UNKNOWN: capSection(unknown, CAPS.UNKNOWN, false),
-    CONTRADICTIONS: capSection(contradictions, CAPS.CONTRADICTIONS, true),
-    GAPS: capSection(gapItems, CAPS.GAPS, true),
-    QUESTIONS: capSection(questions, CAPS.QUESTIONS, true),
+    CONTRADICTIONS: capSection(contradictions, CAPS.CONTRADICTIONS, true, m),
+    GAPS: capSection(gapItems, CAPS.GAPS, true, m),
+    QUESTIONS: capSection(questions, CAPS.QUESTIONS, true, m),
   };
   let factItems = capped.FACTS.items.map((item) => fitChars(item, 200));
   let unknownItems = capped.UNKNOWN.items.map((item) => fitChars(item, 200));
@@ -266,7 +277,7 @@ export function buildRecoveryBriefing(sources, { changeName } = {}) {
   }
 
   const assemble = () => {
-    const lines = [`RECOVERY BRIEFING — ${name} (local files and git only; read-only; canonical files unchanged)`];
+    const lines = [`RECOVERY BRIEFING — ${name} (${m?.local ?? 'local files and git only; read-only; canonical files unchanged'})`];
     const section = (heading, items) => {
       lines.push(heading);
       if (items.length === 0) lines.push('- none');
@@ -276,9 +287,9 @@ export function buildRecoveryBriefing(sources, { changeName } = {}) {
     section('UNKNOWN', unknownItems);
     section('CONTRADICTIONS', protectedSections.CONTRADICTIONS);
     section('GAPS', protectedSections.GAPS);
-    section(QUESTIONS_HEADING, protectedSections.QUESTIONS);
-    if (omitted > 0) lines.push(`(${omitted} more omitted; see the files below) [DETAILS]`);
-    lines.push(details);
+    section(m ? `QUESTIONS FOR THE USER (${m.ask})` : QUESTIONS_HEADING, protectedSections.QUESTIONS);
+    if (omitted > 0) lines.push(`(${omitted} ${m?.omitted ?? 'more omitted; see the files below'}) [DETAILS]`);
+    lines.push(m ? cutChars(details, 200) : details);
     return lines;
   };
   const tooBig = (lines) => Buffer.byteLength(`${lines.join('\n')}\n`) > MAX_BYTES;

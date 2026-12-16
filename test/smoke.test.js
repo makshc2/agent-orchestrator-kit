@@ -1,4 +1,5 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
+import nodeModule from 'node:module';
 import assert from 'node:assert/strict';
 import { execSync, spawnSync } from 'node:child_process';
 import { renameSync, existsSync, mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, statSync, readdirSync } from 'node:fs';
@@ -9,6 +10,13 @@ import { attachLeftoverSources } from '../bin/agent-orchestrator.js';
 
 const KIT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = join(KIT_ROOT, 'bin', 'agent-orchestrator.js');
+
+// Hundreds of short-lived CLI processes compile the same entry point.
+// Share only compiled code for this worker, never state or coverage data.
+const cacheCli = typeof nodeModule.enableCompileCache === 'function'
+  && !process.env.NODE_DISABLE_COMPILE_CACHE && !process.env.NODE_V8_COVERAGE;
+const cliCache = cacheCli ? mkdtempSync(join(tmpdir(), 'aok-smoke-cache-')) : null;
+if (cliCache) after(() => rmSync(cliCache, { recursive: true, force: true }));
 
 function isolatedEnv(dir, extra = {}) {
   const home = join(dir, '.aok-home');
@@ -22,15 +30,20 @@ function isolatedEnv(dir, extra = {}) {
   const env = {
     ...process.env,
     HOME: home,
+    CODEX_HOME: join(home, '.codex'),
+    ...(cliCache && { NODE_COMPILE_CACHE: cliCache }),
     XDG_CONFIG_HOME: xdgConfig,
     XDG_DATA_HOME: xdgData,
     AMP_DATA_DIR: amp,
     ...extra,
   };
+  if (env.NODE_V8_COVERAGE) delete env.NODE_COMPILE_CACHE;
   if (!Object.prototype.hasOwnProperty.call(extra, 'AOK_MODEL')) delete env.AOK_MODEL;
   if (!Object.prototype.hasOwnProperty.call(extra, 'AOK_PLATFORM')) delete env.AOK_PLATFORM;
   if (!Object.prototype.hasOwnProperty.call(extra, 'AOK_AMP_BIN')) env.AOK_AMP_BIN = join(dir, '.no-amp-bin');
   for (const key of [
+    'CODEX_THREAD_ID',
+    'CODEX_SESSION_ID',
     'CURSOR_AGENT',
     'CURSOR_CONVERSATION_ID',
     'CLAUDECODE',
@@ -54,15 +67,16 @@ function stripAnsi(value) {
   return typeof value === 'string' ? value.replace(ANSI_RE, '') : value;
 }
 
+function execCliSync(dir, args, options = { stdio: 'pipe' }, extraEnv) {
+  return execSync(`node "${CLI}" ${args}`, {
+    cwd: dir,
+    ...options,
+    env: isolatedEnv(dir, extraEnv),
+  });
+}
+
 function cliExec(dir, args, extraEnv) {
-  return stripAnsi(
-    execSync(`node "${CLI}" ${args}`, {
-      cwd: dir,
-      stdio: 'pipe',
-      encoding: 'utf-8',
-      env: isolatedEnv(dir, extraEnv),
-    }),
-  );
+  return stripAnsi(execCliSync(dir, args, { stdio: 'pipe', encoding: 'utf-8' }, extraEnv));
 }
 
 function cliSpawn(dir, args, extraEnv) {
@@ -85,7 +99,7 @@ function writeClaudeJsonl(home, cwd, rows) {
 }
 
 function runInit(dir, args = '') {
-  execSync(`node "${CLI}" init ${args}`, { cwd: dir, stdio: 'pipe' });
+  execCliSync(dir, `init ${args}`);
 }
 
 function gitignoreLines(dir) {
@@ -146,7 +160,7 @@ test('update refreshes kit-managed skills', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aok-update-'));
   try {
     runInit(dir, '--profile generic --name UpdateTest --lang en');
-    execSync(`node "${CLI}" update`, { cwd: dir, stdio: 'pipe' });
+    execCliSync(dir, 'update');
 
     assert.ok(existsSync(join(dir, '.agents/skills/openspec-propose/SKILL.md')));
     assert.ok(existsSync(join(dir, '.github/workflows/agent-verify.yml')));
@@ -174,11 +188,7 @@ test('gitignore uses exact line match — .cursor/memory.json adds .cursor', () 
 test('unknown profile falls back to generic with warning', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aok-profile-'));
   try {
-    const out = execSync(`node "${CLI}" init --profile python --name PyTest --lang en`, {
-      cwd: dir,
-      stdio: 'pipe',
-      encoding: 'utf-8',
-    });
+    const out = execCliSync(dir, 'init --profile python --name PyTest --lang en', { stdio: 'pipe', encoding: 'utf-8' });
     assert.match(out, /Unknown profile "python"/);
     assert.ok(existsSync(join(dir, '.agents/orchestrator.yaml')));
     const orch = readFileSync(join(dir, '.agents/orchestrator.yaml'), 'utf-8');
@@ -289,11 +299,7 @@ test('sync --target amp creates amp settings and reports native read', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aok-amp-'));
   try {
     runInit(dir, '--profile generic --name AmpTest --lang en');
-    const out = execSync(`node "${CLI}" sync --target amp`, {
-      cwd: dir,
-      stdio: 'pipe',
-      encoding: 'utf-8',
-    });
+    const out = execCliSync(dir, 'sync --target amp', { stdio: 'pipe', encoding: 'utf-8' });
     assert.match(out, /Amp Code reads .agents\/ natively/);
     assert.ok(existsSync(join(dir, '.amp/settings.json')));
   } finally {
@@ -304,11 +310,7 @@ test('sync --target amp creates amp settings and reports native read', () => {
 test('init next steps mention OpenSpec when not installed', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aok-next-'));
   try {
-    const out = execSync(`node "${CLI}" init --profile vue3 --name Next --lang en`, {
-      cwd: dir,
-      stdio: 'pipe',
-      encoding: 'utf-8',
-    });
+    const out = execCliSync(dir, 'init --profile vue3 --name Next --lang en', { stdio: 'pipe', encoding: 'utf-8' });
     assert.match(out, /OpenSpec \(required/);
     assert.match(out, /frontend-agent-skills/);
   } finally {
@@ -407,7 +409,7 @@ test('init --ci gitlab + update refreshes GitLab fragment', () => {
     runInit(dir, '--ci gitlab --profile generic --name UpdateGitLab --lang en');
 
     writeFileSync(join(dir, '.gitlab/agent-verify.yml'), '# stale\n');
-    execSync(`node "${CLI}" update`, { cwd: dir, stdio: 'pipe' });
+    execCliSync(dir, 'update');
 
     const fragment = readFileSync(join(dir, '.gitlab/agent-verify.yml'), 'utf-8');
     assert.match(fragment, /\.agent-verify-base/);
@@ -450,11 +452,7 @@ test('init --ci gitlab --force skips duplicate prebuild chain', () => {
         2,
       ),
     );
-    const out = execSync(`node "${CLI}" init --ci gitlab --force --profile generic --name Force --lang en`, {
-      cwd: dir,
-      stdio: 'pipe',
-      encoding: 'utf-8',
-    });
+    const out = execCliSync(dir, 'init --ci gitlab --force --profile generic --name Force --lang en', { stdio: 'pipe', encoding: 'utf-8' });
     assert.match(out, /prebuild already chains verify:openspec/);
 
     const pkg = readPkg(dir);
@@ -482,11 +480,7 @@ test('init --ci gitlab next steps mention prebuild verify path', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aok-gitlab-next-'));
   try {
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'next-gitlab', scripts: {} }, null, 2));
-    const out = execSync(`node "${CLI}" init --ci gitlab --profile generic --name NextGitLab --lang en`, {
-      cwd: dir,
-      stdio: 'pipe',
-      encoding: 'utf-8',
-    });
+    const out = execCliSync(dir, 'init --ci gitlab --profile generic --name NextGitLab --lang en', { stdio: 'pipe', encoding: 'utf-8' });
     assert.match(out, /prebuild.*verify:openspec/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -553,11 +547,7 @@ test('init --ci none --spec-verify warns and skips verifier install', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aok-specverify-none-'));
   try {
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'sv-none', scripts: {} }, null, 2));
-    const out = execSync(`node "${CLI}" init --ci none --spec-verify --profile generic --name SVNone --lang en`, {
-      cwd: dir,
-      stdio: 'pipe',
-      encoding: 'utf-8',
-    });
+    const out = execCliSync(dir, 'init --ci none --spec-verify --profile generic --name SVNone --lang en', { stdio: 'pipe', encoding: 'utf-8' });
     assert.match(out, /--spec-verify requires --ci gitlab or --ci github/);
     assert.ok(!existsSync(join(dir, '.gitlab/spec-verify.yml')));
     assert.ok(!existsSync(join(dir, '.github/workflows/spec-verify.yml')));
@@ -594,7 +584,7 @@ test('update refreshes GitHub spec-verify files only when installed', () => {
 
     writeFileSync(join(dir, '.github/workflows/spec-verify.yml'), '# stale\n');
     writeFileSync(join(dir, 'scripts/post-pr-verdict-github.sh'), '# stale\n');
-    execSync(`node "${CLI}" update`, { cwd: dir, stdio: 'pipe' });
+    execCliSync(dir, 'update');
 
     assert.match(readFileSync(join(dir, '.github/workflows/spec-verify.yml'), 'utf-8'), /spec-verify/);
     assert.match(readFileSync(join(dir, 'scripts/post-pr-verdict-github.sh'), 'utf-8'), /gh pr comment/);
@@ -631,7 +621,7 @@ test('update refreshes spec-verify files only when installed', () => {
 
     writeFileSync(join(dir, '.gitlab/spec-verify.yml'), '# stale\n');
     writeFileSync(join(dir, 'scripts/verify-specs.sh'), '# stale\n');
-    execSync(`node "${CLI}" update`, { cwd: dir, stdio: 'pipe' });
+    execCliSync(dir, 'update');
 
     assert.match(readFileSync(join(dir, '.gitlab/spec-verify.yml'), 'utf-8'), /\.spec-verify-base/);
     assert.match(readFileSync(join(dir, 'scripts/verify-specs.sh'), 'utf-8'), /SPEC VERIFIER/);
@@ -645,7 +635,7 @@ test('update does not create spec-verify files when not opted in', () => {
   try {
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'sv-no', scripts: {} }, null, 2));
     runInit(dir, '--ci gitlab --profile generic --name SVNo --lang en');
-    execSync(`node "${CLI}" update`, { cwd: dir, stdio: 'pipe' });
+    execCliSync(dir, 'update');
 
     assert.ok(!existsSync(join(dir, '.gitlab/spec-verify.yml')));
     assert.ok(!existsSync(join(dir, 'scripts/verify-specs.sh')));
@@ -781,7 +771,7 @@ function initGit(dir) {
 }
 
 function runCli(dir, args) {
-  return stripAnsi(execSync(`node "${CLI}" ${args}`, { cwd: dir, stdio: 'pipe', encoding: 'utf-8' }));
+  return cliExec(dir, args);
 }
 
 test('status reports no active changes', () => {
@@ -1134,7 +1124,7 @@ test('sync writes codebase-explorer.toml without sandbox keys', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aok-codex-agents-'));
   try {
     runInit(dir, '--profile generic --name CodexAgents --lang en');
-    execSync(`node "${CLI}" sync`, { cwd: dir, stdio: 'pipe' });
+    execCliSync(dir, 'sync');
 
     const explorerPath = join(dir, '.codex/agents/codebase-explorer.toml');
     assert.ok(existsSync(explorerPath), 'missing .codex/agents/codebase-explorer.toml');
@@ -1177,7 +1167,7 @@ test('update refreshes subagents', () => {
   try {
     runInit(dir, '--profile generic --name SubagentsUpdate --lang en');
     writeFileSync(join(dir, '.agents/subagents/setup-doctor.md'), '# stale\n');
-    execSync(`node "${CLI}" update`, { cwd: dir, stdio: 'pipe' });
+    execCliSync(dir, 'update');
 
     const content = readFileSync(join(dir, '.agents/subagents/setup-doctor.md'), 'utf-8');
     assert.doesNotMatch(content, /# stale/);
@@ -1296,7 +1286,7 @@ test('update does not resurrect a CI workflow file the project deleted', () => {
     assert.ok(existsSync(join(dir, '.gitlab/agent-verify.yml')));
     assert.ok(!existsSync(join(dir, '.github/workflows/agent-verify.yml')));
 
-    execSync(`node "${CLI}" update`, { cwd: dir, stdio: 'pipe' });
+    execCliSync(dir, 'update');
 
     assert.ok(!existsSync(join(dir, '.github/workflows/agent-verify.yml')));
     assert.ok(existsSync(join(dir, '.gitlab/agent-verify.yml')));
@@ -1309,7 +1299,7 @@ test('update keeps sync-local-agent-skills.sh executable', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aok-update-exec-'));
   try {
     runInit(dir, '--profile generic --name UpdateExec --lang en');
-    execSync(`node "${CLI}" update`, { cwd: dir, stdio: 'pipe' });
+    execCliSync(dir, 'update');
 
     const mode = statSync(join(dir, 'scripts/sync-local-agent-skills.sh')).mode;
     assert.ok(mode & 0o111, 'expected sync script to remain executable after update');
@@ -1366,7 +1356,7 @@ test('figma-setup and figma-status never print token value', () => {
 
     let failed = false;
     try {
-      execSync(`node "${CLI}" figma-status`, { cwd: dir, stdio: 'pipe', encoding: 'utf-8' });
+      execCliSync(dir, 'figma-status', { stdio: 'pipe', encoding: 'utf-8' });
     } catch (error) {
       failed = true;
       const out = `${error.stdout || ''}${error.stderr || ''}`;
@@ -1375,21 +1365,13 @@ test('figma-setup and figma-status never print token value', () => {
     }
     assert.ok(failed, 'figma-status should exit non-zero without token');
 
-    const setupOut = execSync(`node "${CLI}" figma-setup`, {
-      cwd: dir,
-      stdio: 'pipe',
-      encoding: 'utf-8',
-    });
+    const setupOut = execCliSync(dir, 'figma-setup', { stdio: 'pipe', encoding: 'utf-8' });
     assert.ok(existsSync(join(dir, '.agents/figma.local.env')));
     assert.match(setupOut, /figma\.local\.env/);
     assert.doesNotMatch(setupOut, /figd_/i);
 
     writeFileSync(join(dir, '.agents/figma.local.env'), 'FIGMA_ACCESS_TOKEN=figd_test_secret_value\n');
-    const statusOut = execSync(`node "${CLI}" figma-status`, {
-      cwd: dir,
-      stdio: 'pipe',
-      encoding: 'utf-8',
-    });
+    const statusOut = execCliSync(dir, 'figma-status', { stdio: 'pipe', encoding: 'utf-8' });
     assert.match(statusOut, /configured/i);
     assert.doesNotMatch(statusOut, /figd_test_secret_value/);
   } finally {
@@ -1401,7 +1383,7 @@ test('figma-setup configures Codex once, preserving other settings, custom serve
   const dir = mkdtempSync(join(tmpdir(), 'aok-figma-codex-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const config = join(dir, '.codex/config.toml');
-  const setup = () => execSync('node "' + CLI + '" figma-setup', { cwd: dir, stdio: 'pipe', encoding: 'utf8' });
+  const setup = () => execCliSync(dir, 'figma-setup', { stdio: 'pipe', encoding: 'utf8' });
   mkdirSync(join(dir, '.codex'));
   writeFileSync(config, 'model = "example"\n');
   setup();
@@ -1512,10 +1494,7 @@ spec-reviewer
     assert.match(memoryRaw, /Change:add-bulk-export/);
     assert.match(memoryRaw, /Decision:export-format/);
 
-    const restored = execSync(`node "${CLI}" handoff add-bulk-export --restore`, {
-      cwd: dir,
-      encoding: 'utf-8',
-    });
+    const restored = execCliSync(dir, 'handoff add-bulk-export --restore', { encoding: 'utf-8' });
     assert.match(restored, /next_command: \/opsx:review add-bulk-export/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -2241,7 +2220,7 @@ test('memory-setup rewrites relative MEMORY_FILE_PATH to launcher', () => {
       ),
     );
 
-    execSync(`node "${CLI}" memory-setup`, { cwd: dir, stdio: 'pipe' });
+    execCliSync(dir, 'memory-setup');
 
     const mcp = JSON.parse(readFileSync(join(dir, '.mcp.json'), 'utf-8'));
     assert.equal(mcp.mcpServers.memory.command, 'node');
@@ -2258,10 +2237,7 @@ test('english project gets english next-session prompt body', () => {
     runInit(dir, '--profile generic --name HandoffEn --lang en');
     const changeDir = join(dir, 'openspec/changes/add-thing');
     mkdirSync(changeDir, { recursive: true });
-    const out = execSync(
-      `node "${CLI}" handoff add-thing --closed-role architect --done "specs ready" --next-command "/opsx:review add-thing" --next-role spec-reviewer --spawn spec-reviewer`,
-      { cwd: dir, encoding: 'utf-8' },
-    );
+    const out = execCliSync(dir, 'handoff add-thing --closed-role architect --done "specs ready" --next-command "/opsx:review add-thing" --next-role spec-reviewer --spawn spec-reviewer', { encoding: 'utf-8' });
     assert.match(out, /^\/opsx:review add-thing/m);
     assert.match(out, /You are the conductor/);
     assert.doesNotMatch(out, /Ти — conductor/);
@@ -4072,7 +4048,7 @@ test('update installs new MCP launchers, hook script, and env gitignore lines', 
     runInit(dir, '--profile generic --name McpUpdate --lang en');
     rmSync(join(dir, 'scripts/github-mcp-launcher.cjs'), { force: true });
     rmSync(join(dir, 'scripts/pre-commit-gate-check.sh'), { force: true });
-    execSync(`node "${CLI}" update`, { cwd: dir, stdio: 'pipe' });
+    execCliSync(dir, 'update');
     assert.ok(existsSync(join(dir, 'scripts/github-mcp-launcher.cjs')));
     assert.ok(existsSync(join(dir, 'scripts/gitlab-mcp-launcher.cjs')));
     assert.ok(existsSync(join(dir, 'scripts/browser-mcp-launcher.cjs')));
@@ -4281,10 +4257,7 @@ test('handoff --restore prints decisions.md or decisions: none', () => {
     mkdirSync(missingDir, { recursive: true });
     writeHandoffFixture(missingDir, missing, 'none');
     cliExec(dir, `handoff ${missing}`);
-    const noneOut = execSync(`node "${CLI}" handoff ${missing} --restore`, {
-      cwd: dir,
-      encoding: 'utf-8',
-    });
+    const noneOut = execCliSync(dir, `handoff ${missing} --restore`, { encoding: 'utf-8' });
     assert.match(noneOut, /decisions: none/);
     assert.equal(noneOut.includes('Memory entities') || noneOut.includes('Memory JSON'), true);
 
@@ -4293,10 +4266,7 @@ test('handoff --restore prints decisions.md or decisions: none', () => {
     mkdirSync(changeDir, { recursive: true });
     writeHandoffFixture(changeDir, name, '- export-format: xlsx — matches existing reports');
     cliExec(dir, `handoff ${name}`);
-    const restored = execSync(`node "${CLI}" handoff ${name} --restore`, {
-      cwd: dir,
-      encoding: 'utf-8',
-    });
+    const restored = execCliSync(dir, `handoff ${name} --restore`, { encoding: 'utf-8' });
     assert.match(restored, /decisions\.md:/);
     assert.match(restored, /export-format: xlsx/);
     assert.doesNotMatch(restored, /decisions: none/);
@@ -4320,13 +4290,13 @@ test('parseSkillsInventory parses a full skills section and falls back without o
 
     orch = orch.replace(/^(\s+kit:\s*)$/m, '$1\n    - sentinel-kit-skill');
     writeFileSync(orchPath, orch);
-    const withSentinel = execSync(`node "${CLI}" status`, { cwd: dir, encoding: 'utf-8' });
+    const withSentinel = execCliSync(dir, 'status', { encoding: 'utf-8' });
     assert.match(withSentinel, /sentinel-kit-skill/);
     assert.match(withSentinel, /vue-core\s+missing/);
     assert.match(withSentinel, /npx frontend-agent-skills install --agent all --yes/);
 
     writeFileSync(orchPath, stripSkillsSection(readFileSync(orchPath, 'utf-8')));
-    const fallback = execSync(`node "${CLI}" status`, { cwd: dir, encoding: 'utf-8' });
+    const fallback = execCliSync(dir, 'status', { encoding: 'utf-8' });
     assert.doesNotMatch(fallback, /sentinel-kit-skill/);
     assert.doesNotMatch(fallback, /vue-core/);
     assert.match(fallback, /agent-orchestration/);
@@ -4361,19 +4331,19 @@ test('status Skill health reports missing and stale without failing', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aok-skill-health-'));
   try {
     runInit(dir, '--profile generic --name SkillHealth --lang en');
-    execSync(`node "${CLI}" sync`, { cwd: dir, stdio: 'pipe', encoding: 'utf-8' });
+    execCliSync(dir, 'sync', { stdio: 'pipe', encoding: 'utf-8' });
 
-    let out = execSync(`node "${CLI}" status`, { cwd: dir, encoding: 'utf-8' });
+    let out = execCliSync(dir, 'status', { encoding: 'utf-8' });
     assert.match(out, /Skill health/);
     assert.match(out, /openspec-howto\s+ok/);
     assert.match(out, /subagent wrappers: ok \(/);
 
     rmSync(join(dir, '.cursor/skills/openspec-howto'), { recursive: true, force: true });
-    out = execSync(`node "${CLI}" status`, { cwd: dir, encoding: 'utf-8' });
+    out = execCliSync(dir, 'status', { encoding: 'utf-8' });
     assert.match(out, /openspec-howto\s+stale/);
 
     rmSync(join(dir, '.agents/skills/openspec-howto'), { recursive: true, force: true });
-    out = execSync(`node "${CLI}" status`, { cwd: dir, encoding: 'utf-8' });
+    out = execCliSync(dir, 'status', { encoding: 'utf-8' });
     assert.match(out, /openspec-howto\s+missing/);
     assert.doesNotMatch(out, /npx frontend-agent-skills install/);
   } finally {
@@ -4399,15 +4369,15 @@ test('init and update still ship the eight kit skills', () => {
       assert.ok(existsSync(join(dir, `.agents/skills/${name}/SKILL.md`)), `init missing ${name}`);
     }
     rmSync(join(dir, '.agents/skills/openspec-sync-specs'), { recursive: true, force: true });
-    execSync(`node "${CLI}" update`, { cwd: dir, stdio: 'pipe' });
+    execCliSync(dir, 'update');
     assert.ok(existsSync(join(dir, '.agents/skills/openspec-sync-specs/SKILL.md')));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-function cliEnv(extra = {}) {
-  const env = { ...process.env };
+function cliEnv(dir, extra = {}) {
+  const env = isolatedEnv(dir);
   delete env.AOK_RUNTIME;
   delete env.AOK_AGENT_ID;
   delete env.CURSOR_BACKGROUND_AGENT;
@@ -4418,7 +4388,7 @@ function runSpawn(dir, args, extraEnv = {}) {
   return spawnSync(process.execPath, [CLI, ...args], {
     cwd: dir,
     encoding: 'utf-8',
-    env: cliEnv(extraEnv),
+    env: cliEnv(dir, extraEnv),
   });
 }
 
@@ -5191,7 +5161,7 @@ test('sync generates opsx-quick skill and skips Cursor and Claude skill copies',
   const dir = mkdtempSync(join(tmpdir(), 'aok-opsx-quick-skill-'));
   try {
     runInit(dir, '--profile generic --name OpsxQuickSkill --lang en');
-    execSync(`node "${CLI}" sync`, { cwd: dir, stdio: 'pipe' });
+    execCliSync(dir, 'sync');
 
     const command = readFileSync(join(dir, '.agents/commands/opsx-quick.md'), 'utf-8');
     const skillPath = join(dir, '.agents/skills/opsx-quick/SKILL.md');
@@ -5224,13 +5194,14 @@ test('status names a drifted opsx-quick skill and still exits 0', () => {
   const dir = mkdtempSync(join(tmpdir(), 'aok-opsx-quick-stale-'));
   try {
     runInit(dir, '--profile generic --name OpsxQuickStale --lang en');
-    execSync(`node "${CLI}" sync`, { cwd: dir, stdio: 'pipe' });
+    execCliSync(dir, 'sync');
     const skillPath = join(dir, '.agents/skills/opsx-quick/SKILL.md');
     assert.ok(existsSync(skillPath), 'opsx-quick skill missing after sync');
     writeFileSync(skillPath, `${readFileSync(skillPath, 'utf-8')}\n# drift\n`);
 
     const res = spawnSync(process.execPath, [CLI, 'status'], {
       cwd: dir,
+      env: isolatedEnv(dir),
       encoding: 'utf-8',
     });
     const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`;
@@ -5629,4 +5600,58 @@ test('codex rollout second persist records growth and a flat reread adds no toke
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Codex isolation keeps ambient sessions out of smoke CLI children and allows explicit fixtures', t => {
+  const root = mkdtempSync(join(tmpdir(), 'aok-isolation-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'project');
+  const external = join(root, 'outside');
+  const rollout = join(external, 'sessions', 'rollout-control.jsonl');
+  const log = join(root, 'observations');
+  const preload = join(root, 'observe.cjs');
+  mkdirSync(dir);
+  mkdirSync(dirname(rollout), { recursive: true });
+  writeFileSync(rollout, '{}\n');
+  // Observe the real CLI, including ESM imports of the synchronous FS methods.
+  writeFileSync(preload, `
+    const fs = require('node:fs');
+    const note = value => fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(value) + '\\n');
+    if (process.argv[1] === ${JSON.stringify(CLI)}) {
+      const { CODEX_HOME, CODEX_THREAD_ID, CODEX_SESSION_ID } = process.env;
+      note([CODEX_HOME, CODEX_THREAD_ID, CODEX_SESSION_ID]);
+    }
+    for (const key of ['openSync', 'readFileSync']) {
+      const original = fs[key];
+      fs[key] = function (file, ...args) {
+        if (file === ${JSON.stringify(rollout)}) note(key);
+        return original.call(this, file, ...args);
+      };
+    }
+    require('node:module').syncBuiltinESMExports();
+  `);
+  for (const [key, value] of Object.entries({
+    CODEX_HOME: external, CODEX_THREAD_ID: 'ambient-thread', CODEX_SESSION_ID: 'ambient-session',
+    NODE_OPTIONS: '--require ' + JSON.stringify(preload),
+  })) {
+    const previous = process.env[key];
+    t.after(() => {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    });
+    process.env[key] = value;
+  }
+
+  const change = prepareHandoffChange(dir);
+  writeFileSync(join(change, 'handoff.md'), METRICS_HANDOFF);
+  runCli(dir, 'handoff add-thing --model cursor-grok-4.6');
+  assert.equal(runSpawn(dir, ['metrics', 'add-thing', '--collect']).status, 0);
+  cliExec(dir, 'metrics add-thing --collect');
+  const local = join(dir, 'fixture');
+  assert.equal(cliSpawn(dir, ['metrics', 'add-thing'], { CODEX_HOME: local, CODEX_THREAD_ID: 'fixture' }).status, 0);
+  const events = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(events, [
+    ...Array(4).fill([join(dir, '.aok-home', '.codex'), null, null]),
+    [local, 'fixture', null],
+  ]);
 });

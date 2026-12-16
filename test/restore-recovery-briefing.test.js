@@ -860,3 +860,45 @@ test('same files give the same briefing for every platform', () => {
     cleanup(ctx);
   }
 });
+
+test('Factory restore and persisted prompt follow this change only', async t => {
+  const ctx = makeProject({ 'tasks.md': BASE_TASKS });
+  t.after(() => rmSync(ctx.root, { recursive: true, force: true }));
+  const store = join(ctx.dir, '.agents/factory/workflows');
+  mkdirSync(store, { recursive: true });
+  const config = join(ctx.dir, '.agents/orchestrator.yaml');
+  const yaml = 'project:\n  agent_language: uk\n';
+  writeFileSync(config, yaml);
+  const set = language => writeFileSync(join(store, 'x.json'), JSON.stringify({ triage: { language } }));
+  set('ja');
+  writeFileSync(join(ctx.changeDir, 'checkpoint.json.tmp'), 'partial');
+  const partial = restore(ctx);
+  assert.match(partial.out, /どの役割/);
+  assert.match(partial.out, /チェック済み: 2\/4 \[tasks.md\]/);
+  assert.match(partial.out, /件を省略/);
+  assert.doesNotMatch(partial.out, /more omitted|Which role|no handoff/);
+  set('pl');
+  writeFileSync(join(ctx.changeDir, 'handoff.md'), handoffMd({ role: 'Architect', next: '/opsx:propose x' }));
+  writeFileSync(join(ctx.changeDir, 'decisions.md'), Array.from({ length: 12 }, (_, i) => '- 2026-01-01 test ' + i).join('\n'));
+  assert.match(restore(ctx).out, /2 starsze wpisy w openspec/);
+  const saved = run(ctx, ['handoff', 'x', '--no-metrics']);
+  assert.equal(saved.status, 0, saved.out);
+  for (const text of [saved.out, readFileSync(join(ctx.changeDir, 'handoff.md'), 'utf8')]) {
+    assert.match(text, /Jesteś conductor/);
+    assert.match(text, /subagent-spec-architect/);
+    assert.match(text, /HARD STOP/);
+  }
+  assert.equal(readFileSync(config, 'utf8'), yaml);
+  const { sessionMessages } = await import('../scripts/factory-session-messages.mjs');
+  const long = 'あ😀'.repeat(300);
+  const data = {
+    gaps: Array.from({ length: 8 }, () => ({ source: 'test', text: long })),
+    decisionsUnrecorded: [long, long, long],
+    git: { available: true, changed: [long], commits: [], refKind: 'none' },
+  };
+  const lines = buildRecoveryBriefing(data, { messages: sessionMessages.ja });
+  assert.ok(lines.length <= 40 && lines.every(line => Array.from(line).length <= 200));
+  assert.ok(Buffer.byteLength(lines.join('\n') + '\n') <= 4096);
+  assert.match(lines.join('\n'), /件を省略.*\[DETAILS\]/);
+  assert.match(buildRecoveryBriefing(data).join('\n'), /more omitted/);
+});

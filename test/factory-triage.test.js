@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { triage, tiers, QUICK_MAX_FILES, WIDE_FILES, SENSITIVE_PREFIXES, DESCRIPTION_KEYWORDS } from '../scripts/factory-triage.mjs';
+import { inferredRisks, triage, tiers, QUICK_MAX_FILES, WIDE_FILES, SENSITIVE_PREFIXES, DESCRIPTION_KEYWORDS } from '../scripts/factory-triage.mjs';
 
 const base = { description: 'Rename a local helper', files: 2, quick: true, local: true, knownCheck: true, highRisk: false };
 const codes = result => result.reasons.map(r => r.code);
@@ -122,4 +122,19 @@ test('every description keyword is pinned', () => {
 test('list item length boundary is 200', () => {
   assert.doesNotThrow(() => triage({ ...base, risks: ['a'.repeat(200)] }));
   assert.throws(() => triage({ ...base, risks: ['a'.repeat(201)] }), { message: /^Invalid triage field risks/ });
+});
+
+test('translations and mixed task descriptions produce a single risk hint', () => {
+  for (const description of ['міграція migration', 'migrazione migration', 'migracja', 'migración', '移行', '迁移']) {
+    const result = triage({ ...base, description });
+    assert.equal(result.recommended, 'Standard');
+    assert.equal(result.signals.keywords.length, 1);
+  }
+});
+
+test('public identifiers and translated login pages do not imply publication or credentials', () => {
+  for (const text of ['Fix typo in publicApi.js', 'Erstelle eine Seite zur Anmeldung', 'Add a login page']) {
+    assert.deepEqual(inferredRisks(text), []);
+  }
+  assert.deepEqual(inferredRisks('Publica la aplicación'), ['release']);
 });

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -12,9 +12,11 @@ import { createStore } from '../bin/hooks/store.js';
 import {
   completionIntentKey,
   evaluateCompletion,
+  markEvidenceStale,
   registerCompletionIntent,
   validateCompletion,
 } from '../bin/hooks/workflow/completion.js';
+import { runVerification } from '../bin/hooks/workflow/evidence.js';
 import { readQueue } from '../bin/hooks/workflow/jobs.js';
 import { readOutcomes, recordOutcome } from '../bin/hooks/workflow/outcomes.js';
 import { changeStore } from '../bin/hooks/workflow/stores.js';
@@ -152,6 +154,11 @@ test('skip, narrow, and manual evidence stay unresolved and a late write is not 
     await store.transact('verification-evidence', 'latest', () => ({ status: 'failed', reason: 'manual-failure', inputDigest: confirmed.receipt.inputDigest }));
     assert.equal((await validateCompletion({ projectDir: dir, ids, change: 'demo-change', session: 'sess' })).reason, 'manual-failure');
     await store.transact('verification-evidence', 'latest', () => ({ status: 'full', inputDigest: confirmed.receipt.inputDigest, scope: { mode: 'full' } }));
+    const request = { projectDir: dir, ids, change: 'demo-change', session: 'sess' };
+    assert.equal((await validateCompletion(request)).status, 'unresolved');
+    const verified = await runVerification({ projectDir: dir, ids, changeId: request.change, sessionId: request.session });
+    assert.equal(verified.ok, true, verified.reason);
+    await registerCompletionIntent({ ...request, confirmHandoff: true });
     const fresh = await validateCompletion({ projectDir: dir, ids, change: 'demo-change', session: 'sess', persist: true });
     assert.equal(fresh.status, 'current');
     assert.equal(fresh.launchesTurn, false);
@@ -182,6 +189,66 @@ test('skip, narrow, and manual evidence stay unresolved and a late write is not 
       }
     }
   }
+});
+
+test('completion never restores full from backup after a narrowed latest disappears', async (t) => {
+  const dir = await makeProject();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const ids = scopeIds(dir);
+  const change = 'demo-change';
+  const request = { projectDir: dir, ids, change, session: 'sess' };
+  await bindSession({ ...request, role: 'implementer', task: '2.3' });
+  const verify = { projectDir: dir, ids, changeId: change, sessionId: request.session };
+  const full = await runVerification(verify);
+  assert.equal(full.record.status, 'full');
+  const narrow = await runVerification({ ...verify, narrowCommand: 'node -v', reason: 'busy' });
+  assert.equal(narrow.record.status, 'narrowed');
+  const confirmed = await registerCompletionIntent({ ...request, confirmHandoff: true });
+  assert.equal(confirmed.validation.reason, 'narrowed');
+  const root = await changeStore(dir, ids, change).root();
+  const path = (await readdir(root, { recursive: true })).find(name => name.endsWith(join('verification-evidence', 'latest.json')));
+  const latest = join(root, path);
+  assert.equal(JSON.parse(await readFile(latest + '.last-good', 'utf8')).evidenceId, full.record.evidenceId);
+  await rm(latest);
+  assert.equal((await validateCompletion(request)).reason, 'evidence-missing');
+  await assert.rejects(readFile(latest), { code: 'ENOENT' });
+  await writeFile(latest, '{broken');
+  assert.equal((await validateCompletion(request)).reason, 'evidence-missing');
+  await markEvidenceStale(dir, ids, change);
+  assert.deepEqual(JSON.parse(await readFile(latest, 'utf8')), { status: 'stale', reusable: false });
+  assert.equal((await validateCompletion(request)).status, 'unresolved');
+});
+
+test('completion rechecks the primary after progress and rejects changed latest, contract or code', async (t) => {
+  const dir = await makeProject();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const ids = scopeIds(dir);
+  const change = 'demo-change';
+  const request = { projectDir: dir, ids, change, session: 'sess' };
+  await bindSession({ ...request, role: 'implementer', task: '2.3' });
+  const { record, key } = await runVerification({ projectDir: dir, ids, changeId: change, sessionId: request.session });
+  const confirm = async () => (await registerCompletionIntent({ ...request, confirmHandoff: true })).validation;
+  assert.equal((await confirm()).status, 'current');
+  const store = changeStore(dir, ids, change);
+  await store.transact('verification-evidence', 'latest', () => ({ ...record, evidenceId: '0'.repeat(64) }));
+  assert.equal((await validateCompletion(request)).status, 'unresolved');
+  await store.transact('verification-evidence', 'latest', () => record);
+  const tasks = join(dir, 'openspec', 'changes', change, 'tasks.md');
+  const checked = '- [x] 2.3 Verify genuine completion\n  Files: src/a.js\n';
+  await writeFile(tasks, checked);
+  await markEvidenceStale(dir, ids, change);
+  const latest = await store.read('verification-evidence', 'latest');
+  assert.deepEqual(latest, { ...record, key, status: 'stale', reusable: false });
+  assert.equal((await validateCompletion(request)).reason, 'drift');
+  assert.equal((await confirm()).status, 'current');
+  await store.transact('verification-evidence', key, () => ({ ...record, reusable: false }));
+  assert.equal((await validateCompletion(request)).status, 'unresolved');
+  await store.transact('verification-evidence', key, () => record);
+  await writeFile(tasks, checked.replace('genuine', 'other'));
+  assert.equal((await confirm()).status, 'unresolved');
+  await writeFile(tasks, checked);
+  await writeFile(join(dir, 'src', 'a.js'), 'changed\n');
+  assert.equal((await confirm()).status, 'unresolved');
 });
 
 test('follow-up budget is one per epoch and two total, and stops do not continue', async () => {

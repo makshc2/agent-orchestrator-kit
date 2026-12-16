@@ -6,6 +6,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { factory, runKit } from '../scripts/factory.mjs';
 
+const evidence = { change: 'demo', key: 'a'.repeat(16), evidenceId: 'b'.repeat(64), scope: 'full', reused: true };
+const full = { status: 'PASS', ...evidence, log: 'PRIVATE' };
+function success(step) {
+  return { status: 0, stdout: JSON.stringify(step === 'verify' ? evidence : { change: 'demo', checks: [full] }) };
+}
+
 function fixture(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'kit-factory-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -49,7 +55,7 @@ test('bind first tab task', t => {
   const bindings = [];
   factory(['verify', 'demo'], cwd, (command, step, ...args) => {
     if (command === 'hooks' && step === 'bind') bindings.push(args.slice(-2));
-    return { status: 0, stdout: JSON.stringify({ checks: [{ status: 'PASS', scope: 'full' }] }) };
+    return success(step);
   });
   assert.deepEqual(bindings, [['--task', '1.1']]);
 });
@@ -99,12 +105,14 @@ test('verify rejects missing start, changed plans and invalid counts before hook
 test('only current full evidence passes and attempts include cached calls', t => {
   const { cwd, start } = fixture(t);
   start();
-  const full = { status: 'PASS', scope: 'full', log: 'PRIVATE' };
+  let receipt = evidence;
+  let change = 'demo';
   const verify = (checks, code, ...args) => {
     const order = [];
-    const result = factory(['verify', 'demo', ...args], cwd, (command, step) => {
+    const result = factory(['verify', 'demo', ...args], cwd, (command, step, ...flags) => {
       if (command === 'hooks') order.push(step);
-      return { status: step === 'verify' ? code : 0, stdout: JSON.stringify({ checks, token: 'PRIVATE' }) };
+      if (step === 'verify') assert.ok(flags.includes('--json'));
+      return { status: step === 'verify' ? code : 0, stdout: JSON.stringify(step === 'verify' ? receipt : { change, checks, token: 'PRIVATE' }) };
     });
     assert.deepEqual(order, ['bind', 'verify', 'report']);
     assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
@@ -114,11 +122,19 @@ test('only current full evidence passes and attempts include cached calls', t =>
   assert.deepEqual([first.passed, first.interventions, first.retries], [true, 0, 0]);
   const second = verify([full], 0);
   assert.deepEqual([second.passed, second.interventions, second.attempts, second.retries], [true, null, 2, 1]);
+  assert.deepEqual(second.evidence, evidence);
   assert.equal(verify([full], 1).passed, false);
-  for (const checks of [undefined, [], [{ ...full, scope: 'narrowed' }],
-    ...['FAIL', 'SKIPPED', 'STALE', 'TIMEOUT'].map(status => [full, { status }])]) {
+  for (const checks of [undefined, [], [full, full], [{ ...full, key: 'c'.repeat(16) }],
+    [{ ...full, evidenceId: 'd'.repeat(64) }], [{ ...full, scope: 'narrowed' }],
+    ...['FAIL', 'SKIPPED', 'STALE', 'TIMEOUT', 'UNAVAILABLE'].map(status => [full, { status }])]) {
     assert.equal(verify(checks, 0).passed, false);
   }
+  for (receipt of [null, {}, { ...evidence, scope: 'narrowed' }, { ...evidence, change: 'other' }]) {
+    assert.equal(verify([full], 0).passed, false);
+  }
+  receipt = evidence;
+  change = 'other';
+  assert.equal(verify([full], 0).passed, false);
 });
 
 test('only a completed test and one current matching full FAIL can reach the reserving workflow', t => {
@@ -190,7 +206,7 @@ test('only a completed test and one current matching full FAIL can reach the res
 function verifyPassing(cwd, onStep = () => {}) {
   return factory(['verify', 'demo'], cwd, (_, step) => {
     onStep(step);
-    return { status: 0, stdout: JSON.stringify({ checks: [{ status: 'PASS', scope: 'full' }] }) };
+    return success(step);
   });
 }
 

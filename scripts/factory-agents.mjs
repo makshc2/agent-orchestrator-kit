@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -9,14 +9,18 @@ import {
   normalizeLimits, raisedTokenLimits, validateAnalysis, validateCharges,
 } from './factory-task-budget.mjs';
 import { analyze, coordinator } from './factory-analysis.mjs';
+import { workflowLanguage } from './factory-language.mjs';
+import { adapterEnvironment } from './factory-agent-messages.mjs';
 import { workflow } from './factory-workflow.mjs';
 import { checkDesign, designChanged } from './factory.mjs';
 import { executorLabel, openJournal } from './factory-live.mjs';
 import { dispatchProvider, installedProviders, loadProviders, supportsAnalysis } from './factory-providers.mjs';
-import { allocation, codexEstimate, spending } from './factory-usd.mjs';
+import { allocation, codexEstimate, launchReport, spending } from './factory-usd.mjs';
 import { collectReviewFindings, withLearning, printLearning } from '../bin/factory-learning.js';
 import { codexCostMicros, codexPricingFor } from '../bin/openai-cost-estimate.js';
-import { readCodexModel } from '../bin/session-client.js';
+import {
+  codexArgs, phaseCharge, phasePlanFor, phaseRow, PhaseUnavailable, validatePhaseCalls, validatePhasePlan,
+} from './factory-phase-models.mjs';
 import { SCRIPT_PREFIX, markRunning, operatorFor, readHold, validName } from './factory-status.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -35,7 +39,6 @@ function note(action) {
 }
 
 const roles = ['Architect', 'Implementer', 'Reviewer'];
-const missingCodexPrice = new Error('Cannot price the Codex model. Use an active Codex session or set a supported model in your Codex config.toml.');
 
 function fields(value, allowed) {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -68,7 +71,7 @@ function validateBreakdown(run, limits) {
       || (run.phase === 'verify' && (!r || r !== i))) throw Error('Invalid checkpoint');
 }
 
-function loadRun(run, { binding, limits, snapshot, budget, codexPricing, intake }) {
+function loadRun(run, { binding, limits, snapshot, budget, codexPricing, phasePlan, intake }) {
   const phases = ['uncertain', 'planning', 'review', 'Implementer', 'Reviewer', 'budget', 'blocked', 'planning-blocked', 'verify'];
   if (!phases.includes(run?.phase) || !count(run.repairs) || run.repairs > limits.repairs
       || (run.planningRepairs !== undefined && (!count(run.planningRepairs) || run.planningRepairs > 2))
@@ -79,7 +82,7 @@ function loadRun(run, { binding, limits, snapshot, budget, codexPricing, intake 
   validateAnalysis(run, intake);
   if (run.byRole !== undefined) validateBreakdown(run, limits);
   else if (limits.roles || limits.reviewerReserve) throw Error('Invalid legacy checkpoint');
-  if (run.binding !== binding || !isDeepStrictEqual(run.codexPricing, codexPricing)) throw Error('Binding changed');
+  if (run.binding !== binding || !isDeepStrictEqual(run.phasePlan, phasePlan) || !isDeepStrictEqual(run.codexPricing, codexPricing)) throw Error('Binding changed');
   if (run.budgetResume !== undefined && (!snapshot || run.phase !== 'budget'
       || !['review', 'Implementer', 'Reviewer', 'verify'].includes(run.budgetResume))) throw Error('Invalid budget stop');
   if (['Implementer', 'Reviewer', 'verify'].includes(run.budgetResume)
@@ -92,6 +95,7 @@ function loadRun(run, { binding, limits, snapshot, budget, codexPricing, intake 
   } else if (run.taskBudget !== undefined || run.timeMs !== undefined) {
     throw Error('Invalid checkpoint');
   }
+  if (!snapshot && (Object.hasOwn(run, 'phasePlan') || Object.hasOwn(run, 'phaseCalls'))) validatePhaseCalls(run, intake);
   if (run.phase === 'uncertain') {
     if (!['Architect', 'Implementer', 'Reviewer'].includes(run.reserved)) throw Error('Invalid checkpoint');
     return run;
@@ -108,9 +112,9 @@ function loadRun(run, { binding, limits, snapshot, budget, codexPricing, intake 
   return run;
 }
 
-function dispatch(cwd, adapter, request, timeout) {
+function dispatch(cwd, adapter, { language, ...request }, timeout) {
   const child = spawnSync(process.execPath, [adapter], {
-    cwd, input: JSON.stringify(request), encoding: 'utf8', timeout,
+    cwd, env: adapterEnvironment(process.env, language), input: JSON.stringify(request), encoding: 'utf8', timeout,
     maxBuffer: 64 * 1024, killSignal: 'SIGKILL', shell: false,
   });
   if (child.error || child.status !== 0) throw Error('Adapter did not finish');
@@ -226,7 +230,7 @@ function recordCall(run, role, reply, slot = null) {
     }
   }
   const costMicros = reply?.costMicros ?? null;
-  const estimated = run.codexPricing?.roles.includes(role) || (cli && reply?.costSource === 'estimated');
+  const estimated = run.phasePlan?.roles.includes(role) || run.codexPricing?.roles.includes(role) || (cli && reply?.costSource === 'estimated');
   calls.push({ role, attempt: run.byRole[role].attempts, slot, executor, kind, fingerprint: fingerprint ?? null,
     freshInput, output, cacheRead, cacheWrite, tokens: reply?.tokens ?? null, costMicros,
     costSource: costMicros === null ? null : estimated ? 'estimated' : 'reported' });
@@ -268,7 +272,7 @@ function collectAnalysis(replies, share, pricing, journal, events) {
 
 function conduct(argv, {
   cwd = root, timeout = 300000, start = workflow, checkPlan = checkTier1, commandPrefix = SCRIPT_PREFIX, journal = null,
-  providers = false, raiseTokens, confirmedPricing, confirmedAnalysis, now = () => performance.now(), learning,
+  providers = false, raiseTokens, confirmedPlan, confirmedAnalysis, now = () => performance.now(), learning,
 } = {}) {
   const [command, name, adapter, config] = argv;
   if (argv.length !== 4 || command !== 'run' || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name)
@@ -281,12 +285,25 @@ function conduct(argv, {
   const checkpoint = () => existsSync(file) ? readFileSync(file, 'utf8') : undefined;
   let previous = checkpoint();
   const saved = previous === undefined ? undefined : JSON.parse(previous);
-  // Keep the approved model through repairs, role changes and a resume in a different thread.
-  let selection = saved?.codexPricing ?? confirmedPricing;
+  // A direct run selects once before its first reservation. An existing
+  // checkpoint without a schedule always retains the old binding format.
+  let phasePlan = saved ? saved.phasePlan : confirmedPlan;
   // Bind the report format so stripping a new breakdown cannot imitate a legacy run.
   const legacy = saved !== undefined && saved?.byRole === undefined;
   function inspect() {
+    const workflowDir = join(dir, 'workflows');
+    if (![join(cwd, '.agents'), dir, workflowDir].every(path => lstatSync(path).isDirectory())
+        || !lstatSync(intakeFile).isFile()) throw Error('Invalid intake');
     const intake = read(intakeFile);
+    const language = workflowLanguage(intake, cwd);
+    const prompts = join(dir, 'prompts');
+    const folder = join(prompts, name);
+    for (const path of [prompts, folder]) {
+      if (lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === false) throw Error('Invalid prompt directory');
+    }
+    const ticket = join(folder, 'ticket.json');
+    const info = lstatSync(ticket, { throwIfNoEntry: false });
+    if (info && (!info.isFile() || read(ticket).language !== intake.triage?.language)) throw Error('Task language changed');
     const { identity, tier } = intake;
     if (!['Standard', 'Strict'].includes(tier) || !text(identity, 65536)) throw Error('Invalid intake');
     const snapshot = checkBudget(intake);
@@ -302,6 +319,7 @@ function conduct(argv, {
       budget = { snapshotHash: snapshot.hash, executors, originalLimits, effectiveLimits: effectiveLimits(originalLimits, snapshot) };
     }
     const parts = [name, identity, tier, ...source, budget ?? originalLimits];
+    if (intake.triage?.language !== undefined) parts.push('language-v1', language);
     if (intake.design) {
       checkDesign(join(cwd, 'openspec/changes', name), intake.design);
       parts.push('design-v1', intake.design.digest);
@@ -313,20 +331,35 @@ function conduct(argv, {
       if (!binary) throw Error('Analysis provider missing');
       parts.push('analysis-v1', decision.offerDigest, hash(readFileSync(coordinator)), binary);
     }
-    const priced = roles.filter(role => (originalLimits.costMicros || originalLimits.roles?.[role]?.costMicros)
-      && (map ? map.routes[role].provider === 'codex' : adapter === join(root, 'scripts/factory-codex-adapter.mjs')));
+    const builtIn = roles.filter(role => map ? map.routes[role].provider === 'codex'
+      : adapter === join(root, 'scripts/factory-codex-adapter.mjs'));
+    const limits = budget?.effectiveLimits ?? originalLimits;
+    if (builtIn.length && !saved && !phasePlan && !intake.prompt) {
+      phasePlan = phasePlanFor({ tier, assessment: intake.triage, repairs: limits.repairs,
+        tokens: snapshot?.calculation.limits.tokens ?? limits.tokens ?? null,
+        executors: Object.fromEntries(builtIn.map(role => [role, 'codex'])) });
+    }
     let codexPricing;
-    if (priced.length) {
-      selection ??= readCodexModel();
-      const pricing = codexPricingFor(selection);
-      if (!pricing) throw missingCodexPrice;
-      codexPricing = { ...pricing, roles: priced };
-      parts.push(codexPricing);
+    if (intake.prompt && !isDeepStrictEqual(intake.prompt.phasePlan, phasePlan)) throw Error('Phase approval changed');
+    if (phasePlan) {
+      validatePhasePlan(phasePlan, intake);
+      if (!isDeepStrictEqual(builtIn, phasePlan.roles) || phasePlan.repairs !== limits.repairs
+          || phasePlan.enhanced !== Boolean(decision)) throw Error('Phase coverage changed');
+      parts.push('codex-phases-v1', phasePlan.digest, Boolean(intake.prompt), intake.prompt?.analysisDecision ?? null);
+    } else if (builtIn.length) {
+      if (!saved) throw Error('Missing phase plan');
+      const priced = builtIn.filter(role => originalLimits.costMicros || originalLimits.roles?.[role]?.costMicros);
+      if (priced.length) {
+        const pricing = codexPricingFor(saved.codexPricing);
+        if (!pricing) throw Error('Missing legacy price');
+        codexPricing = { ...pricing, roles: priced };
+        parts.push(codexPricing);
+      }
     }
     if (!legacy) parts.push('byRole');
     return {
-      intake, snapshot, map, budget, codexPricing, decision,
-      limits: budget?.effectiveLimits ?? originalLimits, binding: hash(JSON.stringify(parts)),
+      language, intake, snapshot, map, budget, codexPricing, phasePlan, decision,
+      limits, binding: hash(JSON.stringify(parts)),
     };
   }
   const context = inspect();
@@ -339,6 +372,7 @@ function conduct(argv, {
   const run = state ?? {
     ...(context.decision && { analysis: { offerDigest: context.decision.offerDigest, slots: [1, 2, 3] } }),
     ...(context.codexPricing && { codexPricing: context.codexPricing }),
+    ...(phasePlan && { phasePlan, phaseCalls: [] }),
     ...(providers && { providers: true }),
     ...(budget && { taskBudget: { ...budget, charges: [], ...(snapshot.version === 3 && { calls: [] }) }, timeMs: 0 }),
     byRole: Object.fromEntries(roles.map(role => [role, { attempts: 0, tokens: 0, costMicros: 0 }])),
@@ -348,8 +382,9 @@ function conduct(argv, {
 
   function save() {
     // A gate or adapter may have changed the checkpoint since we validated it.
-    if (budget && checkpoint() !== previous) throw Error('Checkpoint changed');
+    if ((budget || phasePlan) && checkpoint() !== previous) throw Error('Checkpoint changed');
     if (snapshot?.version === 3) validateCharges(run, snapshot);
+    else if (phasePlan) validatePhaseCalls(run);
     const temp = file + '.' + randomUUID();
     const body = JSON.stringify(run) + '\n';
     writeFileSync(temp, body, { mode: 0o600, flag: 'wx' });
@@ -405,17 +440,25 @@ function conduct(argv, {
     }
     if (readHold(cwd, name)) return result('held', run, 'Analysis was not launched');
     if (inspect().binding !== binding) throw Error('Binding changed');
+    const rows = run.analysis.slots.map(slot => phaseRow(phasePlan, 'Architect', 1, slot));
     run.phase = 'uncertain';
     run.reserved = 'Architect';
     run.byRole.Architect.attempts++;
     save();
     const events = run.analysis.slots.map(() => note(() => journal?.callOpen('Architect', 'uncertain', route.provider)));
     const pricing = route.provider === 'codex' && context.codexPricing;
+    const requests = rows.map(row => ({
+      kind: 'analysis', language: context.language, name, identity, tier, changeDir: join(cwd, 'openspec/changes', name), remaining: share,
+      ...codexArgs(row), ...(pricing && { codexModel: pricing.model }),
+    }));
     const started = now();
-    const replies = analyze(route, {
-      kind: 'analysis', name, identity, tier, changeDir: join(cwd, 'openspec/changes', name), remaining: share,
-      ...(pricing && { codexModel: pricing.model }),
-    }, { cwd, timeout });
+    const replies = analyze(route, requests, { cwd, timeout });
+    rows.forEach((row, index) => {
+      if (!row) return;
+      const charge = phaseCharge(row, replies[index]);
+      run.phaseCalls.push(charge);
+      if (replies[index]) replies[index].costMicros = charge.costMicros;
+    });
     const elapsed = now() - started;
     if (elapsed < 0 || !count(Math.ceil(elapsed))) throw Error('Invalid dispatch time');
     const { items, usage, over, sessions, proposals } = collectAnalysis(replies, share, pricing, journal, events);
@@ -492,6 +535,7 @@ function conduct(argv, {
       save();
       return handoff(run, name, tier, commandPrefix);
     }
+    const selected = phaseRow(phasePlan, role, run.byRole?.[role]?.attempts + 1);
     // Only a durable, validated reply can clear this reservation.
     if (feedback) run.planningRepairs++;
     run.phase = 'uncertain';
@@ -504,9 +548,10 @@ function conduct(argv, {
     let recorded = false;
     try {
       const request = {
-        name, identity, tier, role, changeDir: join(cwd, 'openspec/changes', name),
+        language: context.language, name, identity, tier, role, changeDir: join(cwd, 'openspec/changes', name),
         previous: feedback ?? run.previous, remaining,
         ...(synthesis && { proposals: synthesis.proposals }),
+        ...codexArgs(selected),
         ...(context.codexPricing?.roles.includes(role) && { codexModel: context.codexPricing.model }),
       };
       // The provider sees the current allocation. Only the confirmed ceiling is a hard stop.
@@ -517,7 +562,11 @@ function conduct(argv, {
       const started = budget && now();
       const reviewEvidence = {};
       const reply = providers ? dispatchProvider(route, request, { cwd, timeout, reviewEvidence }) : dispatch(cwd, adapter, request, timeout);
-      if (request.codexModel && reply.costMicros === null) {
+      if (selected) {
+        const charge = phaseCharge(selected, reply);
+        run.phaseCalls.push(charge);
+        reply.costMicros = charge.costMicros;
+      } else if (request.codexModel && reply.costMicros === null) {
         reply.costMicros = codexCostMicros(reply, context.codexPricing);
       }
       if (budget) recordCall(run, role, reply);
@@ -629,7 +678,7 @@ export function runAgents(argv, options = {}) {
     output = conduct(argv, { ...options, journal, learning });
   } catch (error) {
     learning.invalidStart = true;
-    if (error === missingCodexPrice || error === designChanged) output = result('blocked', null, error.message);
+    if (error instanceof PhaseUnavailable || error === designChanged) output = result('blocked', null, error.message);
     else if (options.providers) output = result('blocked', null, invalid);
     else throw error;
   } finally {
@@ -659,7 +708,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   } catch {
     output = refusedRun(root, process.argv[3]);
   }
-  console.log(JSON.stringify(output));
+  console.log(JSON.stringify(launchReport(output, root, process.argv[3])));
   printLearning(output);
   console.error(output.operator.line);
   if (!['review', 'verify'].includes(output.phase)) process.exitCode = 1;

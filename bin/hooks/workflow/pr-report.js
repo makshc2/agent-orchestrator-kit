@@ -1,10 +1,11 @@
+import { cliMessages } from '../../../scripts/factory-cli-messages.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, resolve, sep, isAbsolute } from 'node:path';
 
 import { listPrimaryRecords } from '../store.js';
-import { readVerifierConfig } from './evidence.js';
-import { fingerprint } from './fingerprint.js';
+import { readVerifierConfig, validSuccess } from './evidence.js';
+import { currentNarrowTools, fingerprint } from './fingerprint.js';
 
 // Read-only PR evidence report: one v1 snapshot rendered as Markdown or JSON.
 // Never runs checks, never writes state, never contacts a provider.
@@ -79,7 +80,7 @@ export function classifyRecord(entry, current) {
   const pre = record.inputDigest ?? null;
   const post = record.postDigest ?? null;
   const now = current.digest ?? null;
-  const drift = record.unstable === true
+  const drift = current.staleTools?.has(key) || record.unstable === true
     || differs(pre, post)
     || differs(pre, now)
     || differs(post, now)
@@ -96,7 +97,8 @@ export function classifyRecord(entry, current) {
   if (outcome === 'failed') return { ...base, status: 'FAIL', reason: 'failed' };
   if (outcome === 'accepted-preexisting-failure') return { ...base, status: 'FAIL', reason: 'accepted-preexisting-failure' };
   if (outcome === 'full' || outcome === 'narrowed') {
-    return { ...base, scope: outcome, status: 'PASS', reason: outcome === 'full' ? 'passed-full' : 'passed-narrowed' };
+    if (!validSuccess(record, { ...current, key })) return { ...base, status: 'UNAVAILABLE', reason: 'invalid-success' };
+    return { ...base, scope: outcome, evidenceId: record.evidenceId, status: 'PASS', reason: outcome === 'full' ? 'passed-full' : 'passed-narrowed' };
   }
   return { ...base, status: 'UNAVAILABLE', reason: 'unknown-outcome' };
 }
@@ -249,7 +251,14 @@ export async function buildReport({ projectDir, ids, changeId, input }) {
   if (!verifier.ok) fail('verification policy options are invalid');
   const entries = await readScopedEvidence({ projectDir, ids, changeId });
   const current = await fingerprint(projectDir, changeId, verifier.options);
+  const staleTools = new Set();
+  for (const { key, value } of entries) {
+    if (value?.status === 'narrowed' && value.toolRefs &&
+        await currentNarrowTools(value.toolRefs, projectDir) !== value.toolDigest) staleTools.add(key);
+  }
   const checks = classifyChecks(entries, {
+    staleTools,
+    ids, changeId,
     digest: current.digest,
     unstable: current.unstable,
     baseDigest: verifier.baseDigest,
@@ -291,6 +300,9 @@ export async function buildReport({ projectDir, ids, changeId, input }) {
     session: parseQualityLine(handoff),
     gaps,
   });
+  const latest = await readScopedEvidence({ projectDir, ids, changeId });
+  if (JSON.stringify(entries) !== JSON.stringify(latest)) fail('verification evidence changed while building report');
+  if (JSON.stringify(verifier) !== JSON.stringify(readVerifierConfig(projectDir))) fail('verification configuration changed while building report');
   return { ...body, reportFingerprint: sha256(JSON.stringify(body)) };
 }
 
@@ -304,48 +316,48 @@ export function renderJson(report) {
   return `${JSON.stringify(report, null, 2)}\n`;
 }
 
-export function renderMarkdown(report, { summarizeChecks = false } = {}) {
+export function renderMarkdown(report, { summarizeChecks = false, messages: m = cliMessages.en } = {}) {
   const e = escapeMarkdown;
   const out = [];
-  out.push(`# PR evidence: ${e(report.change)}`, '');
-  out.push(`Report fingerprint: \`${report.reportFingerprint}\``, '');
-  out.push('## Current checks', '');
+  out.push(`# ${m.title}: ${e(report.change)}`, '');
+  out.push(`${m.fingerprint}: \`${report.reportFingerprint}\``, '');
+  out.push(`## ${m.current}`, '');
   if (summarizeChecks) {
     const counts = report.metrics.checksByStatus;
     const failed = counts.FAIL + counts.TIMEOUT;
     const unavailable = counts.SKIPPED + counts.STALE + counts.UNAVAILABLE;
-    out.push(`Checks: ${counts.PASS} passed, ${failed} failed, ${unavailable} unavailable`, '');
+    out.push(m.summary.replace(/\{(\d)\}/g, (_, i) => [counts.PASS, failed, unavailable][i]), '');
   }
-  if (report.checks.length === 0) out.push('_No verification checks are configured or recorded._');
+  if (report.checks.length === 0) out.push(`_${m.empty}_`);
   else {
-    out.push('| Check | Status | Scope | Outcome | Reason |', '| --- | --- | --- | --- | --- |');
+    out.push(`| ${m.check} | ${m.status} | ${m.scope} | ${m.outcome} | ${m.reason} |`, '| --- | --- | --- | --- | --- |');
     for (const check of report.checks) {
-      const reason = check.accepted ? `${check.reason} (accepted by user)` : check.reason;
-      out.push(`| ${e(check.key)} | ${check.status} | ${e(check.scope)} | ${e(check.outcome ?? 'none')} | ${e(reason)} |`);
+      const reason = check.accepted ? `${check.reason} (${m.accepted})` : check.reason;
+      out.push(`| ${e(check.key)} | ${check.status} | ${e(check.scope)} | ${e(check.outcome ?? m.none)} | ${e(reason)} |`);
     }
   }
-  out.push('', '## Requirements', '');
+  out.push('', `## ${m.requirements}`, '');
   const { coverage } = report.metrics;
-  out.push(`Linked current passes: ${coverage.linked}/${coverage.total}`, '');
+  out.push(`${m.linked}: ${coverage.linked}/${coverage.total}`, '');
   for (const requirement of report.requirements) {
     const links = requirement.links.map((link) => `${e(link.task)} → ${e(link.check)}`).join(', ');
-    out.push(`- ${e(requirement.id)}: ${links || 'unlinked'}`);
+    out.push(`- ${e(requirement.id)}: ${links || m.unlinked}`);
   }
-  out.push('', '## Review', '');
-  if (report.review.status === 'unknown') out.push('Review data: unknown (no --input supplied)');
+  out.push('', `## ${m.review}`, '');
+  if (report.review.status === 'unknown') out.push(m.unknown);
   else {
     const open = report.metrics.openFindingsBySeverity;
-    out.push(`Open findings: ${Object.entries(open).map(([severity, count]) => `${severity}=${count}`).join(' ')}`, '');
+    out.push(`${m.open}: ${Object.entries(open).map(([severity, count]) => `${severity}=${count}`).join(' ')}`, '');
     for (const finding of report.review.findings) out.push(`- ${e(finding.id)} [${e(finding.severity)}, ${e(finding.state)}]: ${e(finding.summary)}`);
   }
-  out.push('', '## Check counts', '');
+  out.push('', `## ${m.counts}`, '');
   out.push(Object.entries(report.metrics.checksByStatus).map(([status, count]) => `${status}=${count}`).join(' '));
-  out.push('', '## Latest session summary (historical, not current evidence)', '');
+  out.push('', `## ${m.history}`, '');
   const s = report.session;
-  if (s.mode === 'unknown') out.push('Mode: unknown (no valid quality line in the latest handoff)');
-  else out.push(`Mode: ${s.mode} · review=${e(s.review)} build=${s.build} lint=${s.lint} tests=${s.tests} scope=${s.scope}`);
-  out.push('', '## Gaps', '');
-  if (report.gaps.length === 0) out.push('none');
+  if (s.mode === 'unknown') out.push(`${m.mode}: ${m.missing}`);
+  else out.push(`${m.mode}: ${s.mode} · review=${e(s.review)} build=${s.build} lint=${s.lint} tests=${s.tests} scope=${s.scope}`);
+  out.push('', `## ${m.gaps}`, '');
+  if (report.gaps.length === 0) out.push(m.none);
   for (const gap of report.gaps) out.push(`- ${gap.kind} ${e(gap.id)}: ${e(gap.reason)}`);
   return `${out.join('\n')}\n`;
 }

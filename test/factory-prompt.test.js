@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { continuePrompt, promptStep } from '../scripts/factory-prompt.mjs';
-import { quoteAnalysis } from '../scripts/factory-prompt-plan.mjs';
+import { forecast, quoteAnalysis } from '../scripts/factory-prompt-plan.mjs';
 import { statusReport } from '../scripts/factory-status.mjs';
 import { codexCostMicros, codexPricingFor, RATES } from '../bin/openai-cost-estimate.js';
 
@@ -24,7 +24,7 @@ function installCodex(p, usage, reportedModel) {
     const session = kind === 'analysis' ? 'analysis-' + slot : role;
     if (kind === 'analysis' && (role || proposals || flag('--sandbox') !== 'read-only')) process.exit(2);
     if (proposals && (proposals.join() !== 'proposal-1,proposal-2,proposal-3' || flag('--sandbox') !== 'workspace-write')) process.exit(3);
-    fs.appendFileSync('calls', JSON.stringify([session, remaining.costMicros, flag('--model')]) + '\\n');
+    fs.appendFileSync('calls', JSON.stringify([session, remaining.costMicros, flag('--model'), flag('-c')]) + '\\n');
     const answer = { summary: slot ? 'proposal-' + slot : 'ok', ...(role === 'Reviewer' && { verdict: 'APPROVE' }) };
     fs.writeFileSync(flag('--output-last-message'), JSON.stringify(answer));
     console.log(JSON.stringify({ type: 'thread.started', thread_id: session }));
@@ -121,27 +121,27 @@ test('Codex pricing accepts only supported IDs, keeps the original rate snapshot
   }
 });
 
-test('Strict analysis adds exactly three rounded Architect lines and their token splits, leaving the ordinary quote intact', () => {
-  const baseline = { usd: 5, breakdown: { Architect: 1, Implementer: 3, Reviewer: 1 },
-    tokens: 480, codexTokens: { input: 100, output: 20 }, basis: 'mixed-rates' };
+test('Strict quotes account for replacing the base Architect with a distinct synthesis and separately metered slots', () => {
+  const executors = { Architect: 'codex', Implementer: 'cursor', Reviewer: 'claude' };
+  const row = forecastMicros => ({ role: 'Architect', forecastMicros, occurrences: 1, inputTokens: 100, outputTokens: 20 });
+  const ordinary = { rows: [row(1000000)] };
+  const enhancedPlan = { rows: [row(200000), row(300000), row(400000), row(1500000)] };
+  const baseline = forecast(executors, 480, 0, 1, ordinary);
+  const combined = forecast(executors, 480, 0, 1, enhancedPlan, true);
   const context = {
     name: 'demo', ticket: { description: 'Migration', tier: 'Strict' }, assessment: { recommended: 'Strict' },
-    settings: { ceilingUsd: 7, executors: { Architect: 'codex', Implementer: 'cursor', Reviewer: 'claude' } },
-    baseline, architectUsage: { tokens: 120, inputTokens: 100, outputTokens: 20 },
-    codexPricing: codexPricingFor({ model: 'gpt-6.2-sol', source: 'session' }),
+    settings: { ceilingUsd: 7, executors }, baseline, combined, ordinary, enhancedPlan,
   };
-  const { offer, combined } = quoteAnalysis(context);
-  assert.deepEqual([offer.baselineUsd, offer.extraUsd, offer.combinedUsd, offer.ceilingUsd], [5, 3, 8, 7]);
+  const { offer } = quoteAnalysis(context);
+  assert.deepEqual([baseline.breakdown.Architect, combined.breakdown.Architect, offer.extraUsd], [1, 2.4, 1.4]);
   assert.deepEqual(offer.codexTokens.extra, { input: 300, output: 60 });
-  assert.deepEqual(combined, { ...baseline, usd: 8, breakdown: { Architect: 4, Implementer: 3, Reviewer: 1 },
-    tokens: 840, codexTokens: { input: 400, output: 80 } });
-  assert.equal(baseline.breakdown.Architect, 1);
+  assert.deepEqual(combined.codexTokens, { input: 400, output: 80 });
   assert.deepEqual(baseline.codexTokens, { input: 100, output: 20 });
   const unsafe = quoteAnalysis({ ...context, settings: { executors: { Architect: 'grok' } } });
-  assert.match(unsafe.reason, /лише для читання.*звичайний Strict/);
+  assert.match(unsafe.reason, /read-only mode.*ordinary Strict/);
   assert.equal(unsafe.offer, undefined);
-  const unpriced = quoteAnalysis({ ...context, baseline: { ...baseline, breakdown: { Architect: null } } });
-  assert.match(unpriced.reason, /оцінити додаткові виклики.*звичайний Strict/);
+  const unpriced = quoteAnalysis({ ...context, combined: null });
+  assert.match(unpriced.reason, /price extra calls.*ordinary Strict/);
   assert.equal(unpriced.offer, undefined);
 });
 
@@ -201,7 +201,7 @@ test('JSON quotes each eligible task, ignores generic approval and requires a cl
   const task = request('Міграція даних. Так, yes, запускай 3+1');
   const step = json({ ...task, confirm: 'yes' });
   assert.equal(step.phase, 'analysis-decision');
-  assert.deepEqual(step.request, task);
+  assert.deepEqual(step.request, { ...task, language: 'uk' });
   assert.equal(step.suggested, undefined);
   assert.equal(step.confirmation, undefined);
   const { offer } = step;
@@ -244,7 +244,7 @@ test('Quick, Standard and manual Strict upgrades skip analysis and reject forced
     const plan = p.step(task);
     assert.equal(plan.phase, 'preview');
     assert.equal(plan.offer, undefined);
-    assert.throws(() => p.step({ ...approve(plan), analysisDecision }), /3\+1 недоступний/);
+    assert.throws(() => p.step({ ...approve(plan), analysisDecision }), /3\+1 unavailable/);
   }
   assert.deepEqual(p.log(), []);
   assert.ok(!existsSync(p.store));
@@ -275,15 +275,20 @@ test('wide sensitive scope shows all matching paths before consent and can be na
 test('when only the extra forecast overflows, keep the priced ordinary Strict preview and provider', t => {
   const p = project(t);
   installCodex(p, {});
+  const task = request('Migration', { Architect: 'codex', ceilingUsd: 8e9 });
+  const stale = approve(p.step(decide(p.step(task), 'yes')));
   const rates = RATES['gpt-6.2-sol'];
   try {
     RATES['gpt-6.2-sol'] = { input: 1e11, cacheRead: 1e11, output: 1e11 };
-    const plan = p.step(request('Migration', { Architect: 'codex', ceilingUsd: 8e9 }));
+    const plan = p.step(stale);
+    assert.equal(plan.request.analysisDecision, undefined);
+    assert.notEqual(plan.confirmation, stale.confirm);
+    assert.equal(p.step({ ...stale, confirm: plan.confirmation }).phase, 'preview');
     assert.equal(plan.phase, 'preview');
     assert.equal(plan.offer, undefined);
-    assert.match(plan.message, /3\+1 недоступний.*оцінити додаткові виклики.*звичайний Strict/);
+    assert.match(plan.message, /3\+1 unavailable.*price extra calls.*ordinary Strict/);
     assert.equal(plan.preview.executors.Architect, 'codex');
-    assert.equal(plan.preview.forecast.breakdown.Architect, 4.5e9);
+    assert.equal(plan.preview.forecast.breakdown.Architect, 0.87);
     assert.equal(plan.preview.forecast.tokens, 180000);
     assert.deepEqual(p.log(), []);
   } finally { RATES['gpt-6.2-sol'] = rates; }
@@ -295,21 +300,23 @@ test('mixed Codex quotes add the planning forecast once and only for a Codex Arc
   const step = p.step(request('Migration', { Architect: 'codex' }));
   const { offer } = step;
   assert.equal(offer.basis, 'mixed-rates');
-  assert.deepEqual(offer.codexPricing, codexPricingFor({ model: 'gpt-6.2-sol', source: 'config' }));
+  assert.deepEqual(offer.phasePlans.ordinary.rows.map(r => r.phase), ['architect', 'correction']);
+  assert.deepEqual(offer.phasePlans.enhanced.rows.map(r => r.phase),
+    ['analysis-1', 'analysis-2', 'analysis-3', 'synthesis', 'correction']);
   assert.deepEqual(offer.codexTokens, {
-    baseline: { input: 38250, output: 6750 }, extra: { input: 114750, output: 20250 },
-    combined: { input: 153000, output: 27000 },
+    baseline: { input: 57374, output: 10126 }, extra: { input: 114750, output: 20250 },
+    combined: { input: 172124, output: 30376 },
   });
-  assert.match(step.message, /gpt-6\.2-sol.*config\.toml.*\$2.*\$0\.1.*\$10.*114750.*20250.*153000.*27000/s);
+  assert.match(step.message, /gpt-6\.3-astra.*gpt-6\.2-sol.*\$2.*\$0\.1.*\$10.*114750.*20250.*172124.*30376/s);
   const ordinary = p.step(decide(step, 'no')).preview;
-  assert.deepEqual(ordinary.forecast.breakdown, { Architect: 0.15, Implementer: 0.72, Reviewer: 0.26 });
-  assert.equal(ordinary.forecast.usd, 1.13);
+  assert.deepEqual(ordinary.forecast.breakdown, { Architect: 0.87, Implementer: 0.72, Reviewer: 0.26 });
+  assert.equal(ordinary.forecast.usd, 1.85);
   assert.equal(ordinary.forecast.tokens, 180000);
   assert.deepEqual(ordinary.forecast.codexTokens, offer.codexTokens.baseline);
   const selected = p.step(decide(step, 'yes'));
   const enhanced = selected.preview;
-  assert.deepEqual(enhanced.forecast.breakdown, { ...ordinary.forecast.breakdown, Architect: 0.6 });
-  assert.equal(enhanced.forecast.usd, 1.58);
+  assert.deepEqual(enhanced.forecast.breakdown, { ...ordinary.forecast.breakdown, Architect: 1.3 });
+  assert.equal(enhanced.forecast.usd, 2.28);
   assert.equal(enhanced.forecast.tokens, 315000);
   assert.deepEqual(enhanced.forecast.codexTokens, offer.codexTokens.combined);
   assert.deepEqual(p.step(selected.request), selected);
@@ -321,12 +328,12 @@ test('mixed Codex quotes add the planning forecast once and only for a Codex Arc
 
 test('two approvals launch three priced Codex analyses and synthesis, then independent Claude roles after review', t => {
   const p = project(t);
-  installCodex(p, { input_tokens: 10000, cached_input_tokens: 8000, output_tokens: 1000 }, 'gpt-6.2-sol');
+  installCodex(p, { input_tokens: 10000, cached_input_tokens: 8000, output_tokens: 1000 });
   const strict = name => p.step(request('Migration', { Architect: 'codex' }, name));
   const ordinary = p.step(decide(strict('ordinary'), 'no'));
   const single = p.step(approve(ordinary));
   assert.equal(single.phase, 'review');
-  assert.equal(single.usd.codexEstimatedUsd, 0.0148);
+  assert.equal(single.usd.codexEstimatedUsd, 0.0592);
   assert.deepEqual(p.log().map(row => row[0]), ['Architect']);
   const step = strict('demo');
   const plan = p.step(decide(step, 'yes'));
@@ -337,28 +344,33 @@ test('two approvals launch three priced Codex analyses and synthesis, then indep
   assert.equal(first.phase, 'review', JSON.stringify(first));
   assert.deepEqual(p.log().slice(1, 4).map(row => row[0]).sort(), ['analysis-1', 'analysis-2', 'analysis-3']);
   assert.equal(p.log()[4][0], 'Architect');
-  assert.deepEqual(p.log().map(row => row[2]), Array(5).fill('gpt-6.2-sol'));
+  assert.deepEqual(p.log().map(row => row[2]), ['gpt-6.3-astra', ...Array(3).fill('gpt-6.2-sol'), 'gpt-6.3-astra']);
+  assert.ok(p.log().every(row => row[3] === 'model_reasoning_effort="high"'));
+  assert.deepEqual(first.codexEstimate.byModel, {
+    'gpt-6.2-sol': { calls: 3, tokens: 33000, estimatedMicros: 44400 },
+    'gpt-6.3-astra': { calls: 1, tokens: 11000, estimatedMicros: 59200 },
+  });
   assert.deepEqual(first.analysis.slots.map(row => row.costMicros), [14800, 14800, 14800]);
-  assert.equal(first.analysis.synthesis.costMicros, 14800);
-  assert.deepEqual(first.usage, { tokens: 44000, costMicros: 59200 });
-  assert.equal(first.usd.spentUsd, 0.0592);
-  assert.equal(first.usd.codexEstimatedUsd, 4 * single.usd.codexEstimatedUsd);
+  assert.equal(first.analysis.synthesis.costMicros, 59200);
+  assert.deepEqual(first.usage, { tokens: 44000, costMicros: 103600 });
+  assert.equal(first.usd.spentUsd, 0.1036);
+  assert.equal(first.usd.codexEstimatedUsd, 0.1036);
   const limits = read(join(p.store, 'prompts/demo/limits.json'));
-  assert.deepEqual(limits, { repairs: 2, costMicros: 10000000, initialCostMicros: 1580000 });
-  assert.deepEqual(read(join(p.store, 'workflows/demo.json')).prompt, { limits, analysisDecision: plan.request.analysisDecision });
+  assert.deepEqual(limits, { repairs: 2, costMicros: 10000000, initialCostMicros: 2280000 });
+  assert.deepEqual(read(join(p.store, 'workflows/demo.json')).prompt, { limits, phasePlan: plan.preview.phasePlan, analysisDecision: plan.request.analysisDecision });
   const ticket = name => read(join(p.store, 'prompts', name, 'ticket.json'));
   assert.deepEqual(ticket('demo').taskBudget, ticket('ordinary').taskBudget);
   assert.deepEqual(statusReport(p.cwd, 'demo').taskBudget.usd, first.usd);
   assert.equal(continuePrompt('demo', p.options).phase, 'blocked');
-  assert.throws(() => p.step(approve(plan)), /вже існує/);
+  assert.throws(() => p.step(approve(plan)), /already exists/);
   assert.equal(p.log().length, 5);
   mkdirSync(join(p.cwd, 'openspec/changes/demo'), { recursive: true });
   writeFileSync(join(p.cwd, 'openspec/changes/demo/tasks.md'), '- [ ] 1.1 Task');
   writeFileSync(join(p.cwd, 'approved'), '');
   const done = continuePrompt('demo', p.options);
   assert.equal(done.phase, 'verify');
-  assert.equal(done.usd.spentUsd, 0.6892);
-  assert.equal(done.usd.codexEstimatedUsd, 0.0592);
+  assert.equal(done.usd.spentUsd, 0.7336);
+  assert.equal(done.usd.codexEstimatedUsd, 0.1036);
   assert.deepEqual(p.log().slice(5).map(row => row[0]), ['Implementer', 'Reviewer']);
   assert.deepEqual(statusReport(p.cwd, 'demo').taskBudget.usd, done.usd);
 });
@@ -448,7 +460,7 @@ test('interactive 3+1 needs two explicit approvals and stops after synthesis wit
   const p = project(t);
   writeFileSync(p.prices, '{}');
   const result = p.run(['prompt', 'Migration'], 'auto\nтак\nyes\n', 1);
-  assert.match(result, /Додати аналіз 3\+1.*Обрано 3\+1.*Запустити.*Вартість виклику невідома/s);
+  assert.match(result, /Add 3\+1 analysis.*Selected 3\+1.*Start.*Call cost unknown/s);
   const calls = p.log().map(row => row[0]);
   assert.deepEqual(calls.slice(0, 3).sort(), ['analysis-1', 'analysis-2', 'analysis-3']);
   assert.deepEqual(calls.slice(3), ['Architect']);
@@ -512,78 +524,107 @@ test('unknown cost and overspend stop before another role, with no replay', t =>
   assert.equal(p.log().length, 3);
 });
 
-test('active Codex model changes require fresh consent, then stay pinned across independent review', t => {
+function catalog(p, ...slugs) {
+  writeFileSync(join(p.codexHome, 'models_cache.json'), JSON.stringify({ models: slugs.map(slug => ({
+    slug, visibility: 'list', supported_reasoning_levels: ['low', 'medium', 'high'].map(effort => ({ effort })),
+  })) }));
+}
+
+test('catalog changes require fresh consent, then phase choices and rates stay pinned across review', t => {
   const p = project(t);
   installCodex(p, { input_tokens: 100000, cached_input_tokens: 80000, output_tokens: 10000, reasoning_output_tokens: 5000 });
   setSession(p, 'gpt-6.2-sol');
   const old = p.step(request('Додай пошук'));
-  assert.equal(old.preview.codexPricing.model, 'gpt-6.2-sol');
+  assert.equal(old.preview.phasePlan.rows[0].model, 'gpt-6.1-terra');
   setSession(p, 'gpt-6.2-sol', 'gpt-6.3-astra');
+  assert.equal(p.step(old.request).confirmation, old.confirmation);
+  catalog(p, 'gpt-6.3-astra');
   const plan = p.step(approve(old));
   assert.equal(plan.phase, 'preview');
   assert.notEqual(plan.confirmation, old.confirmation);
   assert.deepEqual(p.log(), []);
   assert.ok(!existsSync(p.store));
-  assert.deepEqual(plan.preview.codexPricing, {
-    model: 'gpt-6.3-astra', source: 'session', usdPerMillion: { input: 8, cacheRead: 0.4, output: 40 },
-  });
+  assert.equal(plan.preview.phasePlan.source, 'catalog');
+  assert.ok(plan.preview.phasePlan.rows.every(row => row.model === 'gpt-6.3-astra' && row.fallback));
   assert.doesNotMatch(JSON.stringify(plan), /PRIVATE|fixture-thread|codex-home/);
   assert.match(plan.message, /gpt-6\.3-astra.*\$8.*\$0\.4.*\$40/);
   assert.deepEqual(Object.values(plan.preview.executors), ['codex', 'codex', 'codex']);
   assert.equal(plan.preview.forecast.basis, 'model-rates');
-  assert.deepEqual(plan.preview.forecast.codexTokens, { input: 100937, output: 17813 });
+  assert.deepEqual(plan.preview.forecast.codexTokens, { input: 111561, output: 19689 });
   assert.match(plan.message, /вхідних.*вихідних токенів без знижки за кеш/);
   assert.ok(plan.preview.forecast.usd > old.preview.forecast.usd);
-  assert.equal(p.step(request('Додай пошук', { ceilingUsd: 1 })).phase, 'over-budget');
+  const ceilingUsd = plan.preview.forecast.usd;
+  assert.equal(p.step(request('Додай пошук', { ceilingUsd })).phase, 'preview');
+  const over = p.step(request('Додай пошук', { ceilingUsd: (ceilingUsd - 0.01).toFixed(2) }));
+  assert.equal(over.phase, 'over-budget');
+  assert.equal(over.preview.overUsd, 0.01);
+  assert.deepEqual(over.preview.phasePlan, plan.preview.phasePlan);
   const first = p.step(approve(plan));
   assert.equal(first.phase, 'review');
   assert.equal(first.usd.codexEstimatedUsd, 0.592);
   const file = join(p.store, 'agents/demo.json');
   const saved = readFileSync(file, 'utf8');
-  const altered = JSON.parse(saved);
-  altered.codexPricing.usdPerMillion.input = 2;
-  writeFileSync(file, JSON.stringify(altered));
-  assert.equal(continuePrompt('demo', p.options).phase, 'blocked');
-  assert.equal(p.log().length, 1);
+  for (const edit of [
+    data => { data.phasePlan.rows[0].usdPerMillion.input = 2; },
+    data => { delete data.phasePlan; }, data => { delete data.phaseCalls; },
+    data => { data.phaseCalls[0].occurrence++; },
+    data => { data.phaseCalls[0].cacheReadTokens--; },
+    data => { data.phaseCalls.push(data.phaseCalls[0]); },
+  ]) {
+    const altered = JSON.parse(saved);
+    edit(altered);
+    writeFileSync(file, JSON.stringify(altered));
+    assert.equal(continuePrompt('demo', p.options).phase, 'blocked');
+    assert.equal(p.log().length, 1);
+  }
   writeFileSync(file, saved);
   setSession(p, 'gpt-6.1-terra');
+  catalog(p, 'gpt-6.1-terra');
   const later = p.step(request('Fix typo', {}, 'later'));
-  assert.equal(later.preview.codexPricing.model, 'gpt-6.1-terra');
+  assert.equal(later.preview.phasePlan.rows[0].model, 'gpt-6.1-terra');
   assert.equal(later.preview.forecast.usd, 0.04);
   mkdirSync(join(p.cwd, 'openspec/changes/demo'), { recursive: true });
   writeFileSync(join(p.cwd, 'openspec/changes/demo/tasks.md'), '- [ ] 1.1 Task');
   writeFileSync(join(p.cwd, 'approved'), '');
-  const done = continuePrompt('demo', p.options);
-  assert.equal(done.phase, 'verify');
-  assert.equal(done.usd.spentUsd, 1.776);
-  assert.equal(done.usd.remainingUsd, 8.224);
-  assert.equal(done.codexEstimate.estimatedMicros, 1776000);
-  assert.equal(done.codexEstimate.model, 'gpt-6.3-astra');
-  assert.deepEqual(statusReport(p.cwd, 'demo').agents.codexEstimate, done.codexEstimate);
-  assert.match(p.run(['status', 'demo', '--live']), /gpt-6\.3-astra.*\$1\.776/);
-  assert.deepEqual(statusReport(p.cwd, 'demo').taskBudget.usd, done.usd);
-  assert.deepEqual(continuePrompt('demo', p.options).usage, done.usage);
+  const original = RATES['gpt-6.3-astra'];
+  try {
+    delete RATES['gpt-6.3-astra'];
+    const done = continuePrompt('demo', p.options);
+    assert.equal(done.phase, 'verify');
+    assert.equal(done.usd.spentUsd, 1.776);
+    assert.equal(done.usd.remainingUsd, 8.224);
+    assert.equal(done.codexEstimate.estimatedMicros, 1776000);
+    assert.equal(done.codexEstimate.byModel['gpt-6.3-astra'].calls, 3);
+    assert.deepEqual(statusReport(p.cwd, 'demo').agents.codexEstimate, done.codexEstimate);
+    assert.match(p.run(['status', 'demo', '--live']), /gpt-6\.3-astra/);
+    assert.deepEqual(statusReport(p.cwd, 'demo').taskBudget.usd, done.usd);
+    assert.deepEqual(continuePrompt('demo', p.options).usage, done.usage);
+  } finally { RATES['gpt-6.3-astra'] = original; }
   assert.deepEqual(p.log().map(row => row[2]), Array(3).fill('gpt-6.3-astra'));
+  assert.deepEqual(p.log().map(row => row[3]), ['medium', 'medium', 'high'].map(e => 'model_reasoning_effort="' + e + '"'));
   assert.equal(p.step(approve(later)).usd.spentUsd, 0.074);
   assert.equal(p.log().at(-1)[2], 'gpt-6.1-terra');
 });
 
-test('unknown model or missing model cannot silently use fallback rates, a different session or Claude', t => {
+test('unusable catalogs block the selected phase, never switch providers or leak unknown identifiers', t => {
   const p = project(t);
   installCodex(p, { input_tokens: 2, output_tokens: 3 });
   setSession(p, 'gpt-5-unknown');
+  catalog(p, 'gpt-5-unknown');
   const unknown = p.step(request('Fix typo'));
   assert.equal(unknown.phase, 'unavailable');
-  assert.match(unknown.message, /gpt-5-unknown/);
+  assert.match(unknown.message, /quick/);
+  assert.doesNotMatch(unknown.message, /gpt-5-unknown/);
   assert.equal(unknown.confirmation, undefined);
   const explicit = p.step(request('Fix typo', { Quick: 'claude' }));
   assert.equal(explicit.preview.executors.Quick, 'claude');
-  assert.equal(explicit.preview.codexPricing, undefined);
+  assert.equal(explicit.preview.phasePlan, undefined);
   process.env.CODEX_THREAD_ID = 'different';
   rmSync(join(p.codexHome, 'config.toml'));
+  rmSync(join(p.codexHome, 'models_cache.json'));
   const missing = p.step(request('Fix typo', { Quick: 'codex' }));
-  assert.equal(missing.phase, 'unavailable');
-  assert.match(missing.message, /config\.toml/);
+  assert.equal(missing.preview.phasePlan.source, 'bundled');
+  assert.match(missing.message, /access unverified/);
   assert.deepEqual(p.log(), []);
   assert.ok(!existsSync(p.store));
 });
@@ -591,6 +632,7 @@ test('unknown model or missing model cannot silently use fallback rates, a diffe
 test('Quick rounds sub-microdollar Codex estimates up and never treats missing usage as free', t => {
   const p = project(t);
   rmSync(join(p.bin, 'claude'));
+  catalog(p, 'gpt-6.2-sol');
   for (const [name, usage, expected] of [
     ['tiny', { input_tokens: 1, cached_input_tokens: 1, output_tokens: 0 }, 1],
     ['uncached', { input_tokens: 2, output_tokens: 3 }, 34],
@@ -599,9 +641,9 @@ test('Quick rounds sub-microdollar Codex estimates up and never treats missing u
   ]) {
     installCodex(p, usage);
     const plan = p.step(request('Fix typo', {}, name));
-    assert.equal(plan.preview.codexPricing.source, 'config');
+    assert.equal(plan.preview.phasePlan.source, 'catalog');
     const result = p.step(approve(plan));
-    assert.equal(result.codexEstimate.model, 'gpt-6.2-sol');
+    assert.equal(result.codexEstimate.phases[0].model, 'gpt-6.2-sol');
     assert.equal(result.phase, expected === null || expected > 10000000 ? 'budget' : 'quick');
     assert.equal(result.usage.costMicros, expected);
     assert.deepEqual(statusReport(p.cwd, name).quickCall.usd, result.usd);
@@ -616,7 +658,7 @@ test('a Quick model conflict keeps the approved model visible with unknown cost 
   assert.equal(result.phase, 'uncertain');
   assert.equal(result.usd.spentUsd, null);
   assert.equal(result.usd.codexEstimatedUsd, null);
-  assert.equal(result.codexEstimate.model, 'gpt-6.3-astra');
+  assert.equal(result.codexEstimate.phases[0].model, 'gpt-6-luna');
   assert.deepEqual(statusReport(p.cwd, 'demo').quickCall.codexEstimate, result.codexEstimate);
   assert.doesNotMatch(JSON.parse(p.run(['resume', 'demo'])).next, /opsx:quick/);
   assert.equal(p.log().length, 1);
@@ -624,7 +666,7 @@ test('a Quick model conflict keeps the approved model visible with unknown cost 
 
 test('mixed billing keeps estimates separate and blocks the next role at the exact USD cap', t => {
   const p = project(t);
-  installCodex(p, { input_tokens: 10000, cached_input_tokens: 0, output_tokens: 14000 });
+  installCodex(p, { input_tokens: 10000, cached_input_tokens: 0, output_tokens: 30000 });
   const plan = p.step(request('Додай пошук', { Implementer: 'codex', ceilingUsd: 1 }));
   assert.deepEqual(plan.preview.forecast.codexTokens, { input: 58437, output: 10313 });
   assert.equal(p.step(approve(plan)).phase, 'review');
@@ -731,4 +773,82 @@ test('Quick prompt skips malformed learning inputs and chat instructions keep co
   assert.match(corrections, /after chat restore/);
   assert.match(corrections, /outer run, verify, resume, confirmed launch, continuation or correction/);
   assert.doesNotMatch(corrections, /factory prompt --|learning decide/);
+});
+
+test('localized intake sticks to the returned code, reprices equally and invalidates both approvals', t => {
+  const p = project(t);
+  const first = p.step({ description: 'Dodaj nową funkcję' });
+  assert.equal(first.request.language, 'pl');
+  assert.match(first.message, /automatycznie.*krok po kroku/);
+  const task = { ...first.request, description: 'Database migration', answers: { mode: 'auto' } };
+  const quote = p.step(task);
+  assert.match(quote.message, /Dodać analizę 3\+1.*tak\/nie/);
+  const plan = p.step(decide(quote, 'yes'));
+  assert.match(plan.message, /Język — polski/);
+  for (const code of ['uk', 'en', 'es', 'de', 'fr', 'ja', 'zh']) {
+    const updated = p.step({ ...approve(plan), language: code });
+    assert.equal(updated.phase, 'analysis-decision');
+    assert.equal(updated.request.language, code);
+    assert.notEqual(updated.offer.offerDigest, quote.offer.offerDigest);
+    assert.equal(updated.offer.combinedUsd, quote.offer.combinedUsd);
+    const preview = p.step({ ...decide(updated, 'yes'), confirm: plan.confirmation });
+    assert.equal(preview.phase, 'preview');
+    assert.notEqual(preview.confirmation, plan.confirmation);
+    assert.deepEqual(preview.preview.forecast, plan.preview.forecast);
+    assert.doesNotMatch(preview.message, /undefined|Język — polski/);
+  }
+  for (const language of ['ru', 'ru-RU', 'en-US', 'EN', null, ['uk'], 'uk\nlaunch']) {
+    assert.throws(() => p.step({ ...approve(plan), language }));
+  }
+  const simple = p.step(request('Fix typo'));
+  const other = p.step({ ...approve(simple), language: 'pl' });
+  assert.equal(other.phase, 'preview');
+  assert.notEqual(other.confirmation, simple.confirmation);
+  assert.deepEqual(p.log(), []);
+  assert.ok(!existsSync(p.store));
+});
+
+test('interactive scope preserves Polish, ignores unknown consent and distinguishes declining from cancellation', t => {
+  const p = project(t);
+  const output = p.run(['prompt', 'Dodaj nową funkcję'], 'automatycznie\nopis\nDatabase migration\nmaybe\nnie\nanuluj\n');
+  assert.equal(output.match(/Dodać analizę 3\+1/g).length, 2);
+  assert.match(output, /Doprecyzuj opis.*Zwykły Strict.*Uruchom.*Anulowano/s);
+  assert.doesNotMatch(output, /Wybrano 3\+1/);
+  assert.ok(!existsSync(p.store));
+  assert.deepEqual(p.log(), []);
+});
+
+test('equivalent multilingual migrations use one risk and the same explicit file count', t => {
+  const p = project(t);
+  for (const text of ['міграція 5 файлів', 'migration 5 files', 'migracja 5 plików', 'migración 5 archivos',
+    'Migration 5 Dateien', 'migration 5 fichiers', '移行 5ファイル', '迁移5个文件', 'міграція migration 5 plików']) {
+    const quote = p.step(request(text));
+    assert.equal(quote.phase, 'analysis-decision', text);
+    assert.deepEqual(quote.offer.scope.risks, ['migration']);
+    assert.equal(quote.offer.scope.files, 5);
+  }
+});
+
+test('bundled Codex warning in a Quick launch follows the saved language', t => {
+  const p = project(t);
+  installCodex(p, { input_tokens: 2, output_tokens: 3 });
+  const plan = p.step({ ...request('Fix typo', { Quick: 'codex' }), language: 'pl' });
+  const report = JSON.parse(p.run(['prompt', '--json'], JSON.stringify(approve(plan))));
+  assert.equal(report.phase, 'quick');
+  assert.match(report.codexEstimate.warning, /wbudowany katalog/);
+  assert.equal(read(join(p.store, 'prompts/demo/ticket.json')).language, 'pl');
+  assert.equal(p.log().length, 1);
+});
+
+test('localized launch reports retain runnable commands and replace blocked provider prose', async t => {
+  const { launchReport } = await import('../scripts/factory-usd.mjs');
+  const p = project(t);
+  const dir = join(p.cwd, '.agents/factory/workflows');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'demo.json'), JSON.stringify({ triage: { language: 'pl' } }));
+  const report = { phase: 'planning-blocked', next: 'Inspect incomplete analysis', name: 'demo',
+    operator: { operatorAction: 'Sprawdź analizę' } };
+  assert.equal(launchReport(report, p.cwd).next, 'Sprawdź analizę');
+  const next = 'npx agent-orchestrator-kit factory resume demo';
+  assert.equal(launchReport({ ...report, next }, p.cwd).next, next);
 });

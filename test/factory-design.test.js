@@ -236,7 +236,7 @@ test('confirmed intake batches exports and resolves only used design data once t
   assert.notEqual(designDigest(change), snapshot);
   const stopped = continuePrompt('demo', p.options);
   assert.equal(stopped.phase, 'blocked');
-  assert.match(stopped.message, /Restore.*design-brief/);
+  assert.match(stopped.message, /Відновіть.*design-brief/);
   assert.throws(() => workflow(['start', 'demo'], p.options), /Restore.*design-brief/);
   assert.deepEqual(p.prompts(), ['Architect.prompt']);
   writeFileSync(join(assets, 'frame-1.png'), png);
@@ -252,7 +252,7 @@ test('confirmed intake batches exports and resolves only used design data once t
   }
   assert.match(read(join(p.cwd, 'Implementer.prompt')), /design-implementer.*Playwright/);
   assert.match(read(join(p.cwd, 'Implementer.prompt')), /\[Figma 1\] \[Figma 2\] \[Figma 1\]/);
-  assert.match(read(join(p.cwd, 'Reviewer.prompt')), /visual and code review/);
+  assert.match(read(join(p.cwd, 'Reviewer.prompt')), /Перевір код, візуальну відповідність/);
   assert.throws(() => p.step(approve(plan)), /вже існує/);
   assert.equal(calls.length, 9);
 });
@@ -272,16 +272,16 @@ test('required failures stop before dispatch, never expose secrets or lock out a
   assert.equal(p.calls.length, 0);
   p.configure();
   const fetch = p.options.fetch;
-  for (const [status, pattern] of [[403, /file_content:read/], [404, /не знайдено/], [429, /через 60/]]) {
+  for (const [status, pattern] of [[403, /file_content:read/], [404, /not found/], [429, /429.*60/]]) {
     p.options.fetch = () => new Response(token, { status, headers: { 'retry-after': '60' } });
     await blocked(pattern);
   }
   p.options.fetch = () => new Response('{"nodes":{"101:55":null}}');
-  await blocked(/фрейм/i);
+  await blocked(/frame/i);
   p.options.fetch = () => new Response('PRIVATE_BAD_JSON');
-  await blocked(/отримати/);
+  await blocked(/capture failed/);
   p.options.fetch = () => new Response('123', { headers: { 'content-length': '20000000' } });
-  await blocked(/завеликі/);
+  await blocked(/too large/);
   for (const url of [null, 'https://s3-alpha.figma.com.attacker.invalid/data', 'https://127.0.0.1/', 'file:///etc/passwd',
     'https://figma-alpha-api.s3.us-west-2.amazonaws.com@evil.invalid/', 'https://s3.us-west-2.amazonaws.com/another-bucket/x']) {
     const visited = [];
@@ -289,7 +289,7 @@ test('required failures stop before dispatch, never expose secrets or lock out a
       visited.push(address);
       return address.includes('/nodes?') ? reply(new URL(address)) : new Response(JSON.stringify({ images: { '101:55': url } }));
     };
-    await blocked(/адрес/);
+    await blocked(/address/);
     assert.equal(visited.length, 2);
   }
   p.options.fetch = fetch;
@@ -306,9 +306,13 @@ test('optional graphics and variable failures are explicit and unsafe SVG is nev
     if (url.pathname.endsWith('/images')) return new Response('{"images":{}}');
     return reply(url);
   };
-  const output = await p.step(approve(p.plan(desktop)));
+  const plan = p.plan('Erstelle eine Seite ' + desktop);
+  assert.match(plan.message, /Nach Freigabe/);
+  const output = await p.step(approve(plan));
   assert.equal(output.phase, 'review');
   assert.equal(output.design.warnings.length, 3);
+  assert.match(output.design.warnings.join(' '), /Variablen fehlen/);
+  assert.match(read(join(p.change, 'design-brief.md')), /## Constraints[\s\S]+Lokale Dateien/);
   assert.match(read(join(p.change, 'design-brief.md')), /file_variables:read/);
   assert.doesNotMatch(JSON.stringify(output), /PRIVATE/);
   assert.deepEqual(readdirSync(join(p.change, 'assets')).sort(), ['figma-nodes.json', 'frame-1.png', 'icon-1@2x.png']);
@@ -332,7 +336,7 @@ test('local screenshot is confined to the checkout and byte changes require fres
   const run = await p.step(approve(refresh));
   assert.equal(run.phase, 'review');
   assert.deepEqual(readFileSync(join(p.change, 'assets/reference.png')), edited);
-  assert.match(read(join(p.change, 'design-brief.md')), /inferred values/);
+  assert.match(read(join(p.change, 'design-brief.md')), /Оцініть кольори/);
   assert.deepEqual(p.calls, []);
 });
 
@@ -373,7 +377,7 @@ test('JSON and terminal ask for missing references, allow a source edit and hand
   const output = command(['Зверстай сторінку'], 'auto\n' + mobile + '\nsource\nproject\ncancel\n');
   assert.match(output, /node-id.*101:66.*Наявний стиль.*Скасовано/s);
   const retry = command([desktop], 'auto\nyes\nsource\nproject\ncancel\n');
-  assert.match(retry, /figma-setup.*retry.*Наявний стиль.*Запустити.*Скасовано/s);
+  assert.match(retry, /figma-setup.*retry.*Existing project UI.*Start.*Cancelled/s);
   assert.deepEqual(p.prompts(), []);
 });
 
@@ -437,4 +441,14 @@ test('project style works offline and never falls through to Figma even if the t
   assert.match(read(join(p.change, 'design-brief.md')), /Existing project UI/);
   assert.deepEqual(readdirSync(join(p.change, 'assets')), []);
   assert.deepEqual(p.calls, []);
+});
+
+test('translated visual requests ask for the reference and keep localized opt-outs', t => {
+  const p = project(t);
+  for (const description of ['Add a form', 'Ajoute un formulaire', 'Crea un formulario', 'Dodaj formularz', 'Dodaj przycisk', 'Crea una página', 'Erstelle eine Seite', 'Ajoute un bouton',
+    '画面を作成', '添加按钮']) assert.equal(p.plan(description).field, 'designSource', description);
+  for (const description of ['Create a new page without UI changes', 'Ajoute la validation du formulaire', 'Dodaj przycisk bez zmian w UI', 'Crea una página sin diseño', 'Ajoute un bouton sans design',
+    'Erstelle eine Seite ohne Design', '画面を作成 デザインなし', '添加按钮 无需设计']) {
+    assert.equal(p.plan(description).phase, 'preview', description);
+  }
 });

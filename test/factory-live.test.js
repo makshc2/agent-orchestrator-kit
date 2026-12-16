@@ -6,6 +6,7 @@ import {
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as live from '../scripts/factory-live.mjs';
+import { phasePlanFor } from '../scripts/factory-phase-models.mjs';
 import { AGENT_PHASES } from '../scripts/factory-status.mjs';
 
 const NOW = 1765790000000;
@@ -419,6 +420,31 @@ test('1.1(6) no private text reaches the journal, the lines or the data', t => {
   assert.match(text(shown), /executor: adapter/);
 });
 
+test('phase summaries survive absent journals and budgets without implying live proof or charging unused calls', () => {
+  const { roles, rows } = phasePlanFor({ tier: 'Standard', repairs: 1, tokens: 100,
+    executors: { Implementer: 'codex', Reviewer: 'codex' } }, { source: 'bundled' });
+  const states = ['charged', 'unknown', 'unused', 'unused'];
+  const codexEstimate = {
+    roles, estimatedMicros: null, source: 'bundled', byModel: {
+      'gpt-6.1-terra': { calls: 1, tokens: 7, estimatedMicros: 14 },
+      'gpt-6.2-sol': { calls: 1, tokens: null, estimatedMicros: null },
+    },
+    phases: rows.map((row, index) => ({ ...row, state: states[index], calls: index < 2 ? 1 : 0,
+      estimatedMicros: index === 0 ? 14 : null })),
+  };
+  for (const state of ['absent', 'unreadable']) {
+    const shown = view({ live: { state }, run: null, codexEstimate });
+    assert.deepEqual(shown.data, { state, codexEstimate });
+    assert.match(text(shown), /Codex implementation \(Implementer\).*gpt-6\.1-terra.*reasoning: medium.*forecast per call: \$0\.000091.*charged \$0\.000014/);
+    assert.match(text(shown), /Codex review .*gpt-6\.2-sol.*reasoning: high.*incurred estimate: unknown/);
+    assert.match(text(shown), /Codex fix .*calls: 0\/1.*incurred estimate: unused/);
+    assert.doesNotMatch(text(shown), /unused \$|unknown \$|running/);
+    for (const row of rows) assert.ok(text(shown).includes(row.reason));
+  }
+  const untrusted = view({ run: { ...RUN, codexEstimate: { phases: [{ model: 'PRIVATE' }] } } });
+  assert.doesNotMatch(JSON.stringify(untrusted), /PRIVATE/);
+});
+
 test('1.1(7) reading and viewing never write', t => {
   const cwd = project(t);
   const writer = live.openJournal(cwd, 'demo', 'run-1');
@@ -483,4 +509,15 @@ test('dir-mode tightens an existing events directory without changing a symlink 
   live.openJournal(linked, 'demo', 'run-2').start({ repairs: 0 }, 'adapter');
   assert.equal(statSync(target).mode & 0o777, 0o755);
   assert.deepEqual(tree(target), before);
+});
+
+test('task language changes live prose and leaves event and budget data unchanged', () => {
+  for (const call of ['alive', 'unknown']) {
+    const options = { call, taskBudget: { state: 'unavailable' } };
+    const pl = view({ ...options, language: 'pl' });
+    assert.deepEqual(pl.data, view(options).data);
+    assert.match(text(pl), /Na żywo demo: Implementer .*wykonawca: codex/);
+    assert.match(text(pl), /budżet zadania niedostępny/);
+    assert.doesNotMatch(text(pl), /no live proof|awaiting data|budget tokens/);
+  }
 });

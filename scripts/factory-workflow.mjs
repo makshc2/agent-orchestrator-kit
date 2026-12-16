@@ -1,4 +1,6 @@
-import { checkDesign, designDigest, factory, readPlan, runKit } from './factory.mjs';
+import { detectLanguage, validateLanguage, workflowLanguage } from './factory-language.mjs';
+import { validateQuickCall } from './factory-phase-models.mjs';
+import { checkDesign, currentPlan, designDigest, factory, matchesEvidence, readPlan, readReport, runKit } from './factory.mjs';
 import { collectCheckFailures, withLearning, printLearning } from '../bin/factory-learning.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -13,6 +15,7 @@ import {
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const positive = value => Number.isSafeInteger(value) && value > 0;
+const nextAttempt = count => Number.isSafeInteger(count) && count >= 0 ? count + 1 : null;
 const load = path => JSON.parse(readFileSync(path, 'utf8'));
 
 function assess(input, prior, cwd, name) {
@@ -46,10 +49,13 @@ function assess(input, prior, cwd, name) {
     if (tier === 'Quick') throw Error('Task budget requires Standard or Strict');
     taskBudget = createBudget(cwd, name, tier, input.taskBudget, input.budget ?? null);
   }
-  return { identity, highRisk, budget: taskBudget?.calculation.limits.verify ?? budget, taskBudget, chosen, assessment, tier };
+  const language = prior ? workflowLanguage(prior, cwd)
+    : input.language === undefined ? detectLanguage(description, cwd) : validateLanguage(input.language);
+  if (input.language !== undefined && input.language !== language) throw Error('Cannot change task language');
+  return { identity, language, highRisk, budget: taskBudget?.calculation.limits.verify ?? budget, taskBudget, chosen, assessment, tier };
 }
 
-function intake({ identity, highRisk, budget, taskBudget, chosen, assessment, tier }, prior) {
+function intake({ identity, language, highRisk, budget, taskBudget, chosen, assessment, tier }, prior) {
   if (prior && tiers.indexOf(tier) <= tiers.indexOf(prior.tier)) {
     if (prior.triage) {
       const next = {
@@ -57,8 +63,8 @@ function intake({ identity, highRisk, budget, taskBudget, chosen, assessment, ti
         source: chosen === undefined ? prior.triage.source : 'operator',
         reasons: assessment.reasons, signals: assessment.signals, unknown: assessment.unknown,
       };
-      const { revision, ...old } = prior.triage;
-      if (JSON.stringify(old) !== JSON.stringify(next)) prior.triage = { ...next, revision: revision + 1 };
+      const { revision, language: savedLanguage, ...old } = prior.triage;
+      if (JSON.stringify(old) !== JSON.stringify(next)) prior.triage = { ...next, ...(savedLanguage && { language }), revision: revision + 1 };
     }
     return prior;
   }
@@ -69,6 +75,7 @@ function intake({ identity, highRisk, budget, taskBudget, chosen, assessment, ti
     identity, budget, tier, reason, attempts: prior?.attempts ?? 0,
     ...(taskBudget && { taskBudget }),
     triage: {
+      ...(!prior || prior.triage?.language ? { language } : {}),
       recommended: assessment.recommended, effective: tier, source: chosen === undefined ? 'recommended' : 'operator',
       reasons: assessment.reasons, signals: assessment.signals, unknown: assessment.unknown,
       revision: (prior?.triage?.revision ?? 0) + 1,
@@ -82,6 +89,16 @@ function save(file, state) {
   renameSync(tmp, file);
 }
 
+function checkQuickCheckpoint(state) {
+  const { prompt, quickCall } = state;
+  // Legacy Quick prompts store limits directly. Nested limits require a schedule
+  // even if all phase fields have been removed from the prompt and reservation.
+  if (!Object.hasOwn(prompt ?? {}, 'limits') && !Object.hasOwn(prompt ?? {}, 'phasePlan')
+      && !Object.hasOwn(quickCall ?? {}, 'phaseDigest') && !Object.hasOwn(quickCall ?? {}, 'phaseCalls')) return;
+  analysisConsent(state, normalizeLimits(prompt?.limits));
+  if (quickCall) validateQuickCall(state);
+}
+
 // Called under the Factory run lock. An interrupted Quick session must not be dispatched again.
 export function recordQuickCall(file, call) {
   const state = load(file);
@@ -89,14 +106,15 @@ export function recordQuickCall(file, call) {
       || (call.phase === 'pending' ? state.quickCall !== undefined : state.quickCall?.phase !== 'pending')) {
     throw Error('Invalid Quick session');
   }
+  if (state.quickCall) checkQuickCheckpoint(state);
   state.quickCall = call;
+  checkQuickCheckpoint(state);
   save(file, state);
 }
 
-function currentChecks(cwd, name) {
+function currentReport(cwd, name) {
   const result = runKit(cwd, 'hooks', 'report', '--change', name, '--json');
-  if (result.status !== 0) return [];
-  return JSON.parse(result.stdout).checks;
+  return readReport(result);
 }
 
 function taskStatus(cwd, name) {
@@ -135,7 +153,7 @@ function reservedFailure(cwd, name, file, factoryFile, state, result) {
 }
 
 function checkSynthesis(state, agents, reviewed) {
-  if (!state.prompt?.analysisDecision) return;
+  if (state.prompt?.analysisDecision?.answer !== 'yes') return;
   if (!agents) throw Error('Missing analysis checkpoint');
   // During a token increase the conductor rechecks the approved plan before
   // replacing the durable budget checkpoint with its resumed code phase.
@@ -152,7 +170,7 @@ function checkSynthesis(state, agents, reviewed) {
 }
 
 export function workflow([action, name, ...args], {
-  cwd = root, execute = (args, onFailure) => factory(args, cwd, undefined, onFailure), report = id => currentChecks(cwd, id),
+  cwd = root, execute = (args, onFailure) => factory(args, cwd, undefined, onFailure), report = id => currentReport(cwd, id),
   prepareStore, commandPrefix = '', prompt, design,
 } = {}) {
   if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name ?? '') || name.length > 100 || name === 'archive') throw Error('Invalid name');
@@ -179,6 +197,7 @@ export function workflow([action, name, ...args], {
   }
   const state = action === 'intake' ? intake(found, prior) : prior;
   if (!state) throw Error('Run intake first');
+  if (prior?.tier === 'Quick') checkQuickCheckpoint(prior);
   guardLive(cwd, name, shown);
   // Reject a damaged budget before even closing a stale call or lifting a hold.
   const agents = checkedAgents(cwd, name, prior);
@@ -217,8 +236,15 @@ export function workflow([action, name, ...args], {
     return learning ? withLearning(cwd, result, recordingFailed) : result;
   }
 
-  function fresh() {
-    const checks = report(name);
+  function fresh(record, expected) {
+    if (!positive(state.attempts) || !positive(expected) || record.attempts !== expected || record.passed !== true || record.planDrift !== false
+        || !positive(record.startedAt) || !matchesEvidence(name, record.evidence, report(name))) return false;
+    return currentPlan(join(cwd, 'openspec/changes', name), record.digest)
+      && existsSync(factoryFile) && isDeepStrictEqual(load(factoryFile), record);
+  }
+
+  function quickPass() {
+    const checks = report(name)?.checks;
     return Array.isArray(checks) && checks.some(c => c?.scope === 'full')
       && checks.every(c => c?.status === 'PASS');
   }
@@ -239,14 +265,16 @@ export function workflow([action, name, ...args], {
         if (!digest) throw Error('Missing captured design');
         state.design = { source: design.source, assets: design.assets, warnings: design.warnings.length, digest };
       }
-      if (Object.hasOwn(prompt, 'analysisDecision')) analysisConsent(state, normalizeLimits(prompt.limits));
+      if (Object.hasOwn(prompt, 'limits') || Object.hasOwn(prompt, 'phasePlan') || Object.hasOwn(prompt, 'analysisDecision')) {
+        analysisConsent(state, normalizeLimits(prompt.limits));
+      }
     }
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     return quick ? finish('quick', '/opsx:quick ' + name) : finish('proposal', '/opsx:propose ' + name);
   }
   if (quick) {
     if (action === 'start' || action === 'verify') throw Error('Quick owns start and verification');
-    if (taskStatus(cwd, name) === 'done' && fresh()) return completion();
+    if (taskStatus(cwd, name) === 'done' && quickPass()) return completion();
     if (state.quickCall) return finish('quick', 'Inspect Quick evidence without replay: ' + shown + 'report ' + name);
     return finish('quick', '/opsx:quick ' + name);
   }
@@ -265,7 +293,7 @@ export function workflow([action, name, ...args], {
   }
   if (!state.run) {
     if (action === 'verify') throw Error('Reviewed start required');
-    if (state.prompt?.analysisDecision) return finish('proposal', shown + 'status ' + name);
+    if (state.prompt?.analysisDecision?.answer === 'yes') return finish('proposal', shown + 'status ' + name);
     return finish('proposal', '/opsx:propose ' + name);
   }
   const record = existsSync(factoryFile) ? load(factoryFile) : null;
@@ -273,8 +301,11 @@ export function workflow([action, name, ...args], {
 
   // A reservation belongs only to the very next invocation on this run.
   const interrupted = state.reservation !== undefined;
-  const expected = interrupted ? state.reservation + 1 : state.success;
-  if (expected !== undefined && record.attempts === expected && record.passed === true && fresh()) {
+  const expected = interrupted ? nextAttempt(state.reservation) : state.success;
+  if (positive(expected) && record.attempts === expected && record.passed === true && taskStatus(cwd, name) === 'missing') {
+    return finish('inspect', 'Inspect missing tasks', true, 'tasks-missing');
+  }
+  if (fresh(record, expected)) {
     state.success = expected;
     delete state.reservation;
     return completion();
@@ -311,9 +342,9 @@ export function workflow([action, name, ...args], {
     const reserved = learning && Number.isSafeInteger(state.reservation) && state.reservation >= 0;
     const result = execute(['verify', name], reserved ? proof => { failure = proof; } : undefined);
     if (failure && !reservedFailure(cwd, name, file, factoryFile, state, result)) failure = null;
-    const expectedAttempt = state.reservation + 1;
+    const expectedAttempt = nextAttempt(state.reservation);
     delete state.reservation;
-    if (!sameRun(state, result) || result.attempts !== expectedAttempt || !result.passed || !fresh()) {
+    if (!sameRun(state, result) || !fresh(result, expectedAttempt)) {
       return finish('failed', 'Inspect factory evidence and ' + commandPrefix + 'resume ' + name, true);
     }
     state.success = result.attempts;

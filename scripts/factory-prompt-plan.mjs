@@ -1,12 +1,14 @@
+import { detectLanguage, validateLanguage } from './factory-language.mjs';
+import { promptText } from './factory-messages.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { readVerifierConfig } from '../bin/hooks/workflow/evidence.js';
 import { closed } from '../bin/project-knowledge.js';
 import { estimateClaudeCostUsd } from '../bin/claude-cost-estimate.js';
 import { estimateCursorCostUsd } from '../bin/cursor-cost-estimate.js';
-import { codexCostMicros, codexPricingFor } from '../bin/openai-cost-estimate.js';
+import { phasePlanFor, PhaseUnavailable, readCatalog } from './factory-phase-models.mjs';
 import { readCodexModel } from '../bin/session-client.js';
-import { triage, tiers } from './factory-triage.mjs';
+import { inferredRisks, triage, tiers } from './factory-triage.mjs';
 import { cleanDesignInput, designFor, designReason, designTaskText } from './factory-design.mjs';
 import { installedProviders, supportsAnalysis } from './factory-providers.mjs';
 import { AGENT_ROLES, validName } from './factory-status.mjs';
@@ -17,10 +19,11 @@ const cost = { claude: estimateClaudeCostUsd, cursor: estimateCursorCostUsd };
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const integer = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max;
 const fields = ['mode', 'designSource', 'files', 'risk', 'tier', 'ceilingUsd', 'repairs', 'verify', 'Quick', ...AGENT_ROLES];
-const riskLabels = {
-  security: 'безпека або доступ', migration: 'міграція', 'data-loss': 'втрата даних',
-  'breaking-change': 'несумісна зміна', release: 'випуск',
-};
+
+export function promptAmount(value, t) {
+  try { return usdMicros(value); }
+  catch { throw Error(t.amount); }
+}
 
 function mentionedPaths(cwd, description) {
   const mentions = description.match(/(?:[\p{L}\d_.-]+\/)*[\p{L}\d_-]+\.(?:[cm]?[jt]sx?|vue|svelte|css|scss|html|json|md|py|rb|go|rs|java|php|ya?ml|sql|toml|txt)\b/giu) ?? [];
@@ -38,20 +41,14 @@ function mentionedPaths(cwd, description) {
   return [...paths];
 }
 
-function infer(description, verifier, answers, cwd) {
+function infer(description, verifier, answers, cwd, language) {
   const paths = mentionedPaths(cwd, description);
-  const risks = [
-    [/security|credentials?|password|secrets?|\bauth\b|authenticat|authoriz|безпек|парол|секрет|авторизац|автентифікац/iu, 'security'],
-    [/migrat|міграц/iu, 'migration'],
-    [/data.loss|delete (?:all |user )?data|втрат[аи] даних|видал\S* дан/iu, 'data-loss'],
-    [/breaking.change|зворотн\S* сумісніст/iu, 'breaking-change'],
-    [/publish|release|реліз|публікац/iu, 'release'],
-  ].filter(([pattern]) => pattern.test(description)).map(([, risk]) => risk);
-  const broad = /refactor|across|project.wide|frontend.*backend|backend.*frontend|рефактор|усіх модул|всьому проєкт|фронтенд.*бекенд|бекенд.*фронтенд/iu.test(description);
-  const small = !broad && (paths.length > 0 || /typo|readme|spelling|label|описку|одрук|друкарськ|текст кнопки|колір кнопки/iu.test(description));
-  const explicit = description.match(/(?:^|\s)(\d+)\s*(?:files?\b|файл)/iu);
+  const risks = inferredRisks(description);
+  const broad = /refactor|across|project.wide|frontend.*backend|backend.*frontend|рефактор|усіх модул|всьому проєкт|фронтенд.*бекенд|бекенд.*фронтенд|całym projekcie|refaktor|todo el proyecto|gesamten projekt|tout le projet|リファクタ|全体|重构|整个项目/iu.test(description);
+  const small = !broad && (paths.length > 0 || /typo|readme|spelling|label|описку|одрук|друкарськ|текст кнопки|колір кнопки|literów|errata|error tipográfico|tippfehler|faute de frappe|coquille|誤字|错别字/iu.test(description));
+  const explicit = description.match(/(?<!\d)(\d+)\s*(?:files?\b|файл|plik(?:ach|ów|i|u)?(?!\p{L})|archivos?\b|datei(?:en)?\b|fichiers?\b|(?:つの|個の)?ファイル|[个個]?文件)/iu);
   const files = answers.files ?? Math.max(paths.length, explicit ? Number(explicit[1]) : broad ? 8 : small ? 1 : 4);
-  if (!integer(files, Math.max(paths.length, 1), 10000)) throw Error('Перевірте кількість файлів та згадані шляхи.');
+  if (!integer(files, Math.max(paths.length, 1), 10000)) throw Error(promptText(language).badFiles);
   const local = !broad && files <= 3 && (small || explicit !== null || answers.files !== undefined);
   return {
     description, files, quick: local, local, knownCheck: Boolean(verifier.ok && verifier.baseCommand),
@@ -59,81 +56,81 @@ function infer(description, verifier, answers, cwd) {
   };
 }
 
-function forecast(executors, tokens, repairs, files, codexPricing) {
-  // Forecast without cache discounts. Codex uses the same rates as the ledger.
+export function forecast(executors, tokens, repairs, files, phasePlan, enhanced = false) {
   const shares = { Quick: 100, Architect: 25, Implementer: 55, Reviewer: 20 };
   const breakdown = {};
   const codexTokens = { input: 0, output: 0 };
-  let architectUsage;
+  let cents = 0;
   for (const [role, provider] of Object.entries(executors)) {
-    const extraPercent = ['Implementer', 'Reviewer'].includes(role) ? 25 * repairs : 0;
-    const volume = Math.ceil(tokens * shares[role] * (100 + extraPercent) / 10000);
-    const outputTokens = Math.ceil(volume * 15 / 100);
-    const usage = { tokens: volume, inputTokens: volume - outputTokens, outputTokens };
-    if (role === 'Architect') architectUsage = usage;
+    let amount;
     if (provider === 'codex') {
-      codexTokens.input += usage.inputTokens;
-      codexTokens.output += usage.outputTokens;
+      let micros = 0;
+      for (const row of phasePlan.rows.filter(row => row.role === role)) {
+        codexTokens.input += row.inputTokens * row.occurrences;
+        codexTokens.output += row.outputTokens * row.occurrences;
+        micros += row.forecastMicros * row.occurrences;
+      }
+      if (!Number.isSafeInteger(micros)) return null;
+      amount = Math.ceil(micros / 10000);
+    } else {
+      // Other providers still quote a single rounded role line per planning call.
+      const extraPercent = ['Implementer', 'Reviewer'].includes(role) ? 25 * repairs : 0;
+      const volume = Math.ceil(tokens * shares[role] * (100 + extraPercent) / 10000);
+      const outputTokens = Math.ceil(volume * 15 / 100);
+      const usage = { tokens: volume, inputTokens: volume - outputTokens, outputTokens };
+      amount = Math.ceil(Math.round(cost[provider](usage) * 1e6) / 10000);
+      if (enhanced && role === 'Architect') amount *= 4;
     }
-    const micros = provider === 'codex' ? codexCostMicros(usage, codexPricing) : Math.round(cost[provider](usage) * 1e6);
-    if (!Number.isSafeInteger(micros) || micros <= 0) return { baseline: null };
-    breakdown[role] = Math.ceil(micros / 10000) / 100;
+    cents += amount;
+    if (!(amount > 0) || !Number.isSafeInteger(cents * 10000)) return null;
+    breakdown[role] = amount / 100;
   }
-  const total = Object.values(breakdown).reduce((sum, usd) => sum + Math.round(usd * 100), 0);
   const providers = Object.values(executors);
   const basis = providers.every(p => p === 'codex') ? 'model-rates' : providers.includes('codex') ? 'mixed-rates' : 'fallback-rates';
-  const baseline = { usd: total / 100, breakdown, files, basis, tokens, ...(codexPricing && { codexTokens }) };
-  return { baseline, architectUsage };
+  return { usd: cents / 100, breakdown, files, basis, tokens: tokens + (enhanced ? 3 * Math.ceil(tokens / 4) : 0),
+    ...(phasePlan && { codexTokens }) };
 }
 
-function scopeReasons(scope, assessment) {
+function scopeReasons(scope, assessment, t) {
   const sensitive = (assessment.reasons ?? []).filter(r => r.code.startsWith('sensitive-path:'));
   return [
-    ...(scope.files ? ['Очікувана кількість файлів — ' + scope.files + (scope.paths ? ' (' + scope.paths.join(', ') + ')' : '') + '.'] : []),
-    ...(scope.highRisk ? ['Високий ризик' + (scope.risks?.length ? ' (' + scope.risks.map(r => riskLabels[r]).join(', ') + ')' : '') + ' вимагає Strict.'] : []),
+    ...(scope.files ? [t.fileCount + ' — ' + scope.files + (scope.paths ? ' (' + scope.paths.join(', ') + ')' : '') + '.'] : []),
+    ...(scope.highRisk ? [t.highRisk + (scope.risks?.length ? ' (' + scope.risks.map(r => t[r]).join(', ') + ')' : '') + ' ' + t.requires] : []),
     ...(assessment.reasons?.some(r => r.code === 'wide-sensitive-scope')
-      ? ['Широка зміна зачіпає чутливі шляхи й вимагає Strict.'] : []),
-    ...sensitive.map(r => 'Чутливий шлях ' + r.code.split(':')[1] + '.'),
+      ? [t.wide + ' ' + t.requires] : []),
+    ...sensitive.map(r => t.sensitive + ' ' + r.code.split(':')[1] + '.'),
   ];
 }
 
-export function quoteAnalysis({ cwd, name, ticket, assessment, settings, baseline, architectUsage, binaries, verifier, limits, codexPricing }) {
+export function quoteAnalysis({ cwd, name, ticket, assessment, settings, baseline, combined, binaries, verifier, limits, ordinary, enhancedPlan }) {
   if (assessment.recommended !== 'Strict' || ticket.tier !== 'Strict') return null;
   const { executors } = settings;
+  const t = promptText(ticket.language ?? detectLanguage(ticket.description, cwd));
   const readOnly = supportsAnalysis({ provider: executors.Architect });
-  if (!readOnly) return { reason: '3+1 недоступний. Вибраний Architect не підтримує режим лише для читання. Залишається звичайний Strict.' };
+  if (!readOnly) return { reason: [t.noAnalysis, t.readonly, t.ordinary].join(' ') };
 
-  // Synthesis takes the original Architect call. Each extra session uses its already rounded price.
-  const architect = Math.round(baseline?.breakdown?.Architect * 100);
-  const extra = 3 * architect;
-  const total = Math.round(baseline?.usd * 100) + extra;
-  if (!architectUsage || !(architect > 0) || !Number.isSafeInteger(total * 10000)) {
-    return { reason: '3+1 недоступний. Не вдалося оцінити додаткові виклики. Залишається звичайний Strict.' };
+  if (!baseline || !combined) {
+    return { reason: [t.noAnalysis, t.extraError, t.ordinary].join(' ') };
   }
-  const combined = {
-    ...baseline, usd: total / 100, tokens: baseline.tokens + 3 * architectUsage.tokens,
-    breakdown: { ...baseline.breakdown, Architect: (architect + extra) / 100 },
-  };
+  const extra = Math.round(combined.usd * 100) - Math.round(baseline.usd * 100);
   const rates = {};
   for (const provider of new Set(Object.values(executors))) {
-    rates[provider] = provider === 'codex' ? codexPricing.usdPerMillion : {
+    if (provider !== 'codex') rates[provider] = {
       input: cost[provider]({ inputTokens: 1e6 }), output: cost[provider]({ outputTokens: 1e6 }),
     };
   }
   const offer = {
     name, description: settings.description ?? ticket.description,
     scope: { files: ticket.files, ...(ticket.paths && { paths: ticket.paths }), highRisk: ticket.highRisk, risks: ticket.risks },
-    reasons: [...scopeReasons(ticket, assessment), ...(ticket.design ? designReason(ticket.design) : [])],
+    reasons: [...scopeReasons(ticket, assessment, t), ...(ticket.design ? designReason(ticket.design, ticket.language) : [])],
     baselineUsd: baseline.usd, extraUsd: extra / 100, combinedUsd: combined.usd,
     ceilingUsd: settings.ceilingUsd, basis: baseline.basis, rates, executors,
   };
-  if (codexPricing) {
-    const multiplier = executors.Architect === 'codex' ? 3 : 0;
-    const increment = { input: multiplier * architectUsage.inputTokens, output: multiplier * architectUsage.outputTokens };
+  if (ordinary) {
     const { input, output } = baseline.codexTokens;
-    combined.codexTokens = { input: input + increment.input, output: output + increment.output };
-    offer.codexPricing = codexPricing;
-    offer.codexTokens = { baseline: baseline.codexTokens, extra: increment, combined: combined.codexTokens };
+    offer.phasePlans = { ordinary, enhanced: enhancedPlan };
+    offer.codexTokens = { baseline: baseline.codexTokens, combined: combined.codexTokens,
+      extra: { input: combined.codexTokens.input - input, output: combined.codexTokens.output - output } };
   }
   offer.offerDigest = digest(['factory-analysis-offer-v1', cwd, name, ticket, settings, assessment,
     baseline, combined, offer, binaries, readOnly, verifier, limits]);
@@ -143,104 +140,101 @@ export function quoteAnalysis({ cwd, name, ticket, assessment, settings, baselin
 const question = (request, field, message, choices, suggested) =>
   ({ phase: 'question', request, field, message, choices, suggested });
 
-function decisionOf(value) {
+function decisionOf(value, t) {
   if (value == null || (typeof value === 'string' && !value.trim())) return null;
   if (closed(value, ['offerDigest', 'answer']) && typeof value.offerDigest === 'string'
       && /^[a-f0-9]{64}$/.test(value.offerDigest) && typeof value.answer === 'string') {
     if (!value.answer.trim()) return null;
     if (['yes', 'no'].includes(value.answer)) return { offerDigest: value.offerDigest, answer: value.answer };
   }
-  throw Error('Некоректне рішення 3+1. Потрібні offerDigest і відповідь yes або no.');
+  throw Error(t.bad + ' 3+1 · offerDigest · yes/no');
 }
 
-function quoteMessage(offer) {
-  const { name, description, executors, baselineUsd, extraUsd, combinedUsd, ceilingUsd, codexPricing, codexTokens } = offer;
-  const money = usd => dollars(usdMicros(usd));
+function quoteMessage(offer, t) {
+  const { name, description, executors, baselineUsd, extraUsd, combinedUsd, ceilingUsd, phasePlans, codexTokens } = offer;
+  const money = usd => dollars(Math.round(usd * 1e6));
   return [
-    'Задача ' + name + ' — ' + description,
+    t.task + ' ' + name + ' — ' + description,
     ...offer.reasons,
-    'Strict · Architect → ' + executors.Architect + '. Три незалежні сесії одночасно аналізують задачу в режимі лише для читання.',
-    'Четверта сесія порівнює рішення й пише один план OpenSpec замість звичайного виклику Architect.',
-    'Орієнтовно за звичайний Strict ' + money(baselineUsd) + ', за три додаткові виклики ' + money(extraUsd)
-      + ', разом ' + money(combinedUsd) + '. Стеля ' + money(ceilingUsd) + '.',
-    ...Object.entries(offer.rates).filter(([provider]) => provider !== 'codex').map(([provider, rates]) =>
-      'Довідкові ставки ' + provider + ' за 1 млн токенів — вхід $' + rates.input + ', вихід $' + rates.output + '.'),
-    ...(codexPricing ? [codexDescription(codexPricing, codexTokens.baseline),
-      'Додатково для Codex ' + codexTokens.extra.input + ' вхідних і ' + codexTokens.extra.output
-        + ' вихідних токенів. Разом ' + codexTokens.combined.input + ' вхідних і ' + codexTokens.combined.output
-        + ' вихідних. Оцінка Codex входить до стелі.'] : []),
-    'Додати аналіз 3+1 для цієї задачі? (так/ні, yes/no, уточнити опис — scope, скасувати — cancel)',
+    'Strict · Architect → ' + executors.Architect + '. ' + t.analysis,
+    t.estimate + ' · ' + t.base + ' ' + money(baselineUsd) + ', ' + t.extra + ' ' + money(extraUsd)
+      + ', ' + t.total + ' ' + money(combinedUsd) + '. ' + t.ceiling + ' ' + money(ceilingUsd) + '.',
+    ...Object.entries(offer.rates).map(([provider, rates]) =>
+      t.rates + ' · ' + provider + ' — ' + t.input + ' $' + rates.input + ', ' + t.output + ' $' + rates.output + '.'),
+    ...(phasePlans ? [t.base, codexDescription(phasePlans.ordinary, codexTokens.baseline, t),
+      'Strict 3+1', codexDescription(phasePlans.enhanced, codexTokens.combined, t),
+      'Codex · ' + t.extra + ' ' + tokenSummary(codexTokens.extra, t) + '. ' + t.total + ' ' + tokenSummary(codexTokens.combined, t)] : []),
+    t.add + ' (' + t.yes + '/' + t.no + ', yes/no, ' + t.scope + ' — scope, ' + t.cancel + ' — cancel)',
   ].join('\n');
 }
 
 export function planPrompt(input, cwd) {
   const { description, name = 'task-' + randomUUID().slice(0, 12).replace('-', ''), answers = {} } = input ?? {};
+  const language = input?.language === undefined
+    ? detectLanguage(typeof description === 'string' ? description : '', cwd) : input.language;
+  try { validateLanguage(language); }
+  catch {
+    const fallback = detectLanguage(typeof description === 'string' ? description : '', cwd);
+    throw Error(promptText(fallback).bad + ' · language');
+  }
+  const t = promptText(language);
   if (typeof description !== 'string' || !description.trim() || description.length > 16000
       || !validName(name) || !answers || typeof answers !== 'object' || Array.isArray(answers)
       || Object.keys(answers).some(key => !fields.includes(key))
-      || Object.keys(input).some(key => !['description', 'name', 'answers', 'analysisDecision', 'confirm'].includes(key))) {
-    throw Error('Некоректний опис задачі або параметри Factory.');
+      || Object.keys(input).some(key => !['language', 'description', 'name', 'answers', 'analysisDecision', 'confirm'].includes(key))) {
+    throw Error(t.bad);
   }
-  const request = { name, description: cleanDesignInput(description), answers: { ...answers } };
-  if (answers.designSource !== undefined) request.answers.designSource = cleanDesignInput(answers.designSource);
-  const decision = decisionOf(input.analysisDecision);
+  const request = { name, language, description: cleanDesignInput(description, language), answers: { ...answers } };
+  if (answers.designSource !== undefined) request.answers.designSource = cleanDesignInput(answers.designSource, language);
+  const decision = decisionOf(input.analysisDecision, t);
   const ask = (...args) => question(request, ...args);
-  if (!Object.hasOwn(answers, 'mode')) return ask('mode', 'Налаштувати все автоматично чи пройти крок за кроком?', ['auto', 'guided']);
-  if (!['auto', 'guided'].includes(answers.mode)) throw Error('Виберіть auto або guided.');
+  if (!Object.hasOwn(answers, 'mode')) return ask('mode', t.mode, ['auto', 'guided']);
+  if (!['auto', 'guided'].includes(answers.mode)) throw Error(t.badChoice);
   const guided = answers.mode === 'guided';
-  const design = designFor(request.description, request.answers.designSource, cwd);
+  const design = designFor(request.description, request.answers.designSource, cwd, language);
   if (design?.question) return ask('designSource', design.question, null);
   const verifier = readVerifierConfig(cwd);
-  const scope = infer(designTaskText(request.description, design), verifier, answers, cwd);
+  const scope = infer(designTaskText(request.description, design), verifier, answers, cwd, language);
   if (design) scope.quick = false;
-  if (guided && answers.files === undefined) return ask('files', 'Скільки файлів орієнтовно зміниться?', null, scope.files);
+  if (guided && answers.files === undefined) return ask('files', t.files, null, scope.files);
   if (guided && !scope.highRisk && answers.risk === undefined) {
-    return ask('risk', 'Є ризик для безпеки, даних або сумісності?', ['normal', 'high'], 'normal');
+    return ask('risk', t.risk, ['normal', 'high'], 'normal');
   }
-  if (answers.risk !== undefined && !['normal', 'high'].includes(answers.risk)) throw Error('Невідомий рівень ризику.');
+  if (answers.risk !== undefined && !['normal', 'high'].includes(answers.risk)) throw Error(t.badChoice);
   const assessment = triage(scope);
   const allowed = tiers.slice(tiers.indexOf(assessment.recommended));
   if (guided && allowed.length > 1 && answers.tier === undefined) {
-    return ask('tier', 'Який рівень перевірок обрати?', allowed, allowed[0]);
+    return ask('tier', t.tier, allowed, allowed[0]);
   }
   const tier = answers.tier ?? allowed[0];
-  if (!allowed.includes(tier)) throw Error('Мінімально допустимий рівень для цієї задачі — ' + allowed[0] + '.');
+  if (!allowed.includes(tier)) throw Error(t.minimum + ' ' + allowed[0] + '.');
   const quick = tier === 'Quick';
   const available = installedProviders();
   const detected = available.codex && readCodexModel();
   const choices = detected?.source === 'session'
     ? ['codex', ...Object.keys(available).filter(provider => provider !== 'codex')]
     : Object.keys(available);
-  if (!choices.length) return { phase: 'unavailable', request, message: 'Не знайдено claude, codex або cursor-agent у PATH. Перевірте встановлення та доступ.' };
+  if (!choices.length) return { phase: 'unavailable', request, message: t.unavailable + ' · PATH (claude, codex, cursor-agent)' };
   const executors = {};
   for (const role of quick ? ['Quick'] : AGENT_ROLES) {
     if (guided && choices.length > 1 && answers[role] === undefined) {
-      return ask(role, 'Хто виконує роль ' + role + '?', choices, choices[0]);
+      return ask(role, t.role + ' ' + role + '?', choices, choices[0]);
     }
     const provider = answers[role] ?? choices[0];
-    if (!choices.includes(provider)) throw Error('Вибраний виконавець недоступний.');
+    if (!choices.includes(provider)) throw Error(t.unavailable);
     executors[role] = provider;
   }
   const usesCodex = Object.values(executors).includes('codex');
-  const codexPricing = usesCodex && codexPricingFor(detected);
-  if (usesCodex && !codexPricing) {
-    const model = /^(?:gpt-|o\d)[a-z0-9._-]{0,76}$/i.test(detected?.model ?? '') ? ' ' + detected.model : '';
-    const message = detected
-      ? 'Немає перевірених тарифів для моделі Codex' + model + '. Виберіть іншу модель у Codex або іншого виконавця.'
-      : 'Не вдалося визначити модель Codex. Запустіть Factory з активної сесії Codex або вкажіть model у файлі config.toml вашого профілю Codex.';
-    return { phase: 'unavailable', request, message };
-  }
-
   const strict = tier === 'Strict';
   const repairs = quick ? 0 : answers.repairs ?? (strict ? 2 : 1);
   const verify = quick ? 1 : answers.verify ?? (strict ? 3 : 2);
-  if (!integer(repairs, 0, 10) || !integer(verify, 1, 10)) throw Error('Допустимо 0–10 виправлень і 1–10 перевірок.');
-  if (guided && !quick && answers.repairs === undefined) return ask('repairs', 'Скільки виправлень після рев’ю дозволити?', null, repairs);
-  if (guided && !quick && answers.verify === undefined) return ask('verify', 'Скільки спроб перевірки дозволити?', null, verify);
+  if (!integer(repairs, 0, 10) || !integer(verify, 1, 10)) throw Error(t.limits + ' · 0–10 / 1–10');
+  if (guided && !quick && answers.repairs === undefined) return ask('repairs', t.repairs, null, repairs);
+  if (guided && !quick && answers.verify === undefined) return ask('verify', t.verify, null, verify);
   const defaultCap = ceiling();
-  if (guided && answers.ceilingUsd === undefined) return ask('ceilingUsd', 'Яка стеля в доларах для цієї задачі?', null, defaultCap / 1e6);
-  const cap = answers.ceilingUsd === undefined ? defaultCap : usdMicros(answers.ceilingUsd);
-  const ticket = { ...scope, tier, budget: verify, ...(design && { design }) };
+  if (guided && answers.ceilingUsd === undefined) return ask('ceilingUsd', t.cap, null, defaultCap / 1e6);
+  const cap = answers.ceilingUsd === undefined ? defaultCap : promptAmount(answers.ceilingUsd, t);
+  const ticket = { ...scope, language, tier, budget: verify, ...(design && { design }) };
   let tokens = 25000 * scope.files;
   let samples = 0;
   let taskLimits;
@@ -260,70 +254,113 @@ export function planPrompt(input, cwd) {
   const words = request.description.toLowerCase().match(/[\p{L}\d]+/gu) ?? [];
   const unclear = !design && !scope.paths && answers.files === undefined && !samples && !scope.highRisk
     && words.every(word => ['це', 'будь', 'ласка', 'зроби', 'виправ', 'do', 'it', 'this', 'fix', 'help', 'please'].includes(word));
-  const { baseline, architectUsage } = unclear ? { baseline: null } : forecast(executors, tokens, repairs, scope.files, codexPricing);
+  const catalog = usesCodex && readCatalog();
+  const select = enhanced => usesCodex ? phasePlanFor({
+    tier, assessment, executors, repairs, enhanced, tokens: unclear ? null : tokens,
+  }, catalog) : undefined;
+  let ordinary;
+  let enhancedPlan;
+  let combined;
+  try {
+    ordinary = select(false);
+  } catch (error) {
+    if (error instanceof PhaseUnavailable) return { phase: 'unavailable', request, message: t.phaseError + ' ' + error.phase };
+    throw error;
+  }
+  const baseline = unclear ? null : forecast(executors, tokens, repairs, scope.files, ordinary);
+  if (!unclear && !baseline && usesCodex) {
+    return { phase: 'unavailable', request, message: t.unavailable + ' · Codex' };
+  }
+  if (strict && assessment.recommended === 'Strict' && baseline) {
+    try {
+      enhancedPlan = select(true);
+      combined = forecast(executors, tokens, repairs, scope.files, enhancedPlan, true);
+    } catch (error) {
+      if (!(error instanceof PhaseUnavailable)) throw error;
+    }
+  }
   const binaries = Object.values(executors).map(provider => available[provider]);
   const settings = {
     mode: answers.mode, description: request.description, files: scope.files, risk: answers.risk ?? (scope.highRisk ? 'high' : 'normal'),
     tier, executors, repairs, verify, ceilingUsd: cap / 1e6,
   };
-  const analysis = quoteAnalysis({ cwd, name, ticket, assessment, settings, baseline, architectUsage,
-    binaries, verifier, limits: taskLimits, codexPricing });
+  const analysis = quoteAnalysis({ cwd, name, ticket, assessment, settings, baseline, combined,
+    binaries, verifier, limits: taskLimits, ordinary, enhancedPlan });
   if (analysis?.offer) {
     const { offer } = analysis;
     if (decision?.offerDigest !== offer.offerDigest) {
-      return { phase: 'analysis-decision', request, offer, message: quoteMessage(offer) };
+      return { phase: 'analysis-decision', request, offer, message: quoteMessage(offer, t) };
     }
     request.analysisDecision = decision;
-  } else if (decision?.answer === 'yes') {
-    throw Error('Для цієї задачі аналіз 3+1 недоступний.');
+  } else if (!analysis && decision?.answer === 'yes') {
+    throw Error(t.noAnalysis);
   }
   const enhanced = request.analysisDecision?.answer === 'yes';
   const estimate = enhanced ? analysis.combined : baseline;
+  const phasePlan = enhanced ? enhancedPlan : ordinary;
   const forecastMicros = estimate && usdMicros(estimate.usd);
   const initial = Math.min(cap, forecastMicros ?? 1000000);
   const limits = { repairs, costMicros: cap, initialCostMicros: initial };
   const reasons = [
-    ...(design ? designReason(design) : []),
-    ...scopeReasons(scope, assessment),
-    ...(!scope.knownCheck ? ['Немає налаштованої повної перевірки, Quick недоступний.'] : []),
-    ...(tier !== allowed[0] ? ['Рівень підвищено за вашим вибором.'] : []),
+    ...(design ? designReason(design, language) : []),
+    ...scopeReasons(scope, assessment, t),
+    ...(!scope.knownCheck ? [t.noQuick] : []),
+    ...(tier !== allowed[0] ? [t.raised] : []),
     ...(choices[0] === 'claude' && Object.values(executors).includes('claude')
-      ? ['Claude має пріоритет, бо може повертати вартість у доларах.'] : []),
+      ? [t.preferClaude] : []),
     ...(analysis?.reason ? [analysis.reason] : []),
-    ...(analysis?.offer ? [enhanced ? 'Обрано 3+1. Три незалежні аналізи й один синтез плану.' : 'Звичайний Strict. Один початковий виклик Architect.'] : []),
-    quick ? 'Одна сесія Quick.' : 'До трьох спроб запису плану, незалежне рев’ю плану, реалізація та незалежне рев’ю коду.',
-    ...(samples ? ['Враховано подібні локальні запуски (' + samples + ').'] : []),
+    ...(analysis?.offer ? [enhanced ? t.enhanced : t.base + ' · 1 × Architect'] : []),
+    quick ? '1 × Quick' : t.steps,
+    ...(samples ? [t.history + ' (' + samples + ').'] : []),
   ];
   const over = estimate ? Math.max(0, forecastMicros - cap) : null;
   const preview = {
     ...(design && { design }),
-    ...(codexPricing && { codexPricing }),
+    ...(phasePlan && { phasePlan }),
     tier, executors, reasons, repairs, verify, initialUsd: initial / 1e6, ceilingUsd: cap / 1e6,
     forecast: estimate, overUsd: over === null ? null : over / 1e6, available: choices,
   };
   const message = [
-    ...(analysis?.offer ? ['Задача ' + name + ' — ' + request.description] : []),
+    t.language,
+    ...(analysis?.offer ? [t.task + ' ' + name + ' — ' + request.description] : []),
     tier + ' · ' + Object.entries(executors).map(([role, provider]) => role + ' → ' + provider).join(', '),
     ...reasons,
-    'Виправлень до ' + repairs + ', перевірок до ' + verify + '.',
-    'Початковий бюджет ' + dollars(initial) + ', стеля ' + dollars(cap) + '.',
-    estimate ? 'Орієнтовно ' + dollars(forecastMicros) + ' за довідковими ставками. ' +
+    t.limits + ' · ' + repairs + ' / ' + verify,
+    t.initial + ' ' + dollars(initial) + ', ' + t.ceiling + ' ' + dollars(cap) + '.',
+    estimate ? t.estimate + ' ' + dollars(forecastMicros) + '. ' +
       Object.entries(estimate.breakdown).map(([role, usd]) => role + ' ' + dollars(usdMicros(usd))).join(', ') + '.'
-      : 'Прогноз недоступний. Уточніть опис або кількість файлів для оцінки.',
-    ...(over ? ['Прогноз перевищує стелю на ' + dollars(over) + '. Змініть суму або обсяг задачі чи скасуйте запуск.'] : []),
-    ...(over && enhanced ? ['Щоб повернутися до звичайного Strict за тієї самої стелі, відмовтеся від 3+1 (ні/no).'] : []),
-    'Виконавці отримають опис і доступ до проєкту. Наявність CLI не гарантує входу.',
-    ...(codexPricing ? [codexDescription(codexPricing, estimate?.codexTokens)] : []),
-    'Один виклик може перевищити залишок. Без даних для обліку наступний виклик не стартує.',
+      : t.estimate + ' — ? ' + t.clarify,
+    ...(over ? [t.over + ' ' + dollars(over) + '.'] : []),
+    ...(over && enhanced ? [t.base + ' → ' + t.no + ' (no)'] : []),
+    t.access,
+    ...(phasePlan ? [codexDescription(phasePlan, estimate?.codexTokens, t)] : []),
+    t.warning,
   ].join('\n');
   const confirmation = digest(['factory-prompt-confirm-v1', cwd, name, ticket, preview, limits, verifier.baseDigest, binaries, request.analysisDecision]);
   return { phase: over ? 'over-budget' : 'preview', request, preview, message, ticket, limits, confirmation };
 }
 
-function codexDescription({ model, source, usdPerMillion: rates }, tokens) {
-  const origin = source === 'session' ? 'активна сесія' : 'config.toml';
-  const volume = tokens ? ' Прогноз для Codex враховує ' + tokens.input.toLocaleString('uk-UA')
-    + ' вхідних і ' + tokens.output.toLocaleString('uk-UA') + ' вихідних токенів без знижки за кеш.' : '';
-  return 'Codex ' + model + ' (' + origin + '). Стандартна оцінка API за 1 млн токенів — вхід $' + rates.input
-    + ', вхід із кешу $' + rates.cacheRead + ', вихід $' + rates.output + '.' + volume + ' Сума в рахунку може відрізнятися.';
+function tokenSummary(tokens, t) {
+  return tokens.input + ' ' + t.input + ', ' + tokens.output + ' ' + t.output;
+}
+
+// The phase plan is signed with canonical reasons. Localize only the display.
+const reasons = Object.fromEntries(['complex', 'highRisk', 'sensitiveFiles', 'single', 'several', 'fix', 'review']
+  .map(key => [promptText('uk')[key], key]));
+
+function codexDescription(plan, tokens, t) {
+  return [
+    'Codex — ' + (plan.source === 'catalog' ? t.catalog : t.bundled) + '. ' + t.rates + '. ' + t.perCall + '.',
+    ...plan.rows.map(row => {
+      const { phase, model, effort, reason, fallback, usdPerMillion: rates, inputTokens, outputTokens, occurrences } = row;
+      const allowance = ['correction', 'fix', 're-review'].includes(phase);
+      const label = t[reasons[reason]] ?? (reason === 'Рівень Strict' ? 'Strict' : 'Standard');
+      return phase + (allowance ? ' (' + t.reserve + ' ' + occurrences + ')' : '') + ' → ' + model + ' · ' + effort
+        + ' — ' + label + (fallback ? ', ' + t.fallback : '') + '. ' + t.input + ' $' + rates.input
+        + ', ' + t.cache + ' $' + rates.cacheRead + ', ' + t.output + ' $' + rates.output + '.'
+        + (inputTokens === null ? '' : ' ' + tokenSummary({ input: inputTokens, output: outputTokens }, t) + '.');
+    }),
+    ...(tokens ? [t.total + ' Codex ' + tokenSummary(tokens, t) + ' ' + t.noCache + '.'] : []),
+    t.included,
+  ].join('\n');
 }

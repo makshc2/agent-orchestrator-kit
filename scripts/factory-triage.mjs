@@ -6,6 +6,16 @@ export const STRICT_RISKS = ['security', 'secrets', 'credentials', 'migration', 
 export const DESCRIPTION_KEYWORDS = ['security', 'secret', 'credential', 'migration', 'delete', 'breaking', 'release', 'publish',
   'безпек', 'секрет', 'міграці', 'видален', 'публікац', 'реліз'];
 
+// Shared by prompt inference and direct triage. Only the former escalates risks.
+const riskPatterns = [
+  ['security', /(?<!\p{L})(?:security|credentials?|password|secrets?|auth\b|authenticat|authoriz|безпек|парол|секрет|авторизац|автентифікац|bezpieczeń|hasł|uwierzytel|seguridad|contraseña|autenticaci|sicherheit|passwort|sécurité|mot de passe|authentification)|安全|密码|密碼|認証|身份验证|パスワード|セキュリティ/iu],
+  ['migration', /(?<!\p{L})(?:migrat|міграц|перенеси дан|migra[cr]|migrer|migrier)|移行|迁移|遷移|マイグレーション/iu],
+  ['data-loss', /data.loss|delete (?:all |user )?data|втрат[аи] даних|видал\S* дан|(?:usuń|usunięcie|utrata) (?:wszystkie )?dan|(?:elimina\w*|borra\w*|pérdida de) (?:los )?datos|daten(?:verlust| löschen)|lösch\w* (?:alle )?daten|(?:supprim\w*|perte) (?:les |des |de )?données|データ.{0,4}(?:削除|消失)|删除数据|数据丢失|刪除資料/iu],
+  ['breaking-change', /breaking.change|зворотн\S* сумісніст|niekompatybil|cambio incompatible|inkompatib|rupture de compatibilité|破壊的変更|破坏性变更/iu],
+  ['release', /(?<!\p{L})(?:publish|release|реліз|публікац|опубліку|opublik|wydani|publica(?:r|ción|ciones)?(?!\p{L})|lanzamiento|veröffentlich|publier|publie)|リリース|公開|发布|發佈/iu],
+];
+export const inferredRisks = text => riskPatterns.filter(([, pattern]) => pattern.test(text)).map(([risk]) => risk);
+
 const list = value => Array.isArray(value) && value.length <= 50
   && value.every(item => typeof item === 'string' && item.trim() && item.length <= 200);
 const hit = (path, prefix) => prefix.endsWith('/') ? path.startsWith(prefix) : path === prefix;
@@ -28,7 +38,14 @@ export function triage(input) {
   const risks = input.risks === undefined ? null : [...new Set(input.risks.map(item => item.trim().toLowerCase().replace(/[\s_]+/g, '-')))];
   const dependencies = input.dependencies === undefined ? null : [...new Set(input.dependencies.map(item => item.trim()))];
   const text = typeof input.description === 'string' ? input.description.toLowerCase() : '';
-  const keywords = DESCRIPTION_KEYWORDS.filter(word => text.includes(word));
+  const matches = new Map();
+  for (const word of DESCRIPTION_KEYWORDS) {
+    if (!new RegExp('(?<!\\p{L})' + word, 'u').test(text)) continue;
+    const category = inferredRisks(word)[0] ?? (word === 'breaking' ? 'breaking-change' : 'data-loss');
+    if (!matches.has(category)) matches.set(category, word);
+  }
+  for (const risk of inferredRisks(text)) if (!matches.has(risk)) matches.set(risk, risk);
+  const keywords = [...matches.values()];
   const sensitive = SENSITIVE_PREFIXES.filter(prefix => (paths ?? []).some(path => hit(path, prefix)));
   const reasons = [];
   const add = (tier, code, detail) => reasons.push({ tier, code, detail });

@@ -1,3 +1,4 @@
+import { designMessages } from './factory-design-messages.mjs';
 import { designClient, FigmaError, frameUrl, validNodeId } from '../bin/figma.js';
 
 const selectedFields = [
@@ -21,8 +22,8 @@ const color = c => '#' + [c.r, c.g, c.b, ...(c.a < 1 ? [c.a] : [])]
 const numbers = values => [...values].sort((a, b) => a - b).slice(0, 32).join(', ');
 const redact = value => value.replace(/https?:\/\/[^\s"]+/gi, '[link]').replace(/figd_[\w-]+/gi, '[redacted]');
 const label = value => redact(String(value ?? '')).replace(/[\p{C}<>[\]*_~\x60\\]/gu, ' ').slice(0, 100);
-const line = (title, value) => '- ' + title + ' — ' + (value || 'not specified');
-const sizeOf = ({ absoluteBoundingBox: b }) => b ? b.width + ' × ' + b.height + ' px' : 'size unknown';
+const line = (title, value) => '- ' + title + ' — ' + (value || '—');
+const sizeOf = ({ absoluteBoundingBox: b }) => b ? b.width + ' × ' + b.height + ' px' : '—';
 
 export function imageType(bytes) {
   if (bytes.length >= 45 && bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
@@ -49,10 +50,10 @@ function visitAliases(value, ids) {
   else for (const nested of Object.values(value)) visitAliases(nested, ids);
 }
 
-async function variables(client, file, ids, warnings) {
+async function variables(client, file, ids, warnings, m) {
   if (!ids.size) return;
   if (file.pinned) {
-    warnings.add('Historical selection. Variable values use measured layer styles, since the variables endpoint serves the current file.');
+    warnings.add(m.history);
     return;
   }
   try {
@@ -61,7 +62,7 @@ async function variables(client, file, ids, warnings) {
     for (const id of ids) {
       const variable = meta.variables[id];
       if (!variable || rows.length >= 500) {
-        warnings.add('Some variable definitions are unavailable. Use the measured layer values.');
+        warnings.add(m.unavailable);
         continue;
       }
       visitAliases(variable.valuesByMode, ids);
@@ -73,7 +74,7 @@ async function variables(client, file, ids, warnings) {
     }
     file.variables = rows;
   } catch {
-    warnings.add('Variable names or modes unavailable (check file_variables:read and plan access). Layer bindings and measured values are retained.');
+    warnings.add(m.unavailable + ' (file_variables:read)');
   }
 }
 
@@ -124,7 +125,7 @@ function extractFrame(node, selection, summary, sources) {
       }
       const style = item.style;
       if (style?.fontFamily) summary.fonts.add([label(style.fontFamily), style.fontWeight,
-        style.fontSize && style.fontSize + 'px', style.lineHeightPx && 'line ' + style.lineHeightPx + 'px'].filter(Boolean).join(' '));
+        style.fontSize && style.fontSize + 'px', style.lineHeightPx && '↕ ' + style.lineHeightPx + 'px'].filter(Boolean).join(' '));
       for (const key of ['itemSpacing', 'counterAxisSpacing', 'paddingLeft', 'paddingRight', 'paddingTop', 'paddingBottom']) {
         if (Number.isFinite(item[key])) summary.gaps.add(item[key]);
       }
@@ -134,7 +135,7 @@ function extractFrame(node, selection, summary, sources) {
   }
   visit(root, null, false, false);
   summary.structure.push('- ' + label(root.name) + ' (' + root.id + ') — ' + sizeOf(root) + ', '
-    + (root.layoutMode ?? 'layout unknown') + ', ' + layers.length + ' layers');
+    + (root.layoutMode ?? '—') + ', ' + layers.length + ' ' + summary.m.layers);
   const regions = (root.children ?? []).filter(n => n.visible !== false).slice(0, 12);
   for (const region of regions) {
     summary.structure.push('  - ' + label(region.name || region.type) + ' (' + region.id + ') — ' + sizeOf(region));
@@ -162,7 +163,7 @@ async function exportsFor(client, file, assets, summary, ids, icons) {
   if (!ids.size) return;
   const kind = icons ? 'icon' : 'image';
   const requested = [...ids].slice(0, Math.max(0, 24 - summary[kind]));
-  if (ids.size > requested.length) summary.warnings.add('More than 24 ' + kind + ' assets. Check remaining layers before implementation.');
+  if (ids.size > requested.length) summary.warnings.add(summary.m.assets + ' (>24 ' + kind + ')');
   if (!requested.length) return;
   let urls;
   try {
@@ -188,7 +189,7 @@ async function exportsFor(client, file, assets, summary, ids, icons) {
       mapping[id] = 'assets/' + filename;
     } catch {
       mapping[id] = null;
-      summary.warnings.add('Missing or unsupported ' + kind + ' exports are marked null in the layer data. Check before implementation.');
+      summary.warnings.add(summary.m.assets + ' (' + kind + ' → null)');
     }
   }
   if (raster.size) {
@@ -200,19 +201,20 @@ async function exportsFor(client, file, assets, summary, ids, icons) {
       const bytes = await client.image(fallback?.images?.[id]).catch(() => null);
       if (!bytes || imageType(bytes) !== 'png') {
         mapping[id] = null;
-        summary.warnings.add('Some icons have no usable SVG or PNG. Check missing references before implementation.');
+        summary.warnings.add(summary.m.assets + ' (SVG/PNG)');
         continue;
       }
       const filename = 'icon-' + index + '@2x.png';
       mapping[id] = 'assets/' + filename;
       assets.set(filename, bytes);
-      summary.warnings.add('Some icons use 2× PNGs because their SVG features are unsupported.');
+      summary.warnings.add(summary.m.fallback);
     }
   }
   file[icons ? 'iconsByNode' : 'imagesByRef'] = mapping;
 }
 
-export async function captureFigma(frames, assets, { cwd, fetch }) {
+export async function captureFigma(frames, assets, { cwd, fetch, language = 'en' }) {
+  const m = designMessages[language];
   const client = designClient(cwd, fetch);
   const groups = new Map();
   for (const frame of frames) {
@@ -222,7 +224,7 @@ export async function captureFigma(frames, assets, { cwd, fetch }) {
   }
   const summary = {
     colors: new Set(), fonts: new Set(), gaps: new Set(), radii: new Set(), components: new Set(),
-    count: 0, image: 0, icon: 0, structure: [], references: [], warnings: new Set(),
+    m, count: 0, image: 0, icon: 0, structure: [], references: [], warnings: new Set(),
   };
   const files = [];
   // Fetch every required reference before spending any requests on optional exports.
@@ -243,7 +245,7 @@ export async function captureFigma(frames, assets, { cwd, fetch }) {
   for (const { file, sources } of files) {
     await exportsFor(client, file, assets, summary, sources.images, false);
     await exportsFor(client, file, assets, summary, sources.icons, true);
-    await variables(client, file, sources.aliases, summary.warnings);
+    await variables(client, file, sources.aliases, summary.warnings, m);
   }
   const manifest = JSON.stringify({ files: files.map(row => row.file) }, (key, value) => {
     if (typeof value !== 'string') return value;
@@ -255,11 +257,11 @@ export async function captureFigma(frames, assets, { cwd, fetch }) {
   return {
     source: frames.map((frame, index) => '- Figma ' + (index + 1) + ' — ' + frameUrl(frame)).join('\n'),
     structure: [...summary.structure, line('Components', list(summary.components)),
-      'Use assets/figma-nodes.json for parent IDs, text, states, sizing, layout, styles, effects, variables and local image/icon mappings.'].join('\n'),
+      'assets/figma-nodes.json'].join('\n'),
     tokens: [line('Colors', list(summary.colors)), line('Typography', list(summary.fonts)),
       line('Spacing (px)', numbers(summary.gaps)), line('Radii (px)', numbers(summary.radii)),
       line('Bound variables', list(new Set(files.flatMap(({ file }) => file.variables?.map(v => label(v.name)) ?? [])))),
-      'These are measured Figma values. The complete per-layer data takes precedence over this summary.'].join('\n'),
+      m.values].join('\n'),
     references: summary.references, warnings: [...summary.warnings],
   };
 }

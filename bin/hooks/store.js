@@ -305,8 +305,8 @@ function scopeLocation(level, ids, missingIds) {
 }
 
 // Read-only listing of primary records in one change scope: never creates directories,
-// never promotes `.last-good` backups, never prunes. `latest` is a copy and is skipped.
-export async function listPrimaryRecords({ projectDir = process.cwd(), scope = {}, namespace } = {}) {
+// never promotes `.last-good` backups, never prunes. `latest` is a copy and is skipped by default.
+export async function listPrimaryRecords({ projectDir = process.cwd(), scope = {}, namespace, includeLatest = false } = {}) {
   assertIdentifier(namespace, 'namespace');
   const ids = {
     repoId: scope.repoId ?? null,
@@ -326,7 +326,7 @@ export async function listPrimaryRecords({ projectDir = process.cwd(), scope = {
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith('.json') || entry.name.startsWith('tmp-')) continue;
     const key = entry.name.slice(0, -'.json'.length);
-    if (key === 'latest' || !IDENTIFIER.test(key)) continue;
+    if ((!includeLatest && key === 'latest') || !IDENTIFIER.test(key)) continue;
     const parsed = await readJsonFile(join(dirPath, entry.name));
     const valid = parsed.ok && parsed.value && typeof parsed.value === 'object' && !Array.isArray(parsed.value);
     records.push(valid ? { key, ok: true, value: parsed.value } : { key, ok: false, corrupt: true });
@@ -419,7 +419,7 @@ export function createStore(options = {}) {
     return recovered ? recovered.value : null;
   };
 
-  const transact = async (namespace, key, updater) => {
+  const transact = async (namespace, key, updater, { recover = true } = {}) => {
     assertIdentifier(namespace, 'namespace');
     assertIdentifier(key, 'key');
     if (typeof updater !== 'function') {
@@ -446,7 +446,8 @@ export function createStore(options = {}) {
       throw error;
     }
     try {
-      const prior = await readJsonWithRecovery(filePath);
+      const input = recover ? await readJsonWithRecovery(filePath) : await readJsonFile(filePath);
+      const prior = input?.ok ? input : null;
       const next = await updater(prior ? prior.value : null);
       if (next === undefined) return prior ? prior.value : null;
       if (prior) await writeAtomic(`${filePath}.last-good`, prior.text);

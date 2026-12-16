@@ -68,7 +68,7 @@ In chat, the assistant runs the commands for you. To try the same workflow in a 
 npx agent-orchestrator-kit factory prompt "Add email search to the user list"
 ```
 
-Use `auto` to let Factory propose the setup, or `guided` to answer one question at a time. The terminal prompts are in Ukrainian and accept the English controls below. In chat, the assistant uses your language.
+Use `auto` to let Factory propose the setup, or `guided` to answer one question at a time. Factory detects the language of the first task description locally. Chat, terminal prompts, agent instructions and new reports follow that choice across restarts. Supported languages are Ukrainian, English, Polish, Spanish, German, French, Japanese and Chinese. For short or ambiguous text it uses the supported primary code of `project.agent_language`, then English. The English controls below still work. See [task language](docs/reference.md#factory-task-language) for the protocol and limits.
 
 | Tier | Typical work | Default plan |
 | --- | --- | --- |
@@ -78,14 +78,14 @@ Use `auto` to let Factory propose the setup, or `guided` to answer one question 
 
 A higher risk can raise the minimum tier. The preview explains the choice. You can select a different provider per role or request more checks.
 
-**Example preview** for a four-file Standard task using Codex with `gpt-6.3-astra` and one possible repair. These figures illustrate an estimate before the first call.
+**Example preview** for a four-file Standard task using Codex, with all preferred models available, no budget history and one possible repair. The forecast includes up to two plan corrections, a code fix and a repeated review.
 
-| Role | Provider | Forecast |
-| --- | --- | ---: |
-| Architect | Codex | $0.32 |
-| Implementer | Codex | $0.89 |
-| Reviewer | Codex | $0.32 |
-| **Starting allocation** | **$10.00 ceiling** | **$1.53** |
+| Role | Initial model and reasoning | Correction or retry | Forecast |
+| --- | --- | --- | ---: |
+| Architect | `gpt-6.1-terra` medium | `gpt-6.2-sol` high | $0.09 |
+| Implementer | `gpt-6.1-terra` medium | `gpt-6.2-sol` high | $0.14 |
+| Reviewer | `gpt-6.2-sol` high | `gpt-6.2-sol` high | $0.08 |
+| **Starting allocation** | **$10.00 ceiling** | | **$0.31** |
 
 At the preview, enter `yes` to start, `usd` to change this task's ceiling, `scope` to revise the description, `edit` to adjust the setup or `cancel` to exit. An over-budget forecast shows the shortfall. Revise the scope or ceiling before launching. A changed plan requires fresh approval.
 
@@ -111,9 +111,9 @@ npx agent-orchestrator-kit factory ceiling 15
 
 The starting allocation can grow automatically up to the approved ceiling. A one-task override leaves the shared default unchanged. Factory checks spending **between calls**. One call can overspend. If the balance is exhausted or a required cost is unknown, further calls stop. The total covers calls made by Factory. A separate chat or independent specification review can incur additional costs.
 
-**Codex model selection.** When Factory can identify your active Codex session and find the CLI, automatic setup prefers Codex. It reads the model from that specific thread. If the thread has no usable model, Factory checks the top-level `model` in `$CODEX_HOME/config.toml` or `~/.codex/config.toml`. If it cannot match the model to a known rate, it explains the issue before launching a USD-capped Codex call.
+**Codex model selection.** Automatic setup prefers Codex when it detects your active Codex session and CLI. Factory then [selects a model and reasoning effort for each phase](docs/factory-provider-routing.md#codex-token-estimates) based on task size, risk and role. A one-file Quick task can use Luna at low effort. Strict planning and review prefer Astra at high effort.
 
-The preview shows the model, its source, estimated input and output tokens and rates. Approval fixes the model and rates for the task, including retries and continuations. The next task checks your current model again.
+The preview explains each choice and shows its rates, token forecast and possible repeats. Approval fixes those choices for the task, including retries and continuations. Use `factory status NAME --live` to compare phase forecasts and incurred estimates.
 
 After each call Factory uses reported token counts. It subtracts cached input from total input, prices it separately and adds output cost. The result counts toward the ceiling. The local rate table uses [standard short-context OpenAI API prices](https://developers.openai.com/api/docs/pricing/). Subscription usage, longer contexts and other service tiers can differ. Provider selection and forecasts require no paid probe.
 

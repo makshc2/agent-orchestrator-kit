@@ -38,8 +38,12 @@
   "files": [
     "bin/",
     "scripts/factory.mjs",
+    "scripts/factory-language.mjs",
+    "scripts/factory-messages.mjs",
+    "scripts/factory-*-messages.mjs",
     "scripts/factory-prompt.mjs",
     "scripts/factory-prompt-plan.mjs",
+    "scripts/factory-phase-models.mjs",
     "scripts/factory-design.mjs",
     "scripts/factory-figma.mjs",
     "scripts/factory-usd.mjs",

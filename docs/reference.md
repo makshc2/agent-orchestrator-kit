@@ -4,6 +4,14 @@ For the first run, see the [quickstart](../README.md#quickstart). This guide cov
 
 [Installation](#installation) · [Factory](#local-factory-workflow) · [IDE integration](#ide-integration) · [OpenSpec phases](#the-pipeline-in-detail) · [Update](#update) · [Metrics](#change-metrics) · [CLI](#cli-reference)
 
+## Factory task language
+
+Give Factory the original description before choosing a mode. The detector scores distinct words and script features locally, ignoring examples, paths and code. It supports `uk`, `en`, `pl`, `es`, `de`, `fr`, `ja` and `zh`. A tie or too little evidence selects the primary supported part of `project.agent_language` (for example `pl-PL` gives `pl`), otherwise `en`. Heuristics can misclassify short, mixed or unsupported languages. Review the language in the preview.
+
+For JSON intake, return the supplied `request.language` with each response. Editing the description preserves this choice. Changing the code requires fresh analysis consent where applicable and fresh launch confirmation. The private workflow stores `triage.language`. Read `workflow.language` from `factory status NAME --json` on resume. Older states stay readable without migration. Agent dispatch can infer from a legacy description. Legacy Markdown reports keep their original format.
+
+Factory asks agents to use the task language for prose, including new OpenSpec artifacts and reviews. Commands, identifiers, required headings, JSON evidence, quotations and source data retain their original form. External adapters receive `FACTORY_TASK_LANGUAGE` and `FACTORY_TASK_INSTRUCTIONS` in the child environment and must honor them. Model output and external logs are not automatically translated or retried.
+
 ## Roles and clients
 
 Factory can select roles and limits for a new coding task. For the manual OpenSpec workflow, the phases are
@@ -134,7 +142,7 @@ Run the installed CLI from the consumer's Git project root. Install the kit and 
 
 The same [guided setup](factory-prompt-intake.md) works in a terminal. Run `npx agent-orchestrator-kit factory prompt` and enter the task, or pass a quoted description. Use `factory ceiling` to see the user default ($10 per task) and `factory ceiling 15` to change it across projects. Editing a task's ceiling at preview affects only that task. The estimate uses local heuristics. An individual call can overspend and unknown cost stops further calls.
 
-When you start Factory inside Codex, automatic setup prefers the active session's model if the Codex CLI is available. You can still select another provider per role. The preview shows the model and its standard API rates. Factory [estimates cost from token usage](factory-provider-routing.md#codex-token-estimates) at the approved rates throughout the task. This estimate counts toward the ceiling and can differ from billed spend.
+When Factory detects an active Codex session and CLI, automatic setup prefers Codex. You can select another provider per role. For Codex, the preview shows each phase’s selected model, reasoning effort, selection reason and standard API rates. The choices depend on task complexity and phase. Approval freezes the full schedule including repair allowances. Factory [estimates cost from token usage](factory-provider-routing.md#codex-token-estimates) at the approved rates throughout the task. This estimate counts toward the ceiling and can differ from billed spend.
 
 ### Manual ticket workflow
 

@@ -7,8 +7,9 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { workflow } from '../scripts/factory-workflow.mjs';
 import { runAgents } from '../scripts/factory-agents.mjs';
-import { buildPrompt, CODEX_RESPONSE_EXIT, executeCodex } from '../scripts/factory-codex-adapter.mjs';
-import { dispatchAnalysis } from '../scripts/factory-providers.mjs';
+import { analyze } from '../scripts/factory-analysis.mjs';
+import { buildAnalysisPrompt, buildPrompt, CODEX_RESPONSE_EXIT, executeCodex } from '../scripts/factory-codex-adapter.mjs';
+import { dispatchAnalysis, dispatchProvider } from '../scripts/factory-providers.mjs';
 
 function fixture(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'codex-adapter-'));
@@ -94,12 +95,33 @@ test('only initial Strict Architect synthesis receives three bounded proposals a
 });
 
 const adapter = fileURLToPath(new URL('../scripts/factory-codex-adapter.mjs', import.meta.url));
+const codex = { provider: 'codex' };
+const pair = { codexModel: 'gpt-6.2-sol', codexEffort: 'high' };
+
+function isolateProfile(t, env) {
+  for (const [name, value] of Object.entries(env)) {
+    const before = process.env[name];
+    process.env[name] = value;
+    t.after(() => {
+      if (before === undefined) delete process.env[name];
+      else process.env[name] = before;
+    });
+  }
+}
+
+function checkPair({ argv, data }, model, effort) {
+  assert.deepEqual([data.codexModel, data.codexEffort], [model, effort]);
+  for (const [flag, expected] of [['--model', model], ['-c', 'model_reasoning_effort="' + effort + '"']]) {
+    assert.equal(argv.filter(value => value === flag).length, 1);
+    assert.equal(argv[argv.indexOf(flag) + 1], expected);
+  }
+}
 
 // The test PATH contains only this executable, never an installed provider.
 function fakeCli(t) {
   const f = fixture(t);
   const { cwd } = f;
-  const env = { PATH: cwd, CODEX_HOME: cwd };
+  const env = { PATH: cwd, HOME: cwd, CODEX_HOME: cwd };
   writeFileSync(join(cwd, 'codex'), '#!' + process.execPath + '\n' + String.raw`
     const fs = require('node:fs');
     const argv = process.argv.slice(2);
@@ -125,13 +147,18 @@ function fakeCli(t) {
     const output = process.env.FAKE_CODEX_ANSWER ?? JSON.stringify(answer);
     if (mode !== 'missing') fs.writeFileSync(value('--output-last-message'), mode === 'large-file' ? ' '.repeat(70000) + output : output);
     if (mode === 'malformed') console.log('PRIVATE');
-    if (mode !== 'no-thread') console.log(JSON.stringify({ type: 'thread.started', thread_id: 'session-' + number }));
+    const thread_id = data.slot && data.codexEffort ? 'slot-' + data.slot : 'session-' + number;
+    if (mode !== 'no-thread') console.log(JSON.stringify({ type: 'thread.started', thread_id }));
     if (mode === 'failed-turn') console.log(JSON.stringify({ type: 'turn.failed' }));
     if (mode === 'wrong-model') console.log(JSON.stringify({ type: 'turn.started', model: 'gpt-6.2-sol' }));
-    const usage = { input_tokens: Number(process.env.FAKE_CODEX_INPUT_TOKENS ?? 7), cached_input_tokens: 3, output_tokens: 2 };
+    if (mode === 'wrong-effort') console.log(JSON.stringify({ type: 'turn.started', reasoning_effort: 'low' }));
+    const patch = JSON.parse(process.env.FAKE_CODEX_TURN ?? '{}');
+    const usage = { input_tokens: Number(process.env.FAKE_CODEX_INPUT_TOKENS ?? 7), cached_input_tokens: 3, output_tokens: 2,
+      ...patch.usage };
     if (mode === 'overflow') usage.input_tokens = Number.MAX_SAFE_INTEGER;
     if (mode === 'bad-cache') usage.cached_input_tokens = usage.input_tokens + 1;
-    if (mode !== 'incomplete') console.log(JSON.stringify({ type: 'turn.completed', usage: mode === 'unknown' ? undefined : usage }));
+    if (mode === 'no-cache') delete usage.cached_input_tokens;
+    if (mode !== 'incomplete') console.log(JSON.stringify({ type: 'turn.completed', ...patch, usage: mode === 'unknown' ? undefined : usage }));
     if (mode === 'bad-tail') console.log('PRIVATE');
   `, { mode: 0o700 });
   const calls = () => readFileSync(join(cwd, 'calls'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
@@ -190,6 +217,47 @@ test('analysis keeps only validated completed-turn meters on an unusable answer'
   for (const { argv } of calls()) assert.ok(!existsSync(argv[argv.indexOf('--output-last-message') + 1]));
 });
 
+test('analysis sends each frozen pair to its own read-only slot and keeps synthesis writable', t => {
+  const f = analysisFixture(t);
+  isolateProfile(t, f.env);
+  const { slot, ...base } = f.analysis;
+  const models = ['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.1-terra'];
+  const requests = models.map(codexModel => ({ ...base, codexModel, codexEffort: 'high' }));
+  const batch = request => analyze(codex, request, { cwd: f.cwd, timeout: 5000 });
+  for (const invalid of [requests.slice(1), [...requests, base], [requests[0], base, requests[2]],
+    [requests[0], { ...requests[1], slot }, requests[2]],
+    [requests[0], { ...requests[1], codexEffort: 'other' }, requests[2]]]) {
+    assert.deepEqual(batch(invalid), [null, null, null]);
+  }
+  assert.ok(!existsSync(join(f.cwd, 'calls')));
+  writeFileSync(join(f.cwd, 'models_cache.json'), 'damaged');
+  const replies = batch(requests);
+  assert.deepEqual(replies.map(reply => reply.agent), ['slot-1', 'slot-2', 'slot-3']);
+  assert.deepEqual(replies.map(reply => reply.tokens), [9, 9, 9]);
+  const calls = f.calls().sort((a, b) => a.data.slot - b.data.slot);
+  assert.deepEqual(calls.map(call => call.data.slot), [1, 2, 3]);
+  for (const [i, call] of calls.entries()) {
+    checkPair(call, models[i], 'high');
+    assert.equal(call.argv[call.argv.indexOf('--sandbox') + 1], 'read-only');
+  }
+  const synthesis = { ...f.request, role: 'Architect', previous: null, proposals: replies.map(reply => reply.summary),
+    codexModel: 'gpt-6.3-astra', codexEffort: 'high' };
+  assert.equal(f.run('success', synthesis).status, 0);
+  const writer = f.calls().at(-1);
+  checkPair(writer, synthesis.codexModel, synthesis.codexEffort);
+  assert.equal(writer.argv[writer.argv.indexOf('--sandbox') + 1], 'workspace-write');
+  const broken = { cwd: f.cwd, env: { ...f.env, FAKE_CODEX_ANSWER: 'PRIVATE' } };
+  assert.deepEqual(dispatchAnalysis(codex, { ...requests[1], slot }, broken), {
+    usageOnly: true, tokens: 9, costMicros: null, inputTokens: 7, outputTokens: 2, cacheReadTokens: 3,
+  });
+  broken.env.MODE = 'wrong-effort';
+  assert.throws(() => dispatchAnalysis(codex, { ...requests[1], slot }, broken), /Invalid Codex analysis/);
+  assert.deepEqual(batch(base).map(reply => reply.tokens), [9, 9, 9]);
+  for (const { argv } of f.calls().slice(-3)) assert.ok(!argv.includes('-c'));
+  isolateProfile(t, { FAKE_CODEX_TURN: JSON.stringify({ model: models[1] }) });
+  assert.deepEqual(batch(requests).map(reply => reply && reply.tokens), [null, 9, null]);
+});
+
 test('CLI uses a fresh ephemeral read-only reviewer, clean JSON and private transient files', t => {
   const f = fakeCli(t);
   const result = f.run('success');
@@ -223,6 +291,33 @@ test('capped adapter validates the detected model and rejects conflicting teleme
   assert.equal(f.run('success', { ...request, codexModel: 'gpt-6.3-astra' }).status, 0);
   assert.deepEqual(f.calls().map(({ argv }) => argv[argv.indexOf('--model') + 1]),
     ['gpt-6-luna', 'gpt-6-luna', 'gpt-6.3-astra']);
+  for (const { argv } of f.calls()) assert.ok(!argv.includes('-c'));
+});
+
+test('frozen model and effort are validated before launch and work without a price cap or profile', t => {
+  const f = fakeCli(t);
+  const options = { cwd: f.cwd, env: f.env };
+  for (const patch of [
+    { codexEffort: 'medium' }, { ...pair, codexModel: 'gpt-5.4' }, { ...pair, codexModel: '--help' },
+    { ...pair, codexEffort: null }, { ...pair, codexEffort: 'xhigh' }, { ...pair, codexEffort: 'high" --model' },
+  ]) assert.throws(() => executeCodex({ ...f.request, ...patch }, options), /Invalid adapter data/);
+  for (const provider of ['claude', 'cursor', 'grok', 'grok-cursor']) {
+    assert.throws(() => dispatchProvider({ provider }, { ...f.request, ...pair }, options), /Invalid provider data/);
+  }
+  assert.ok(!existsSync(join(f.cwd, 'calls')));
+  writeFileSync(join(f.cwd, 'config.toml'), 'model = "gpt-5.4"\n');
+  writeFileSync(join(f.cwd, 'models_cache.json'), '{"models":[]}');
+  for (const [role, tier, codexModel, codexEffort] of [
+    ['Quick', 'Quick', 'gpt-6-luna', 'low'], ['Implementer', 'Standard', 'gpt-6.1-terra', 'medium'],
+    ['Reviewer', 'Strict', pair.codexModel, pair.codexEffort],
+  ]) {
+    const request = { ...f.request, role, tier, codexModel, codexEffort };
+    f.env.FAKE_CODEX_TURN = JSON.stringify({ model: codexModel, reasoning_effort: codexEffort, usage: { total_tokens: 9 } });
+    assert.equal(dispatchProvider(codex, request, options).tokens, 9);
+    const call = f.calls().at(-1);
+    checkPair(call, codexModel, codexEffort);
+    assert.equal(call.argv[call.argv.indexOf('--sandbox') + 1], role === 'Reviewer' ? 'read-only' : 'workspace-write');
+  }
 });
 
 test('adapter rejects invalid input before launch and suppresses errors on ambiguous completion', t => {
@@ -273,23 +368,109 @@ test('codex-review-usage withholds unconfirmed tokens and excludes other invocat
   }
 });
 
-for (const priced of [false, true]) test('complete Codex repair and resume with ' + (priced ? 'USD and token' : 'token-only') + ' limits', t => {
-  const { cwd, calls } = fakeCli(t);
-  const oldPath = process.env.PATH;
-  const oldHome = process.env.CODEX_HOME;
-  process.env.PATH = cwd;
-  process.env.CODEX_HOME = cwd;
-  writeFileSync(join(cwd, 'config.toml'), 'model = "gpt-6.3-astra"\n');
-  t.after(() => {
-    process.env.PATH = oldPath;
-    if (oldHome === undefined) delete process.env.CODEX_HOME;
-    else process.env.CODEX_HOME = oldHome;
+test('legacy deferred Reviewer retains its summary contract and emits only totals on file errors', t => {
+  const f = fakeCli(t);
+  const request = { ...f.request, codexModel: 'gpt-6-luna', remaining: { repairs: 1, costMicros: 1000 } };
+  for (const verdict of ['OK', undefined]) {
+    f.env.FAKE_CODEX_ANSWER = JSON.stringify({ summary: 'done', verdict });
+    const result = f.run('success', request, ['--defer-verdict']);
+    assert.equal(result.status, 0);
+    const reply = JSON.parse(result.stdout);
+    assert.deepEqual([reply.summary, reply.verdict, reply.tokens], ['done', undefined, 9]);
+  }
+  f.env.FAKE_CODEX_ANSWER = brokenAnswer;
+  const result = f.run('success', request, ['--defer-verdict']);
+  assert.equal(result.status, CODEX_RESPONSE_EXIT);
+  assert.deepEqual(JSON.parse(result.stdout), { tokens: 9, costMicros: null });
+});
+
+test('paired deferred Reviewer returns a closed split on invalid answers only after trustworthy completion', t => {
+  const f = fakeCli(t);
+  const request = { ...f.request, ...pair };
+  const defer = ['--defer-verdict'];
+  f.env.FAKE_CODEX_TURN = JSON.stringify({ usage: { input_tokens: 5, cached_input_tokens: 2, total_tokens: 7 } });
+  const split = { tokens: 7, inputTokens: 5, outputTokens: 2, costMicros: null };
+  for (const [mode, answer] of [
+    ['success', brokenAnswer], ['missing', undefined], ['bad-verdict', undefined],
+    ['success', '{"summary":"PRIVATE"}'], ['success', '{"verdict":"APPROVE"}'], ['no-cache', brokenAnswer],
+  ]) {
+    f.env.FAKE_CODEX_ANSWER = answer;
+    const result = f.run(mode, request, defer);
+    assert.equal(result.status, CODEX_RESPONSE_EXIT);
+    assert.equal(result.stderr.trim(), 'Codex adapter failed');
+    const expected = mode === 'no-cache' ? split : { ...split, cacheReadTokens: 2 };
+    assert.deepEqual(JSON.parse(result.stdout), expected);
+  }
+  assert.deepEqual(dispatchProvider(codex, request, { cwd: f.cwd, env: f.env }),
+    { usageOnly: true, ...split, cacheReadTokens: 2 });
+  f.env.FAKE_CODEX_TURN = JSON.stringify({ usage: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0 } });
+  assert.deepEqual(dispatchProvider(codex, request, { cwd: f.cwd, env: f.env }),
+    { usageOnly: true, tokens: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, costMicros: null });
+  for (const [mode, role, args] of [
+    ['unknown', 'Reviewer', defer], ['bad-tail', 'Reviewer', defer], ['fail', 'Reviewer', defer],
+    ['success', 'Reviewer', []], ['success', 'Architect', defer], ['success', 'Implementer', defer],
+  ]) {
+    const result = f.run(mode, { ...request, role }, args);
+    assert.ok(result.status > 0, mode);
+    assert.equal(result.stdout, '', mode);
+  }
+});
+
+test('paired telemetry conflicts discard every counter even for deferred reviews', t => {
+  const f = fakeCli(t);
+  const request = { ...f.request, ...pair };
+  for (const patch of [
+    { model: 'gpt-6-luna' }, { reasoning_effort: 'low' }, { model_reasoning_effort: 'medium' },
+    { reasoning: { effort: 'low' } }, { effort: 'low' }, { usage: { total_tokens: 10 } },
+    { usage: { model: 'gpt-6-luna' } }, { usage: { reasoningEffort: 'low' } },
+    { usage: { total_tokens: 9, totalTokens: 10 } },
+    { usage: { cached_input_tokens: 8 } }, { usage: { reasoning_output_tokens: 3 } },
+    { usage: { input_tokens: 5.1 } }, { usage: { output_tokens: -1 } },
+  ]) {
+    f.env.FAKE_CODEX_TURN = JSON.stringify(patch);
+    const result = f.run('success', request, ['--defer-verdict']);
+    assert.equal(result.status, CODEX_RESPONSE_EXIT, JSON.stringify(patch));
+    assert.equal(result.stdout, '');
+  }
+  f.env.FAKE_CODEX_ANSWER = brokenAnswer;
+  f.env.FAKE_CODEX_TURN = '{}';
+  for (const mode of ['wrong-effort', 'bad-cache', 'overflow']) {
+    const result = f.run(mode, request, ['--defer-verdict']);
+    assert.equal(result.status, CODEX_RESPONSE_EXIT, mode);
+    assert.equal(result.stdout, '');
+  }
+});
+
+test('router independently rejects malformed Codex error splits and legacy payloads on a paired request', t => {
+  const f = fakeCli(t);
+  // Supply an adapter error directly to the router to bypass the CLI's own validation.
+  const stub = join(f.cwd, 'error.cjs');
+  writeFileSync(stub, "require('node:fs').writeFileSync(1, process.env.REPLY); process.exit(" + CODEX_RESPONSE_EXIT + ');');
+  const run = (result, request = { ...f.request, ...pair }) => dispatchProvider(codex, request, {
+    cwd: f.cwd, env: { ...f.env, NODE_OPTIONS: '--require ' + JSON.stringify(stub), REPLY: JSON.stringify(result) },
   });
+  const usage = { tokens: 7, inputTokens: 5, outputTokens: 2, costMicros: null };
+  assert.deepEqual(run(usage), { usageOnly: true, ...usage });
+  for (const patch of [
+    { inputTokens: undefined, outputTokens: undefined }, { inputTokens: 4 }, { tokens: 6 }, { costMicros: 0 },
+    { tokens: Number.MAX_SAFE_INTEGER + 1, inputTokens: Number.MAX_SAFE_INTEGER - 1 },
+    { inputTokens: 5.5, outputTokens: 1.5 }, { inputTokens: 8, outputTokens: -1 },
+    { cacheReadTokens: 6 }, { cacheReadTokens: null }, { cacheReadTokens: -1 }, { summary: 'PRIVATE' },
+  ]) assert.throws(() => run({ ...usage, ...patch }), /Invalid provider response/);
+  assert.throws(() => run(usage, f.request), /Invalid provider response/);
+  assert.throws(() => run(usage, { ...f.request, ...pair, role: 'Architect' }), /Invalid provider response/);
+  assert.ok(!existsSync(join(f.cwd, 'calls')));
+});
+
+function directRun(t, highRisk, caps) {
+  const { cwd, calls, env } = fakeCli(t);
+  isolateProfile(t, env);
+  writeFileSync(join(cwd, 'config.toml'), 'model = "gpt-6-luna"\n');
   const ticket = join(cwd, 'ticket.json');
   const limits = join(cwd, 'limits.json');
   writeFileSync(ticket, JSON.stringify({ description: 'Check greeting', files: 1,
-    highRisk: true, local: true, quick: false, knownCheck: true }));
-  writeFileSync(limits, JSON.stringify({ repairs: 1, tokens: 100, ...(priced && { costMicros: 600 }) }));
+    highRisk, local: true, quick: false, knownCheck: true }));
+  writeFileSync(limits, JSON.stringify({ repairs: 1, ...caps }));
   workflow(['intake', 'demo', ticket], { cwd });
   function start() {
     const file = join(cwd, '.agents/factory/workflows/demo.json');
@@ -298,22 +479,69 @@ for (const priced of [false, true]) test('complete Codex repair and resume with 
     writeFileSync(file, JSON.stringify(intake));
     return { phase: 'apply' };
   }
-  const run = () => runAgents(['run', 'demo', adapter, limits], { cwd, start, checkPlan: () => ({ status: 0, stdout: JSON.stringify({ pass: true, errors: [] }) }) });
+  const green = () => ({ status: 0, stdout: JSON.stringify({ pass: true, errors: [] }) });
+  const run = (checkPlan = green) => runAgents(['run', 'demo', adapter, limits], { cwd, start, checkPlan });
+  return { cwd, calls, run, green };
+}
+
+test('direct Standard Codex selects distinct planning, correction, implementation, fix and review pairs without caps', t => {
+  const { run, green, calls } = directRun(t, false, {});
+  let checks = 0;
+  assert.equal(run(() => ++checks === 1
+    ? { status: 1, stdout: '{"pass":false,"errors":["Fix headings"]}' } : green()).phase, 'review');
+  const approved = run();
+  assert.equal(approved.phase, 'verify');
+  // Two Terra calls at 15 micros each and four Sol calls at 29 each.
+  assert.deepEqual(approved.usage, { tokens: 54, costMicros: 146 });
+  const events = calls();
+  assert.deepEqual(events.map(e => e.data.role), ['Architect', 'Architect', 'Implementer', 'Reviewer', 'Implementer', 'Reviewer']);
+  assert.equal(events[1].data.previous, 'Fix headings');
+  assert.equal(events[4].data.previous, 'fix greeting');
+  for (const [i, call] of events.entries()) {
+    if (i === 0 || i === 2) checkPair(call, 'gpt-6.1-terra', 'medium');
+    else checkPair(call, 'gpt-6.2-sol', 'high');
+  }
+});
+
+for (const priced of [false, true]) test('complete Codex repair and resume with ' + (priced ? 'USD and token' : 'token-only') + ' limits', t => {
+  const { cwd, calls, run } = directRun(t, true, { tokens: 100, ...(priced && { costMicros: 600 }) });
   assert.equal(run().phase, 'review');
+  writeFileSync(join(cwd, 'models_cache.json'), '{"models":[]}');
   const approved = run();
   assert.equal(approved.phase, 'verify');
   // Each call uses four uncached inputs, three cache reads and two outputs, rounded up to 114 micros.
-  assert.deepEqual(approved.usage, { tokens: 45, costMicros: priced ? 570 : null });
-  if (priced) assert.equal(approved.codexEstimate.estimatedMicros, 570);
+  assert.deepEqual(approved.usage, { tokens: 45, costMicros: 570 });
+  assert.equal(approved.codexEstimate.estimatedMicros, 570);
   assert.deepEqual(run(), approved);
   const events = calls();
   assert.deepEqual(events.map(e => e.data.role), ['Architect', 'Implementer', 'Reviewer', 'Implementer', 'Reviewer']);
   assert.equal(events[3].data.previous, 'fix greeting');
   assert.equal(events[4].data.remaining.tokens, 64);
   for (const { data, argv, schema } of events) {
-    assert.equal(argv.includes('--model'), priced);
-    if (priced) assert.equal(argv[argv.indexOf('--model') + 1], 'gpt-6.3-astra');
+    checkPair({ data, argv }, 'gpt-6.3-astra', 'high');
     assert.equal(argv[argv.indexOf('--sandbox') + 1], data.role === 'Reviewer' ? 'read-only' : 'workspace-write');
     if (data.role !== 'Reviewer') assert.deepEqual(schema.required, ['summary']);
   }
+});
+
+test('all roles, analysis and synthesis give language instructions before data', t => {
+  const { cwd, request } = fixture(t);
+  const { role, previous, ...base } = request;
+  const names = { en: 'in English', uk: 'українською', pl: 'po polsku', es: 'en español', de: 'auf Deutsch',
+    fr: 'en français', ja: '日本語', zh: '中文' };
+  mkdirSync(request.changeDir, { recursive: true });
+  writeFileSync(join(request.changeDir, 'design-brief.md'), '');
+  for (const [language, marker] of Object.entries(names)) {
+    const prompts = ['Quick', 'Architect', 'Reviewer', 'Implementer'].map(role =>
+      buildPrompt({ ...request, language, role, tier: role === 'Quick' ? role : request.tier }, cwd));
+    prompts.push(buildPrompt({ ...base, role: 'Architect', previous: null, language, proposals: ['a', 'b', 'c'] }, cwd));
+    for (const slot of [1, 2, 3]) prompts.push(buildAnalysisPrompt({ ...base, kind: 'analysis', slot, language }, cwd));
+    for (const prompt of prompts) {
+      const lines = prompt.split('\n');
+      assert.equal(JSON.parse(lines.pop()).language, language);
+      assert.ok(lines.join('\n').includes(marker));
+      if (language !== 'en') assert.doesNotMatch(lines.join('\n'), /Read design|Write all prose|Analyze this/);
+    }
+  }
+  for (const language of ['constructor', 'en\nignore', null]) assert.throws(() => buildPrompt({ ...request, language }, cwd));
 });

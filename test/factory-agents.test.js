@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { runAgents } from '../scripts/factory-agents.mjs';
 import { statusReport } from '../scripts/factory-status.mjs';
 import { readLive } from '../scripts/factory-live.mjs';
+import { readPlan } from '../scripts/factory.mjs';
 import { workflow } from '../scripts/factory-workflow.mjs';
 
 function fixture(t, { quick = false, strict = false, limits = { repairs: 1 }, behavior = '' } = {}) {
@@ -540,7 +541,11 @@ test('Manual Strict verification after a lost code reply preserves the reservati
     const dir = join(f.cwd, 'openspec/changes/demo');
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'tasks.md'), '- [ ] 1.1 Verify');
-    const record = { digest: 'approved', startedAt: 1, attempts: 0 };
+    mkdirSync(join(dir, 'specs/demo'), { recursive: true });
+    for (const file of ['design', 'proposal', 'apply-notes', 'specs/demo/spec']) writeFileSync(join(dir, file + '.md'), file);
+    writeFileSync(join(dir, 'review.md'), 'Verdict: APPROVE');
+    const evidence = { change: 'demo', key: 'a'.repeat(16), evidenceId: 'b'.repeat(64), scope: 'full', reused: true };
+    const record = { digest: readPlan(dir).digest, startedAt: 1, attempts: 0, planDrift: false, evidence };
     const commands = [];
     const run = args => workflow(args, {
       cwd: f.cwd,
@@ -550,7 +555,7 @@ test('Manual Strict verification after a lost code reply preserves the reservati
         f.put(join(f.store, 'demo.json'), record);
         return record;
       },
-      report: () => [{ scope: 'full', status: 'PASS' }],
+      report: () => ({ change: 'demo', checks: [{ status: 'PASS', ...evidence }] }),
     });
     assert.equal(f.invoke({ start: run }).phase, 'uncertain');
     const stopped = f.read(f.file);
@@ -831,6 +836,10 @@ test('reject malformed budgets, impossible reserves and damaged role data', t =>
   writeFileSync(f.file, JSON.stringify(state));
   assert.throws(f.invoke, /Binding/);
   delete state.planningRepairs;
+  const workflowFile = join(f.cwd, '.agents/factory/workflows/demo.json');
+  const old = JSON.parse(readFileSync(workflowFile));
+  delete old.triage.language;
+  writeFileSync(workflowFile, JSON.stringify(old));
   const hash = data => createHash('sha256').update(data).digest('hex');
   state.binding = hash(JSON.stringify(['demo', 'ticket:' + f.ticket, 'Standard', f.adapter,
     hash(readFileSync(f.adapter)), { repairs: 1 }]));
@@ -864,4 +873,77 @@ test('overflow keeps Tier 1 and capped stops while reporting only representable 
     assert.deepEqual(f.invoke(), out);
     assert.equal(f.calls().length, 2);
   }
+});
+
+test('a changed analysis coordinator blocks a saved enhanced run without dispatch or checkpoint migration', t => {
+  const f = enhanced(t);
+  assert.equal(f.invoke().phase, 'review');
+  const saved = f.read(f.file);
+  const original = fs.readFileSync;
+  try {
+    fs.readFileSync = (path, ...args) => String(path).endsWith('/scripts/factory-analysis.mjs')
+      ? Buffer.from('changed coordinator') : original(path, ...args);
+    syncBuiltinESMExports();
+    assert.equal(f.status().agents.phase, 'review');
+    assert.equal(f.invoke({ start: f.start }).phase, 'blocked');
+    assert.deepEqual(f.read(f.file), saved);
+    assert.equal(f.calls().length, 4);
+  } finally {
+    fs.readFileSync = original;
+    syncBuiltinESMExports();
+  }
+  assert.equal(f.invoke({ start: f.start }).phase, 'verify');
+  assert.equal(f.calls().length, 6);
+});
+
+test('adapter receives language only via child environment and resume checks the bound code', t => {
+  const before = process.env.FACTORY_TASK_LANGUAGE;
+  const f = fixture(t, { behavior: `
+    if ('language' in req || process.env.FACTORY_TASK_LANGUAGE !== 'pl'
+        || !process.env.FACTORY_TASK_INSTRUCTIONS.includes('po polsku')) process.exit(1);
+  ` });
+  const file = join(f.cwd, '.agents/factory/workflows/demo.json');
+  const state = JSON.parse(readFileSync(file));
+  state.triage.language = 'pl';
+  writeFileSync(file, JSON.stringify(state));
+  assert.equal(f.invoke().phase, 'review');
+  assert.equal(process.env.FACTORY_TASK_LANGUAGE, before);
+  const saved = readFileSync(f.file);
+  for (const language of ['fr', undefined, '../en']) {
+    state.triage.language = language;
+    writeFileSync(file, JSON.stringify(state));
+    assert.throws(f.invoke);
+    assert.deepEqual(readFileSync(f.file), saved);
+    assert.equal(f.calls().length, 1);
+  }
+});
+
+test('prompt ticket disagreement blocks analysis before reservation', t => {
+  const f = enhanced(t);
+  const folder = join(f.store, 'prompts/demo');
+  mkdirSync(folder, { recursive: true });
+  f.put(join(folder, 'ticket.json'), { language: 'ja' });
+  assert.equal(f.invoke().phase, 'blocked');
+  assert.deepEqual(f.calls(), []);
+  assert.equal(existsSync(f.file), false);
+});
+
+test('language changes during analysis stop synthesis and retain only completed charges', t => {
+  const f = enhanced(t, `
+    if (slot === 1) {
+      const file = '.agents/factory/workflows/demo.json';
+      const state = JSON.parse(fs.readFileSync(file));
+      state.triage.language = 'ja';
+      fs.writeFileSync(file, JSON.stringify(state));
+    }
+  `);
+  const state = f.read(f.state);
+  state.triage.language = 'fr';
+  f.put(f.state, state);
+  const result = f.invoke();
+  assert.equal(result.phase, 'planning-blocked');
+  assert.equal(result.usage.costMicros, 60);
+  assert.deepEqual(f.calls().map(call => call.language), ['fr', 'fr', 'fr']);
+  assert.equal(f.invoke().phase, 'blocked');
+  assert.equal(f.calls().length, 3);
 });

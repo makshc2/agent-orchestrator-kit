@@ -1,3 +1,4 @@
+import { validatePhaseCalls, validatePhasePlan } from './factory-phase-models.mjs';
 import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -97,16 +98,26 @@ export function analysisShare(remaining, limits) {
 export function analysisConsent(intake, limits) {
   const { prompt } = intake;
   if (!prompt || equal(prompt, limits)) return undefined;
-  const decision = prompt.analysisDecision;
-  requireValid(exact(prompt, ['limits', 'analysisDecision']) && equal(prompt.limits, limits)
-    && intake.tier === 'Strict' && intake.triage?.recommended === 'Strict' && intake.taskBudget
-    && exact(decision, ['offerDigest', 'answer']) && decision.answer === 'yes'
+  const { analysisDecision: decision, phasePlan } = prompt;
+  const keys = ['limits'];
+  if (phasePlan) {
+    keys.push('phasePlan');
+    validatePhasePlan(phasePlan, intake);
+    requireValid(phasePlan.repairs === limits.repairs && phasePlan.enhanced === (decision?.answer === 'yes'));
+  }
+  if (decision) keys.push('analysisDecision');
+  requireValid((phasePlan || decision) && exact(prompt, keys) && equal(prompt.limits, limits));
+  if (!decision) return undefined;
+  requireValid(intake.tier === 'Strict' && intake.triage?.recommended === 'Strict' && intake.taskBudget
+    && exact(decision, ['offerDigest', 'answer']) && (decision.answer === 'yes' || (phasePlan && decision.answer === 'no'))
     && typeof decision.offerDigest === 'string' && /^[0-9a-f]{64}$/.test(decision.offerDigest));
-  return decision;
+  return decision.answer === 'yes' ? decision : undefined;
 }
 
 export function validateAnalysis(run, intake) {
   const decision = analysisConsent(intake, run.taskBudget?.originalLimits);
+  if (intake.prompt) requireValid(equal(intake.prompt.phasePlan, run.phasePlan));
+  if (run.phasePlan) validatePhasePlan(run.phasePlan, intake);
   if (!decision) return requireValid(!Object.hasOwn(run, 'analysis'));
   requireValid(exact(run.analysis, ['offerDigest', 'slots']) && run.analysis.offerDigest === decision.offerDigest
     && equal(run.analysis.slots, [1, 2, 3]));
@@ -390,6 +401,7 @@ export function validateCharges(run, snapshot) {
   requireValid(nextRaise === raises.length && equal(limits, data.effectiveLimits));
   requireValid(equal(byRole, run.byRole) && equal(usage, run.usage) && timeMs === run.timeMs);
   checkPhase(run, byRole, limits);
+  if (Object.hasOwn(run, 'phasePlan') || Object.hasOwn(run, 'phaseCalls')) validatePhaseCalls(run);
   return limits;
 }
 

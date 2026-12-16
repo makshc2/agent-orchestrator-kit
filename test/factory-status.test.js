@@ -10,7 +10,9 @@ import {
   guardLive, holdEffect, holdFactory, markRunning, operatorFor, operatorStatus, readHold, renderOperator, statusReport,
   usageLine, validName,
 } from '../scripts/factory-status.mjs';
+import { readPlan } from '../scripts/factory.mjs';
 import { workflow } from '../scripts/factory-workflow.mjs';
+import { phaseCharge, phasePlanFor, phaseRow } from '../scripts/factory-phase-models.mjs';
 // A namespace import keeps the earlier tests runnable before the role script gains its new export.
 import * as roles from '../scripts/factory-agents.mjs';
 
@@ -237,6 +239,13 @@ function sleeper(ms) {
 
 const MARK = '.agents/factory/running/demo.json';
 
+test('only an approved enhanced schedule triggers interrupted analysis guidance', () => {
+  const step = answer => operatorStatus({ name: 'demo',
+    workflow: { ...w('proposal', 'Strict'), prompt: { analysisDecision: { answer } } } });
+  assert.match(step('yes').finished, /3\+1/);
+  assert.equal(step('no').finished, 'intake');
+});
+
 test('status reads without writing and reports unreadable state as unknown', t => {
   const { cwd, put } = project(t);
   assert.equal(factoryStatus(cwd, 'demo').phase, 'none');
@@ -254,6 +263,57 @@ test('status reads without writing and reports unreadable state as unknown', t =
   assert.equal(report.operator.line, renderOperator('demo', report.operator));
   assert.doesNotMatch(JSON.stringify(report), /PRIVATE/);
   assert.deepEqual(readdirSync(join(cwd, '.agents/factory')).sort(), ['agents', 'workflows']);
+});
+
+test('legacy Quick shows saved rates and totals without forwarding unchecked strings or accepting stripped plans', t => {
+  const { cwd, put } = project(t);
+  const prompt = { repairs: 0, initialCostMicros: 10000, costMicros: 1000000 };
+  const codexEstimate = { model: 'gpt-6.2-sol', source: 'session',
+    usdPerMillion: { input: 2, cacheRead: 0.1, output: 10 }, roles: ['Quick'], estimatedMicros: 27 };
+  const usage = { tokens: 7, costMicros: 27 };
+  const usd = { initialUsd: 0.01, ceilingUsd: 1, allocatedUsd: 0.01, spentUsd: 0.000027,
+    remainingUsd: 0.999973, codexEstimatedUsd: 0.000027 };
+  const quickCall = { phase: 'quick', usage, usd, codexEstimate };
+  const show = patch => {
+    put('.agents/factory/workflows/demo.json', { ...w('quick', 'Quick'), prompt, quickCall: { ...quickCall, ...patch } });
+    const report = statusReport(cwd, 'demo');
+    assert.doesNotMatch(JSON.stringify(report), /PRIVATE|claude-other/);
+    return report.quickCall;
+  };
+  assert.deepEqual(show({ next: 'PRIVATE', usd: { ...usd, session: 'PRIVATE' }, usage: { ...usage, model: 'PRIVATE' } }), quickCall);
+  for (const patch of [{ model: 'claude-other' }, { roles: ['PRIVATE'] }, { source: 'PRIVATE' },
+    { usdPerMillion: { ...codexEstimate.usdPerMillion, leak: 'PRIVATE' } }, { estimatedMicros: 'PRIVATE' }]) {
+    assert.equal(show({ codexEstimate: { ...codexEstimate, ...patch } }).codexEstimate, undefined);
+  }
+  assert.equal(show({ phaseDigest: 'PRIVATE', phaseCalls: [] }).codexEstimate, undefined);
+  assert.equal(show({ phase: 'PRIVATE' }), undefined);
+});
+
+test('a Quick reservation needs a live run to be pending and its own digest to identify the model', t => {
+  const { cwd, put } = project(t);
+  const triage = { recommended: 'Quick', signals: { files: 1 } };
+  const phasePlan = phasePlanFor({ tier: 'Quick', assessment: triage, executors: { Quick: 'codex' },
+    repairs: 0, tokens: 25000 }, { source: 'bundled' });
+  const prompt = { limits: { repairs: 0, initialCostMicros: 10000, costMicros: 1000000 }, phasePlan };
+  const show = (phase = 'pending', phaseDigest = phasePlan.digest) => {
+    put('.agents/factory/workflows/demo.json', { ...w('quick', 'Quick'), triage, prompt,
+      quickCall: { phase, phaseDigest, phaseCalls: [] } });
+    return statusReport(cwd, 'demo').quickCall.codexEstimate;
+  };
+  assert.equal(show().phases[0].state, 'unknown');
+  const verify = markRunning(cwd, 'demo', 'verify');
+  assert.equal(show().phases[0].state, 'unknown');
+  verify();
+  const run = markRunning(cwd, 'demo', 'run');
+  assert.equal(show().phases[0].state, proof ? 'pending' : 'unknown');
+  assert.equal(show('uncertain').phases[0].state, 'unknown');
+  assert.equal(show('pending', 'PRIVATE'), undefined);
+  run();
+  const charge = phaseCharge(phaseRow(phasePlan, 'Quick', 1), { tokens: 10, inputTokens: 8, outputTokens: 2 });
+  put('.agents/factory/workflows/demo.json', { ...w('human-pr', 'Quick'), triage, prompt,
+    quickCall: { phase: 'quick', phaseDigest: phasePlan.digest, phaseCalls: [charge],
+      usage: { tokens: charge.tokens, costMicros: charge.costMicros } } });
+  assert.equal(statusReport(cwd, 'demo').quickCall.codexEstimate.estimatedMicros, 2);
 });
 
 test('a call counts as running only with proof and its record is never overwritten', t => {
@@ -372,15 +432,22 @@ test('the operator line survives state that cannot be read at all', { skip: proc
   }
 });
 
+const evidence = { change: 'demo', key: 'a'.repeat(16), evidenceId: 'b'.repeat(64), scope: 'full', reused: true };
+const fullReport = () => ({ change: 'demo', checks: [{ status: 'PASS', ...evidence }] });
+
 function flow(t, patch = {}) {
   const { cwd, put } = project(t);
   put('ticket.json', { ticket: 'PRIVATE-7', files: 4, quick: false, local: true, knownCheck: true, highRisk: false, ...patch });
   const tasks = text => put('openspec/changes/demo/tasks.md', text);
   tasks('- [ ] 1.1 implement');
-  const record = { digest: 'approved', startedAt: 1, attempts: 0 };
+  const dir = join(cwd, 'openspec/changes/demo');
+  mkdirSync(join(dir, 'specs/demo'), { recursive: true });
+  for (const file of ['design', 'proposal', 'apply-notes', 'specs/demo/spec']) writeFileSync(join(dir, file + '.md'), file);
+  writeFileSync(join(dir, 'review.md'), 'Verdict: APPROVE');
+  const record = { digest: readPlan(dir).digest, startedAt: 1, attempts: 0, planDrift: false, evidence };
   const seen = [];
   const deps = {
-    cwd, commandPrefix: P, report: () => [{ status: 'PASS', scope: 'full' }],
+    cwd, commandPrefix: P, report: fullReport,
     execute: ([action]) => {
       if (action === 'verify') {
         seen.push({ ...factoryStatus(cwd, 'demo'), saved: state().phase });
@@ -828,13 +895,13 @@ test('a verify call record stays open until its result is saved and is closed on
       ['verifying', true, proof ? true : 'unknown', 'apply']);
   };
   const f = flow(t);
-  const passed = observed(f, () => [{ status: 'PASS', scope: 'full' }]);
+  const passed = observed(f, fullReport);
   const verified = f.invoke('verify');
   inFlight(passed);
   assert.deepEqual([verified.phase, verified.operator.running, verified.operator.finished, f.state().phase, callInfo(f.cwd, 'demo').open],
     ['verified', false, 'verify (passed)', 'verified', false]);
   const g = flow(t);
-  const failing = observed(g, () => [{ status: 'FAIL', scope: 'full' }]);
+  const failing = observed(g, () => ({ change: 'demo', checks: [{ status: 'FAIL', ...evidence }] }));
   const failed = g.invoke('verify');
   inFlight(failing);
   assert.deepEqual([failed.phase, failed.operator.running, failed.operator.finished, g.state().phase, callState(g.cwd, 'demo')],
@@ -1045,4 +1112,49 @@ test('task budget status rejects damaged state without disclosing checkpoint dat
   put('.agents/factory/agents/demo.json', { phase: 'review', usage: { tokens: 'PRIVATE' }, taskBudget: {} });
   assert.deepEqual(report().taskBudget, { state: 'unavailable' });
   assert.doesNotMatch(JSON.stringify(report()), /PRIVATE/);
+});
+
+test('status discloses validated language only for a regular workflow file', async t => {
+  const { storedLanguage, workflowLanguage } = await import('../scripts/factory-language.mjs');
+  const cwd = mkdtempSync(join(tmpdir(), 'lang-status-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const dir = join(cwd, '.agents/factory/workflows');
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, 'demo.json');
+  const state = { identity: 'description:Зроби PRIVATE', phase: 'proposal', tier: 'Standard' };
+  writeFileSync(path, JSON.stringify(state));
+  assert.equal(workflowLanguage(state, cwd), 'uk');
+  assert.equal(statusReport(cwd, 'demo').workflow.language, undefined);
+  assert.equal(readFileSync(path, 'utf8'), JSON.stringify(state));
+  writeFileSync(path, JSON.stringify({ ...state, triage: { language: 'ja' } }));
+  const report = statusReport(cwd, 'demo');
+  assert.equal(report.workflow.language, 'ja');
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE/);
+  symlinkSync(path, join(dir, 'link.json'));
+  assert.equal(storedLanguage(cwd, 'link'), undefined);
+  writeFileSync(path, JSON.stringify({ ...state, triage: { language: 'invalid' } }));
+  assert.equal(storedLanguage(cwd, 'demo'), undefined);
+});
+
+test('operator guidance and holds follow the saved language and preserve commands and state codes', t => {
+  const { cwd, put } = project(t);
+  const labels = { uk: 'потрібна дія', en: 'action required', pl: 'wymagane działanie', de: 'erforderliche Aktion',
+    es: 'acción necesaria', fr: 'action requise', ja: '必要な操作', zh: '所需操作' };
+  for (const [language, label] of Object.entries(labels)) {
+    put('.agents/factory/workflows/demo.json', { ...w('apply', 'Strict'), triage: { language } });
+    const op = factoryStatus(cwd, 'demo');
+    assert.equal(op.phase, 'apply');
+    assert.ok(op.line.includes(label));
+    assert.ok(op.operatorAction.includes('/opsx:apply demo'));
+    assert.ok(op.operatorAction.endsWith(P + 'verify demo --reviewed'));
+    const held = holdFactory(cwd, 'demo', 'pause');
+    assert.ok(held.operator.operatorAction.includes(RESUME));
+    assert.equal(held.operator.running, false);
+    if (language !== 'en') {
+      assert.doesNotMatch(held.inFlight, /No Factory call/);
+      assert.doesNotMatch(held.operator.operatorAction, /Operator pause/);
+      assert.doesNotMatch(op.finished, /specification review/);
+    }
+    clearHold(cwd, 'demo');
+  }
 });

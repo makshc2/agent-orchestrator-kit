@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { factory, readPlan } from '../scripts/factory.mjs';
-import { workflow } from '../scripts/factory-workflow.mjs';
+import { recordQuickCall, workflow } from '../scripts/factory-workflow.mjs';
+import { phasePlanFor, phaseCharge, phaseRow } from '../scripts/factory-phase-models.mjs';
 
 function fixture(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'workflow-'));
@@ -81,7 +82,8 @@ test('each Quick prerequisite is mandatory and description stays out of output',
   }
 });
 
-const pass = [{ status: 'PASS', scope: 'full' }];
+const evidence = { change: 'demo', key: 'a'.repeat(16), evidenceId: 'b'.repeat(64), scope: 'full', reused: true };
+const pass = [{ status: 'PASS', ...evidence }];
 
 function conductor(t, patch = { quick: false }) {
   const f = fixture(t);
@@ -90,12 +92,15 @@ function conductor(t, patch = { quick: false }) {
   mkdirSync(change, { recursive: true });
   const tasks = text => writeFileSync(join(change, 'tasks.md'), text);
   tasks('- [ ] 1.1 implement');
-  const record = { digest: 'approved', startedAt: 1, attempts: 0 };
+  mkdirSync(join(change, 'specs/demo'), { recursive: true });
+  for (const file of ['design', 'proposal', 'apply-notes', 'specs/demo/spec']) writeFileSync(join(change, file + '.md'), file);
+  writeFileSync(join(change, 'review.md'), 'Verdict: APPROVE');
+  const record = { digest: readPlan(change).digest, startedAt: 1, attempts: 0, planDrift: false, evidence };
   const options = { calls: 0, checks: pass, passed: true };
   function persist() {
     writeFileSync(join(f.cwd, '.agents/factory/demo.json'), JSON.stringify(record));
   }
-  f.deps.report = () => options.checks;
+  f.deps.report = () => ({ change: 'demo', checks: options.checks });
   f.deps.execute = ([action, name]) => {
     assert.equal(name, 'demo');
     if (action === 'start') {
@@ -154,7 +159,7 @@ test('success is reused only on the same factory attempt with fresh evidence and
   invoke('start');
   assert.equal(invoke('verify').phase, 'verified');
   assert.equal(invoke('verify').phase, 'verified');
-  tasks('- [x] 1.1 done');
+  tasks('- [x] 1.1 implement');
   assert.equal(invoke('resume').phase, 'human-pr');
   options.checks = [{ status: 'STALE', scope: 'full' }];
   assert.equal(invoke('resume').phase, 'inspect');
@@ -166,6 +171,26 @@ test('success is reused only on the same factory attempt with fresh evidence and
   assert.equal(invoke('resume').phase, 'inspect');
   assert.equal(invoke('start').phase, 'exhausted');
   assert.equal(options.calls, 2);
+});
+
+test('resume refuses replaced evidence, incomplete records and plan changes without another attempt', t => {
+  for (const interrupted of [false, true]) {
+    for (const mode of ['replacement', 'legacy', 'plan', 'partial']) {
+      const { invoke, tasks, options, record, persist } = conductor(t);
+      invoke('start');
+      if (interrupted) {
+        options.interrupt = 'after';
+        assert.throws(() => invoke('verify'), /interrupted/);
+      } else assert.equal(invoke('verify').phase, 'verified');
+      if (mode === 'replacement') options.checks = [{ ...pass[0], evidenceId: 'c'.repeat(64) }];
+      if (mode === 'partial') options.checks = [{ ...pass[0], scope: 'narrowed' }];
+      if (mode === 'legacy') delete record.evidence;
+      if (mode === 'plan') tasks('- [ ] 1.1 changed');
+      persist();
+      const resumed = invoke('resume');
+      assert.deepEqual([resumed.phase, resumed.attempts, options.calls], [interrupted ? 'inspect' : 'retry', 1, 1]);
+    }
+  }
 });
 
 test('promotion clears success but preserves spent attempts', t => {
@@ -229,9 +254,6 @@ test('only the exact reviewed run and persisted next absolute attempt can record
     execFileSync('git', ['init', '-q'], { cwd });
     writeFileSync(join(cwd, '.gitignore'), '.agents/factory/\n');
     const dir = join(cwd, 'openspec/changes/demo');
-    mkdirSync(join(dir, 'specs'));
-    for (const file of ['design', 'proposal', 'apply-notes']) writeFileSync(join(dir, file + '.md'), file);
-    writeFileSync(join(dir, 'review.md'), 'Verdict: APPROVE');
     Object.assign(record, { digest: readPlan(dir).digest, attempts: mismatch === 'invalid' ? null : 7, planDrift: false });
     invoke('start');
     const cache = join(cwd, '.agents/factory/learning/cache.json');
@@ -533,4 +555,79 @@ test('retriage ignores a non-safe-integer declared files', t => {
     writeFileSync(checkpoint, JSON.stringify(state, null, 2) + '\n');
     assert.equal('retriage' in invoke('resume'), false, String(files));
   }
+});
+
+test('Quick binds the selected catalog row before dispatch and rejects a second reservation or changed charge', t => {
+  const f = fixture(t);
+  const plan = phasePlanFor({ tier: 'Quick', assessment: { signals: { files: 1 } }, repairs: 0,
+    tokens: 25000, executors: { Quick: 'codex' } }, { source: 'bundled' });
+  const limits = { repairs: 0, costMicros: 100000, initialCostMicros: 10000 };
+  f.deps.prompt = { limits, phasePlan: plan };
+  assert.throws(() => f.intake({ files: 2 }), /Invalid Codex phase plan/);
+  assert.equal(existsSync(f.checkpoint), false);
+  assert.equal(f.intake({ files: 1 }).phase, 'quick');
+  const pending = { phase: 'pending', phaseDigest: plan.digest, phaseCalls: [] };
+  assert.throws(() => recordQuickCall(f.checkpoint, { ...pending, phaseDigest: 'x' }));
+  recordQuickCall(f.checkpoint, pending);
+  assert.throws(() => recordQuickCall(f.checkpoint, pending));
+  assert.match(f.invoke('resume').next, /without replay/);
+  const charge = phaseCharge(phaseRow(plan, 'Quick', 1), { tokens: 10, inputTokens: 8, outputTokens: 2, costMicros: 100 });
+  assert.equal(charge.costMicros, 2);
+  const done = { ...pending, phase: 'quick', phaseCalls: [charge], usage: { tokens: 10, costMicros: 2 } };
+  assert.throws(() => recordQuickCall(f.checkpoint, { ...done, usage: { tokens: 10, costMicros: 0 } }));
+  recordQuickCall(f.checkpoint, done);
+  assert.throws(() => recordQuickCall(f.checkpoint, done));
+  assert.deepEqual(JSON.parse(readFileSync(f.checkpoint)).quickCall, done);
+  const saved = JSON.parse(readFileSync(f.checkpoint));
+  for (const damage of [
+    state => { state.quickCall.phaseCalls[0].costMicros++; },
+    state => { delete state.prompt.phasePlan; },
+    state => { delete state.quickCall.phaseDigest; },
+    state => {
+      delete state.prompt.phasePlan;
+      delete state.quickCall.phaseDigest;
+      delete state.quickCall.phaseCalls;
+    },
+  ]) {
+    const edited = structuredClone(saved);
+    damage(edited);
+    writeFileSync(f.checkpoint, JSON.stringify(edited));
+    assert.throws(() => f.invoke('resume'));
+    assert.deepEqual(JSON.parse(readFileSync(f.checkpoint)), edited);
+  }
+});
+
+test('Quick resumes legacy flat limits but rejects nested limits without a schedule before reservation', t => {
+  const f = fixture(t);
+  const limits = { repairs: 0, costMicros: 100000, initialCostMicros: 10000 };
+  f.deps.prompt = limits;
+  f.intake({ files: 1 });
+  const legacy = readFileSync(f.checkpoint, 'utf8');
+  const stripped = { ...JSON.parse(legacy), prompt: { limits } };
+  writeFileSync(f.checkpoint, JSON.stringify(stripped));
+  assert.throws(() => f.invoke('resume'), /Invalid taskBudget/);
+  assert.throws(() => recordQuickCall(f.checkpoint, { phase: 'pending' }), /Invalid taskBudget/);
+  assert.deepEqual(JSON.parse(readFileSync(f.checkpoint)), stripped);
+
+  writeFileSync(f.checkpoint, legacy);
+  recordQuickCall(f.checkpoint, { phase: 'pending' });
+  const pending = readFileSync(f.checkpoint, 'utf8');
+  assert.match(f.invoke('resume').next, /without replay/);
+  assert.equal(readFileSync(f.checkpoint, 'utf8'), pending);
+});
+
+test('task language survives repeated intake and escalation independently of ticket ID', t => {
+  const { intake, checkpoint, cwd } = fixture(t);
+  const first = intake({ description: 'Dodaj przycisk' });
+  assert.equal(first.triage.language, 'pl');
+  assert.equal(intake({ description: 'Add button' }).triage.revision, first.triage.revision);
+  assert.equal(intake({ highRisk: true }).triage.language, 'pl');
+  assert.throws(() => intake({ language: 'uk' }), /language/);
+  const saved = JSON.parse(readFileSync(checkpoint));
+  assert.equal(saved.triage.language, 'pl');
+  assert.equal(saved.identity, 'ticket:KIT-1');
+  writeFileSync(join(cwd, 'other.json'), JSON.stringify({ description: 'Зроби звіт', files: 1, quick: true,
+    local: true, knownCheck: true, highRisk: false }));
+  assert.equal(workflow(['intake', 'other', 'other.json'], { cwd }).triage.language, 'uk');
+  assert.equal(intake().triage.language, 'pl');
 });

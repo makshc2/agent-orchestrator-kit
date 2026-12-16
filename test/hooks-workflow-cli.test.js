@@ -83,6 +83,19 @@ test('hooks verify and complete follow the binding and print Claude findings', a
     const verified = run(dir, ['hooks', 'verify', '--change', 'demo-change', '--session', 'sess']);
     assert.equal(verified.status, 0, verified.stderr);
     assert.match(verified.stdout, /verification/);
+    const json = run(dir, ['hooks', 'verify', '--change', 'demo-change', '--session', 'sess', '--json']);
+    assert.equal(json.status, 0, json.stderr);
+    const receipt = JSON.parse(json.stdout);
+    assert.match(receipt.key, /^[a-f0-9]{16}$/);
+    assert.match(receipt.evidenceId, /^[a-f0-9]{64}$/);
+    assert.deepEqual(receipt, {
+      change: 'demo-change', scope: 'full', reused: true, key: receipt.key, evidenceId: receipt.evidenceId,
+    });
+    await writeFile(join(dir, 'probe.cjs'), "console.log('PRIVATE'); process.exit(1);");
+    const failed = run(dir, ['hooks', 'verify', '--change', 'demo-change', '--session', 'sess', '--json']);
+    assert.equal(failed.status, 0, failed.stderr);
+    assert.equal(JSON.parse(failed.stdout), null);
+    assert.doesNotMatch(json.stdout + json.stderr + failed.stdout + failed.stderr, /PRIVATE|probe\.cjs/);
     assert.doesNotMatch(`${verified.stdout}\n${verified.stderr}`, /probe\.cjs/);
   } finally {
     await rm(dir, { recursive: true, force: true });

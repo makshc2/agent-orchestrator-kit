@@ -1,7 +1,10 @@
+import { storedLanguage } from './factory-language.mjs';
+import { promptText } from './factory-messages.mjs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { sumMeter, validatePhaseCalls, validateQuickCall } from './factory-phase-models.mjs';
 import { codexPricingFor } from '../bin/openai-cost-estimate.js';
 
 export function usdMicros(value) {
@@ -40,7 +43,59 @@ export function allocation(limits, spent) {
   return Math.min(cap, (Math.floor(spent / initial) + 1) * initial);
 }
 
-export function codexEstimate(run) {
+function phaseEstimate(plan, calls, pending, unknown = false) {
+  const phases = plan.rows.map(row => {
+    const matching = calls.filter(call => call.phase === row.phase);
+    const waiting = pending.includes(row.phase);
+    const subtotal = sumMeter(matching, 'costMicros');
+    const state = waiting ? (unknown ? 'unknown' : 'pending') : !matching.length ? 'unused'
+      : subtotal === null ? 'unknown' : 'charged';
+    return { ...row, state, calls: matching.length, estimatedMicros: state === 'charged' ? subtotal : null };
+  });
+  const byModel = {};
+  for (const model of new Set(phases.map(row => row.model))) {
+    const matching = calls.filter(call => call.model === model);
+    const waiting = phases.some(row => row.model === model && pending.includes(row.phase));
+    if (matching.length || waiting) {
+      byModel[model] = { calls: matching.length, tokens: waiting ? null : sumMeter(matching, 'tokens'),
+        estimatedMicros: waiting ? null : sumMeter(matching, 'costMicros') };
+    }
+  }
+  return { roles: plan.roles, source: plan.source, phases, byModel,
+    estimatedMicros: pending.length ? null : sumMeter(calls, 'costMicros') };
+}
+
+// Detailed model choices belong to the consent and status views. A launch
+// result retains the meter without disclosing selections in generic logs.
+export function launchReport(result, cwd = process.cwd(), name = result.name) {
+  const language = storedLanguage(cwd, name);
+  // Leave commands, role identifiers and successful handoffs byte-for-byte intact.
+  if (language && language !== 'en' && ['planning-blocked', 'blocked', 'budget', 'uncertain', 'held'].includes(result.phase)
+      && result.next && !/^(?:node |npx |\/opsx:)/.test(result.next)) {
+    const next = result.message ?? result.operator?.operatorAction ?? promptText(language).uncertain;
+    result = { ...result, next };
+  }
+  const estimate = result.codexEstimate;
+  if (!estimate?.phases) return result;
+  const { roles, estimatedMicros, source } = estimate;
+  return { ...result, codexEstimate: { roles, estimatedMicros, source,
+    ...(source === 'bundled' && { warning: language ? 'Codex — ' + promptText(language).bundled : 'Вбудований каталог Codex. Доступ облікового запису не перевірено.' }) } };
+}
+
+export function quickEstimate(workflow) {
+  try {
+    const pending = validateQuickCall(workflow);
+    return phaseEstimate(workflow.prompt.phasePlan, workflow.quickCall.phaseCalls, pending, workflow.quickCall.phase === 'uncertain');
+  } catch { return undefined; }
+}
+
+export function codexEstimate(run, workflow) {
+  if (Object.hasOwn(run ?? {}, 'phasePlan') || Object.hasOwn(run ?? {}, 'phaseCalls')
+      || Object.hasOwn(workflow?.prompt ?? {}, 'phasePlan')) {
+    try {
+      return phaseEstimate(run.phasePlan, run.phaseCalls, validatePhaseCalls(run, workflow));
+    } catch { return undefined; }
+  }
   if (!Array.isArray(run?.codexPricing?.roles)) return undefined;
   const pricing = codexPricingFor(run.codexPricing);
   if (!pricing) return undefined;

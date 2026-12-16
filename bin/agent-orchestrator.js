@@ -12,7 +12,7 @@ import { reviewVerdicts } from './review-verdict.js';
 import {
   INSTALLED_PREFIX as FACTORY_PREFIX, callInfo, holdFactory, intakeDone, operatorFor, statusReport, usageLine, validName,
 } from '../scripts/factory-status.mjs';
-import { liveView, readLive } from '../scripts/factory-live.mjs';
+import { codexLines, liveView, readLive } from '../scripts/factory-live.mjs';
 import { randomUUID } from 'node:crypto';
 import { attributeCodex, projectSourceIds, warnAttribution, withMetricsLock } from './codex-progress.js';
 import { collectSpend } from './spend-collect.js';
@@ -21,6 +21,9 @@ import { resolveRestoreClient, ampThreadIdFromEnv } from './session-client.js';
 import { validateProjectedSpecs } from './spec-preflight.js';
 import { collectRecoverySources } from './recovery-sources.js';
 import { CANONICAL_ROLE_TOKENS, readKnowledge, renderKnowledge, slug, validKnowledgePath } from './project-knowledge.js';
+import { storedLanguage } from '../scripts/factory-language.mjs';
+import { cliMessages } from '../scripts/factory-cli-messages.mjs';
+import { sessionMessages } from '../scripts/factory-session-messages.mjs';
 import { buildRecoveryBriefing } from './session-recovery.js';
 import { syncInstructionMirrors } from './instruction-mirrors.js';
 import {
@@ -1491,6 +1494,48 @@ function buildNextSessionPrompt(fields, agentLanguage, meta = {}) {
     .map((line) => `\n${line}`)
     .join('');
 
+  if (meta.messages) {
+    const m = meta.messages;
+    const handoff = `openspec/changes/${name}/handoff.md`;
+    const specialist = spawnName || '<phase-specialist>';
+    const fallback = mode => spawnFallback
+      ? `
+${mode === 'restore' ? m.both : m.failure}: \`session-handoff\` (${mode}, Amp: ${m.spawn} \`subagent-session-handoff\`).`
+      : '';
+    return `${cmd}
+
+${m.intro} \`${name}\` (\`project.agent_language: ${agentLanguage}\`). ${m.phase}
+
+## Role
+- Next role / phase subagent: \`${specialist}\`
+- Amp: ${m.spawn} \`${ampWrapper}\`.
+- Cursor / Claude: ${m.spawn} \`.cursor/agents/${specialist}.md\` / \`.claude/agents/${specialist}.md\`.
+- conductor: ${m.parent}
+
+## Start
+\`npx agent-orchestrator-kit handoff ${name} --restore\` (handoff.md, decisions.md, Attach)
+${m.restore} \`${handoff}\`.${fallback('restore')}
+${m.then} \`Handoff.next_command\`.
+
+## Context
+- Closed role: ${fields.closedRole || m.missing}
+- Change: ${inlineChangeLabel(fields.change, name)}
+- Done:
+${fields.done || m.missing}
+- Blocked:
+${fields.blocked || 'none'}
+- Attach:
+${fields.attach || `- \`openspec/changes/${name}/\``}
+- Subagents for this session:
+${fields.spawn || `- \`${specialist}\``}
+- Constraints:
+${fields.constraints || m.constraints}${extra}
+
+## HARD STOP
+${m.save} \`${handoff}\` → \`npx agent-orchestrator-kit handoff ${name}\` (exit 0) → ${m.exit} (\`/opsx:…\`)${fallback('persist')}
+${m.truth} \`.agents/rules/session-handoff.mdc\`.`;
+  }
+
   if (uk) {
     const restoreFallback = spawnFallback
       ? ' Заспавни `session-handoff` у режимі restore лише якщо недоступні і CLI, і handoff.md (Amp: isolated `subagent-session-handoff`).'
@@ -1653,7 +1698,7 @@ function localIsoDate(now = new Date()) {
 }
 
 const RESTORE_DECISIONS_LIMIT = 10;
-function printRecoveryBriefing(projectDir, changeName, fields, unpersisted) {
+function printRecoveryBriefing(projectDir, changeName, fields, unpersisted, m) {
   if (unpersisted.length === 0) return;
   try {
     const sources = collectRecoverySources(projectDir, changeName, {
@@ -1663,7 +1708,7 @@ function printRecoveryBriefing(projectDir, changeName, fields, unpersisted) {
       missingHandoffFields,
       parseDecisionsFileEntries,
     });
-    for (const line of buildRecoveryBriefing(sources, { changeName })) console.log(line);
+    for (const line of buildRecoveryBriefing(sources, { changeName, messages: m })) console.log(line);
   } catch (error) {
     log.warn(`recovery briefing failed: ${String(error.message || error).split('\n')[0]}`);
   }
@@ -1683,15 +1728,15 @@ function newestArtifactMtimeMs(dir, top = true) {
   return newest;
 }
 
-function printUnpersistedWarnings(warnings) {
+function printUnpersistedWarnings(warnings, m) {
   for (const warning of warnings) {
-    log.warn(`UNPERSISTED SESSION — ${warning}. Tell the user, and recover what you can from git history and the artifacts before continuing.`);
+    log.warn(m ? `UNPERSISTED SESSION — ${warning}. ${m.recover}` : `UNPERSISTED SESSION — ${warning}. Tell the user, and recover what you can from git history and the artifacts before continuing.`);
   }
 }
 
 // A previous /opsx:* session that skipped Session Exit leaves no trace the
 // next session would notice; restore is the one place every client passes.
-function collectUnpersistedSessionWarnings(changeDir) {
+function collectUnpersistedSessionWarnings(changeDir, m) {
   const warnings = [];
   if (!existsSync(changeDir)) return warnings;
   try {
@@ -1699,15 +1744,15 @@ function collectUnpersistedSessionWarnings(changeDir) {
     if (existsSync(metricsPath)) {
       const pending = JSON.parse(readFileSync(metricsPath, 'utf-8')).pending;
       if (pending && pending.startedAt) {
-        warnings.push(`previous session (${pending.role || 'unknown role'}, started ${pending.startedAt}) was never persisted: no \`handoff <name>\` run closed it. Its context may be missing from handoff.md / decisions.md`);
+        warnings.push(m ? `${pending.role || m.unknown} (${pending.startedAt}) — ${m.missing}: handoff <name>` : `previous session (${pending.role || 'unknown role'}, started ${pending.startedAt}) was never persisted: no \`handoff <name>\` run closed it. Its context may be missing from handoff.md / decisions.md`);
       }
     }
     const handoffPath = join(changeDir, 'handoff.md');
     const newest = newestArtifactMtimeMs(changeDir);
     if (!existsSync(handoffPath)) {
-      if (newest > 0) warnings.push('change has artifacts but no handoff.md: the session that wrote them did not run Session Exit');
+      if (newest > 0) warnings.push(m ? `handoff.md: ${m.missing}` : 'change has artifacts but no handoff.md: the session that wrote them did not run Session Exit');
     } else if (newest > statSync(handoffPath).mtimeMs + UNPERSISTED_MTIME_SLACK_MS) {
-      warnings.push('handoff.md is older than the change artifacts: the last session edited them without a Session Exit, so handoff.md may be stale');
+      warnings.push(m ? m.stale : 'handoff.md is older than the change artifacts: the last session edited them without a Session Exit, so handoff.md may be stale');
     }
   } catch {
     // The check is advisory; a malformed metrics.json must not block restore.
@@ -5470,6 +5515,7 @@ hooksCommand
   .option('--agent <id>', 'native subagent id')
   .option('--narrow-command <command>', 'narrow verifier command; requires --reason')
   .option('--reason <text>', 'why the verifier command is narrowed')
+  .option('--json', 'print a safe receipt for a fresh successful verification')
   .action(async (opts) => {
     if (opts.narrowCommand && !opts.reason) {
       log.err('--reason is required with --narrow-command');
@@ -5492,6 +5538,15 @@ hooksCommand
     if (!result.ok) {
       log.err(result.reason || 'verification failed');
       process.exitCode = 1;
+      return;
+    }
+    if (opts.json) {
+      const { record, key, reused } = result;
+      const success = record?.reusable === true && ['full', 'narrowed'].includes(record.status)
+        && key === record.key && record.evidenceId;
+      console.log(JSON.stringify(success
+        ? { change: opts.change, key, evidenceId: record.evidenceId, scope: record.status, reused }
+        : null));
       return;
     }
     log.ok(`verification ${result.record?.status ?? 'done'}`);
@@ -5517,10 +5572,16 @@ async function printEvidence(opts) {
       }
     }
     const report = await buildReport({ projectDir, ids: scopeIds(projectDir), changeId: opts.change, input });
-    process.stdout.write(opts.json ? renderJson(report) : renderMarkdown(report, { summarizeChecks: opts.summarizeChecks }));
+    process.stdout.write(opts.json ? renderJson(report) : renderMarkdown(report, {
+      summarizeChecks: opts.summarizeChecks,
+      messages: opts.summarizeChecks ? cliMessages[storedLanguage(projectDir, opts.change)] : undefined,
+    }));
   } catch (error) {
+    const m = opts.summarizeChecks && !opts.json && cliMessages[storedLanguage(projectDir, opts.change)];
     const message = error instanceof ReportInputError ? error.message : 'report failed';
-    process.stderr.write(`hooks report: ${message}\n`);
+    process.stderr.write(m && m !== cliMessages.en
+      ? `Factory report: ${opts.input && error instanceof ReportInputError ? m.input : m.report}\n`
+      : `hooks report: ${message}\n`);
     process.exitCode = 1;
   }
 }
@@ -5585,7 +5646,9 @@ factoryCommand.command('ceiling [usd]').allowExcessArguments(false)
   });
 // Every refusal ends with the line that states running or stopped, the phase and the required action.
 function refuse(name, message) {
-  console.error(message);
+  const m = cliMessages[storedLanguage(process.cwd(), name)];
+  const key = ['json', 'strict', 'locked', 'budgetLocked', 'identity', 'invalid', 'low', 'quick', 'reviewed', 'analysis'].find(key => cliMessages.en[key] === message);
+  console.error(m && m !== cliMessages.en ? m[key] ?? m.failure : message);
   console.error(operatorFor(process.cwd(), name, { prefix: FACTORY_PREFIX }).line);
   process.exitCode = 1;
 }
@@ -5632,19 +5695,23 @@ factoryCommand.command('budget-check <name>').allowExcessArguments(false)
 evidenceOptions(factoryCommand.command('report <name>').allowExcessArguments(false)
   .description('Read PR evidence without running checks or changing state'))
   .action((name, opts) => printEvidence({ ...opts, change: name, summarizeChecks: true }));
-function liveFor(name, { agents, taskBudget }) {
+const statusEstimate = report => report.quickCall?.codexEstimate ?? report.agents?.codexEstimate;
+
+function liveFor(name, report) {
   let call = 'unknown';
   try {
     call = callInfo(process.cwd(), name).state;
   } catch {
     call = 'unknown';
   }
-  return liveView({ live: readLive(process.cwd(), name), run: agents, call, now: Date.now(), name, taskBudget });
+  return liveView({ live: readLive(process.cwd(), name), run: report.agents, call, now: Date.now(), name,
+    language: report.workflow?.language, taskBudget: report.taskBudget, codexEstimate: statusEstimate(report) });
 }
 
 function liveSignature(data) {
   const { call, check, budget } = data;
-  return JSON.stringify([data.state, data.running, data.taskBudget, call && [call.role, call.action, call.tokens], check !== null && check !== undefined,
+  return JSON.stringify([data.state, data.running, data.taskBudget, data.codexEstimate,
+    call && [call.role, call.action, call.tokens], check !== null && check !== undefined,
     budget && [budget.tokens.remaining, budget.tokens.state, budget.costMicros.remaining, budget.costMicros.state, budget.repairs.remaining]]);
 }
 
@@ -5656,7 +5723,7 @@ factoryCommand.command('status <name>').allowExcessArguments(false)
     if (!validName(name)) return refuse(name, 'Invalid name');
     const report = statusReport(process.cwd(), name, { prefix: FACTORY_PREFIX });
     if (!opts.live) {
-      console.log(opts.json ? JSON.stringify(report) : report.operator.line);
+      console.log(opts.json ? JSON.stringify(report) : [report.operator.line, ...codexLines(statusEstimate(report), report.workflow?.language)].join('\n'));
       return;
     }
     const view = liveFor(name, report);
@@ -5690,7 +5757,7 @@ factoryCommand.command('watch <name>').allowExcessArguments(false)
       }
       if (status.running !== true) return;
       if (Date.now() >= deadline) {
-        console.error('Watch timed out while a Factory call is still running');
+        console.error(cliMessages[storedLanguage(process.cwd(), name) ?? 'en'].timeout);
         process.exitCode = 1;
         return;
       }
@@ -5705,11 +5772,12 @@ factoryCommand.command('run <name>').allowExcessArguments(false)
   .requiredOption('--limits <file>', 'limits JSON')
   .addHelpText('after', 'For new task budgets, calculated token and time targets are advisory by default. Explicit caps still apply.')
   .action(async (name, opts, command) => {
+    const m = cliMessages[storedLanguage(process.cwd(), name) ?? 'en'];
     if (Boolean(opts.adapter) === Boolean(opts.providers) || opts.adapter === '' || opts.providers === '') {
-      command.error('error: supply exactly one of --adapter FILE or --providers FILE');
+      command.error('error: ' + m.adapter);
     }
     if (opts.raiseTokens !== undefined && (!/^[1-9]\d*$/.test(opts.raiseTokens) || !Number.isSafeInteger(Number(opts.raiseTokens)))) {
-      command.error('error: --raise-tokens requires a positive safe integer');
+      command.error('error: ' + m.raise);
     }
     const cwd = process.cwd();
     const { refusedRun, runAgents } = await import('../scripts/factory-agents.mjs');
@@ -5725,7 +5793,8 @@ factoryCommand.command('run <name>').allowExcessArguments(false)
       // Adapter and checkpoint diagnostics can include private text.
       output = refusedRun(cwd, name, FACTORY_PREFIX);
     }
-    console.log(JSON.stringify(output));
+    const { launchReport } = await import('../scripts/factory-usd.mjs');
+    console.log(JSON.stringify(launchReport(output, cwd, name)));
     if (output.learningSuggestion || output.learningWarning) (await import('./factory-learning.js')).printLearning(output);
     console.error(output.operator.line);
     const accepted = opts.raiseTokens === undefined ? ['review', 'verify'] : ['review', 'verify', 'Implementer', 'Reviewer'];
@@ -6247,7 +6316,10 @@ program
 
     const name = resolved;
     const orchestratorMeta = readOrchestratorMeta(projectDir);
-    const { agentLanguage } = orchestratorMeta;
+    const language = storedLanguage(projectDir, name);
+    const agentLanguage = language ?? orchestratorMeta.agentLanguage;
+    const m = sessionMessages[language];
+    orchestratorMeta.messages = m;
     const changeDir = join(projectDir, 'openspec', 'changes', name);
 
     if (opts.restore) {
@@ -6264,32 +6336,32 @@ program
       const memoryItems = loadMemoryItems(memoryPath).filter(
         (item) => item.type === 'entity' && String(item.name || '').includes(name),
       );
-      const unpersisted = collectUnpersistedSessionWarnings(changeDir);
+      const unpersisted = collectUnpersistedSessionWarnings(changeDir, m);
       if (!fields && memoryItems.length === 0) {
-        printUnpersistedWarnings(unpersisted);
-        printRecoveryBriefing(projectDir, name, fields, unpersisted);
+        printUnpersistedWarnings(unpersisted, m);
+        printRecoveryBriefing(projectDir, name, fields, unpersisted, m);
         if (handoffReadError) {
-          log.warn(`handoff.md unreadable (${handoffReadError}) — using Memory JSON only`);
+          log.warn(m ? `handoff.md: ${m.unreadable}. ${m.memory}` : `handoff.md unreadable (${handoffReadError}) — using Memory JSON only`);
         }
-        log.err(`No handoff.md or Memory entities for ${name}`);
-        log.info(`Expected: ${filePath}`);
+        log.err(m ? `${name}: ${m.missing} — handoff.md / Memory` : `No handoff.md or Memory entities for ${name}`);
+        log.info(m ? filePath : `Expected: ${filePath}`);
         process.exitCode = 1;
         return;
       }
       if (fields) {
         log.ok(`handoff.md: ${filePath}`);
-        console.log(`next_command: ${fields.nextCommand || '(missing)'}`);
-        console.log(`next_role: ${fields.nextRole || '(missing)'}`);
-        console.log(`closed_role: ${fields.closedRole || '(missing)'}`);
+        console.log(`next_command: ${fields.nextCommand || `(${m?.missing ?? 'missing'})`}`);
+        console.log(`next_role: ${fields.nextRole || `(${m?.missing ?? 'missing'})`}`);
+        console.log(`closed_role: ${fields.closedRole || `(${m?.missing ?? 'missing'})`}`);
         console.log('');
         console.log(fields.done || '');
         console.log('');
         console.log('attach:');
         console.log(fields.attach || '');
       } else if (handoffReadError) {
-        log.warn(`handoff.md unreadable (${handoffReadError}) — using Memory JSON only`);
+        log.warn(m ? `handoff.md: ${m.unreadable}. ${m.memory}` : `handoff.md unreadable (${handoffReadError}) — using Memory JSON only`);
       } else {
-        log.warn('handoff.md missing — using Memory JSON only');
+        log.warn(m ? `handoff.md: ${m.missing}. ${m.memory}` : 'handoff.md missing — using Memory JSON only');
       }
       const decisionsPath = decisionsFilePath(projectDir, name);
       if (existsSync(decisionsPath)) {
@@ -6298,7 +6370,7 @@ program
           entries = parseDecisionsFileEntries(readFileSync(decisionsPath, 'utf-8'));
         } catch (error) {
           const reason = String(error.message || error).split('\n')[0].slice(0, 80);
-          log.warn(`decisions.md unreadable (${reason})`);
+          log.warn(m ? `decisions.md: ${m.unreadable}` : `decisions.md unreadable (${reason})`);
         }
         if (entries) {
           log.ok(`decisions.md: ${decisionsPath}`);
@@ -6310,7 +6382,7 @@ program
             console.log(`- ${entry.date} ${entry.text}`);
           }
           if (older > 0) {
-            console.log(`(${older} older entries in openspec/changes/${name}/decisions.md)`);
+            console.log(`(${older} ${m?.older ?? 'older entries in'} openspec/changes/${name}/decisions.md)`);
           }
         }
       } else {
@@ -6321,8 +6393,8 @@ program
       } else {
         log.warn(`Memory JSON empty or missing at ${memoryPath}`);
       }
-      printUnpersistedWarnings(unpersisted);
-      printRecoveryBriefing(projectDir, name, fields, unpersisted);
+      printUnpersistedWarnings(unpersisted, m);
+      printRecoveryBriefing(projectDir, name, fields, unpersisted, m);
       if (opts.metrics !== false && existsSync(changeDir)) {
         const client = resolveRestoreClient({
           env: process.env,
@@ -6333,9 +6405,9 @@ program
         const metricsPath = metricsRecordSessionStart(projectDir, name, fields ? fields.nextRole : '', client);
         const clientLabel = client.platform
           ? `${client.platform}${client.threadId ? ` ${client.threadId}` : ''} (${client.source})`
-          : 'unknown — pass --platform';
-        log.ok(`metrics: session start recorded (${metricsPath.replace(`${projectDir}/`, '')})`);
-        log.info(`metrics: client ${clientLabel}`);
+          : m ? `${m.missing} — --platform` : 'unknown — pass --platform';
+        log.ok(`metrics: ${m?.recorded ?? 'session start recorded'} (${metricsPath.replace(`${projectDir}/`, '')})`);
+        log.info(`metrics: ${m?.client ?? 'client'} ${clientLabel}`);
       }
       const advice = restoreKnowledge(projectDir, changeDir, fields?.nextRole);
       if (advice) console.log(advice);
@@ -6388,8 +6460,8 @@ program
     const fields = fieldsFromSections(name, sections, extra);
     const missing = missingHandoffFields(fields);
     if (missing.length) {
-      log.err(`handoff.md incomplete — missing: ${missing.join(', ')}`);
-      log.err('Write the file sections or pass --closed-role, --done/--summary, and --next-command');
+      log.err(m ? `handoff.md — ${m.missing}: ${missing.join(', ')}` : `handoff.md incomplete — missing: ${missing.join(', ')}`);
+      log.err(m ? `${m.save} handoff.md / --closed-role, --done/--summary, --next-command` : 'Write the file sections or pass --closed-role, --done/--summary, and --next-command');
       process.exitCode = 1;
       return;
     }
@@ -6458,7 +6530,7 @@ program
 
     console.error(
       pc.dim(
-        greenApply
+        m ? (greenApply ? m.merge : m.copy) : greenApply
           ? 'Run the line below in a terminal after the PR is merged — no new chat needed (/opsx:archive is the fallback).'
           : 'Copy the prompt below into the next chat as one fenced block. Do not include this line.',
       ),

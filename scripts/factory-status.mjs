@@ -1,9 +1,15 @@
+import { statusMessages } from './factory-status-messages.mjs';
+import { storedLanguage } from './factory-language.mjs';
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
-import { advisoryBudget, analysisReport, checkBudget, validateAnalysis, validateCharges } from './factory-task-budget.mjs';
-import { codexEstimate, spending } from './factory-usd.mjs';
+import { isDeepStrictEqual } from 'node:util';
+import { codexPricingFor } from '../bin/openai-cost-estimate.js';
+import {
+  advisoryBudget, analysisConsent, analysisReport, checkBudget, normalizeLimits, validateAnalysis, validateCharges,
+} from './factory-task-budget.mjs';
+import { codexEstimate, quickEstimate, spending } from './factory-usd.mjs';
 
 export const INSTALLED_PREFIX = 'npx agent-orchestrator-kit factory ';
 export const SCRIPT_PREFIX = 'node scripts/factory-workflow.mjs ';
@@ -34,46 +40,52 @@ function commands(name, prefix, tier, providers) {
   };
 }
 
+const fill = (message, ...args) => message.replace(/\{(\d+)\}/g, (_, i) => args[i]);
 const INSPECT = {
-  'tasks-missing': c => 'Restore checkbox tasks in openspec/changes/' + c.name + '/tasks.md, then ' + c.cmd('resume'),
-  'plan-changed': c => 'Check the reviewed plan, then ' + c.cmd('start'),
-  interrupted: c => 'Inspect the interrupted verification with ' + c.report + ', then ' + c.verify,
-  'no-pending-task': c => 'Leave one task unchecked in openspec/changes/' + c.name + '/tasks.md, then ' + c.verify,
+  'tasks-missing': c => c.m.restore + 'openspec/changes/' + c.name + '/tasks.md' + c.m.then + c.cmd('resume'),
+  'plan-changed': c => c.m.fixPlan + c.m.then + c.cmd('start'),
+  interrupted: c => c.m.inspect + c.report + c.m.then + c.verify,
+  'no-pending-task': c => c.m.unchecked + 'openspec/changes/' + c.name + '/tasks.md' + c.m.then + c.verify,
 };
-const terminal = (c, why, manual) => 'Terminal for the role run: ' + why + ', so Factory run launches nothing more for '
-  + c.name + '. Continue by hand: ' + manual;
-const rerun = c => c.run + (c.providers ? ' with the same provider map and limits' : ' with the same adapter and limits');
+const terminal = (c, why, manual) => (c.english ? 'Terminal for the role run: ' + why + ', so Factory run launches nothing more for '
+  : why + c.m.end) + c.name + c.m.continue + manual;
+const rerun = c => c.run + (c.providers ? c.m.providers : c.m.adapter);
 
-// Each row: what has just finished, then the action. x carries reason, role and the by-hand continuation.
+// Each row holds the finished message key and the action for this phase.
 export const WORKFLOW_PHASES = {
-  quick: ['intake', c => '/opsx:quick ' + c.name + ', then ' + c.cmd('resume')],
-  proposal: ['intake', c => '/opsx:propose ' + c.name + ', then /opsx:review ' + c.name + ', then ' + c.cmd('start')],
-  apply: ['specification review and reviewed start', c => '/opsx:apply ' + c.name + ' leaving the last task unchecked, then ' + c.verify],
-  retry: ['verify (failed, budget remains)', c => 'Inspect evidence with ' + c.report + ', then ' + c.verify],
-  verifying: ['apply', c => c.cmd('resume') + ' recovers the recorded result'],
-  verified: ['verify (passed)', c => 'Complete the remaining tasks, then ' + c.cmd('resume')],
-  'human-pr': ['verify (passed, all tasks done)', c => 'Human PR review. Factory has nothing left to run for ' + c.name],
-  inspect: [null, (c, x) => Object.hasOwn(INSPECT, x.reason ?? '') ? INSPECT[x.reason](c) : c.cmd('resume') + ' states the exact reason'],
-  exhausted: ['verify (budget exhausted)', (c, x) => 'Terminal: the verification budget is spent'
-    + (x.reason === 'interrupted-exhausted' ? ' and the last verification was interrupted' : '') + ', so Factory launches nothing more for '
-    + c.name + '. Review evidence with ' + c.report + '; further work needs a new change name and intake'],
-  failed: ['verify (failed)', c => 'Inspect evidence with ' + c.report + ', then ' + c.cmd('resume')],
+  quick: ['intake', c => '/opsx:quick ' + c.name + c.m.then + c.cmd('resume')],
+  proposal: ['intake', c => '/opsx:propose ' + c.name + c.m.then + '/opsx:review ' + c.name + c.m.then + c.cmd('start')],
+  apply: ['approved', c => '/opsx:apply ' + c.name + c.m.last + c.m.then + c.verify],
+  retry: ['retry', c => c.m.evidence + c.report + c.m.then + c.verify],
+  verifying: ['apply', c => c.cmd('resume') + c.m.recover],
+  verified: ['passed', c => c.m.complete + c.m.then + c.cmd('resume')],
+  'human-pr': ['all', c => c.m.pr + c.name],
+  inspect: [null, (c, x) => Object.hasOwn(INSPECT, x.reason ?? '') ? INSPECT[x.reason](c) : c.cmd('resume') + c.m.reason],
+  exhausted: ['spent', (c, x) => c.m.exhausted + (x.reason === 'interrupted-exhausted' ? c.m.interrupted : '')
+    + c.m.end + c.name + '. ' + (c.english ? 'Review evidence with ' : c.m.evidence) + c.report + c.m.new],
+  failed: ['failed', c => c.m.evidence + c.report + c.m.then + c.cmd('resume')],
 };
 export const AGENT_PHASES = {
-  uncertain: [null, (c, x) => terminal(c, 'the reserved ' + x.role + ' call has '
-    + (c.providers ? 'no accepted result' : 'no recorded result') + ' and is never replayed', x.manual)],
-  planning: ['Architect call (Tier 1 failed, repair pending)', rerun],
-  review: ['Architect planning (Tier 1 passed)', c => '/opsx:review ' + c.name + ', then ' + rerun(c)],
-  Implementer: ['Reviewer (changes requested)', rerun],
+  uncertain: [null, (c, x) => terminal(c, (c.english ? 'the reserved ' + x.role + ' call has '
+    + (c.providers ? 'no accepted result' : 'no recorded result') : x.role + ' ' + (c.providers ? c.m.absent : c.m.lost))
+    + c.m.never, x.manual)],
+  planning: ['planning', rerun],
+  review: ['review', c => '/opsx:review ' + c.name + c.m.then + rerun(c)],
+  Implementer: ['changes', rerun],
   Reviewer: ['Implementer', rerun],
-  budget: ['role run (stopped at a usage limit)', (c, x) => x.recoverable
-    ? 'Approve a higher total token limit with ' + c.run + ' --raise-tokens TOTAL, or continue by hand: ' + x.manual
-    : terminal(c, 'a usage limit is reached or cannot be evaluated', x.manual)],
-  blocked: ['Reviewer (blocked)', (c, x) => terminal(c, 'the reviewer identity matched the implementer or the repair allowance is spent', x.manual)],
-  'planning-blocked': ['Architect planning (Tier 1 failed)', (c, x) => terminal(c, 'planning failed Tier 1 (check with ' + c.gate + ')', x.manual)],
+  budget: ['budget', (c, x) => x.recoverable
+    ? c.m.raise + c.run + ' --raise-tokens TOTAL' + c.m.manual + x.manual
+    : terminal(c, c.m.limit, x.manual)],
+  blocked: ['blocked', (c, x) => terminal(c, c.m.reviewFailed, x.manual)],
+  'planning-blocked': ['planFailed', (c, x) => terminal(c, c.m.gate + c.gate + ')', x.manual)],
   verify: ['Reviewer (APPROVE)', c => c.verify],
 };
 const RESUMABLE = ['planning', 'review', 'Implementer', 'Reviewer'];
+
+function catalog(workflow) {
+  const code = workflow?.triage?.language;
+  return typeof code === 'string' && Object.hasOwn(statusMessages, code) ? statusMessages[code] : statusMessages.en;
+}
 
 // Pure: maps saved state to what the operator must know. It never reads or writes anything.
 export function operatorStatus({
@@ -81,13 +93,18 @@ export function operatorStatus({
   refused, obstacle = null, providers = false,
 } = {}) {
   const c = commands(name, prefix, record(workflow) ? workflow.tier : undefined, agents ? agents.providers === true : providers);
+  const m = catalog(workflow);
+  c.m = m;
+  c.english = m === statusMessages.en;
   if (workflow?.prompt) c.run = INSTALLED_PREFIX + 'prompt --continue ' + name;
   const unknown = operatorAction => ({ running: 'unknown', phase: 'unknown', finished: null, operatorAction, required: true });
   // No command can get past such a path, so the manual step comes before anything else.
   if (typeof obstacle === 'string' && obstacle) {
+    if (!c.english) return unknown(m.remove + obstacle + m.then + c.status);
     return unknown('Remove ' + obstacle + ' by hand: Factory never follows or replaces it. Then ' + c.status + ' names the next step');
   }
   if ((workflow !== null && !record(workflow)) || (agents !== null && !record(agents)) || (!workflow && agents)) {
+    if (!c.english) return unknown(m.invalid + name + ' (.agents/factory/)');
     return unknown('Inspect unreadable Factory state for ' + name + ' under .agents/factory/');
   }
   if (!workflow) {
@@ -97,32 +114,32 @@ export function operatorStatus({
   const key = useAgents ? agents.phase : workflow.phase;
   const table = useAgents ? AGENT_PHASES : WORKFLOW_PHASES;
   if (typeof key !== 'string' || !Object.hasOwn(table, key)) {
+    if (!c.english) return unknown(m.invalid + name + ' (.agents/factory/)');
     return unknown('Inspect unknown Factory phase for ' + name + ' under .agents/factory/');
   }
   const role = useAgents && AGENT_ROLES.includes(agents.reserved) ? agents.reserved : 'role';
   const reviewedStart = useAgents && key === 'review' && workflow.phase === 'apply';
   const by = WORKFLOW_PHASES[workflow.phase][1](c, {});
-  const finished = reviewedStart ? WORKFLOW_PHASES.apply[0] : table[key][0];
+  const finishKey = reviewedStart ? WORKFLOW_PHASES.apply[0] : table[key][0];
+  const finished = m[finishKey] ?? finishKey;
   const recoverable = useAgents && ['review', 'Implementer', 'Reviewer', 'verify'].includes(agents.budgetResume);
-  const row = reviewedStart ? rerun(c) + ', or continue by hand: ' + by : table[key][1](c, { reason, role, manual: by, recoverable });
+  const row = reviewedStart ? rerun(c) + m.manual + by : table[key][1](c, { reason, role, manual: by, recoverable });
   const phase = useAgents ? 'agents:' + (key === 'uncertain' && role !== 'role' ? role : key) : key;
   const inFlight = key === (useAgents ? 'uncertain' : 'verifying');
   const pidText = Number.isSafeInteger(pid) ? ' (pid ' + pid + ')' : '';
-  const stale = c.cmd('resume') + ' closes the stale record';
+  const stale = c.cmd('resume') + m.stale;
   // A refused run repeats its fixed reason only where a corrected run can launch something.
   const rerunnable = ['proposal', 'apply'].includes(workflow.phase) && (!useAgents || RESUMABLE.includes(key));
   if (call === 'alive') {
     return {
       running: true, phase, finished, required: false,
-      operatorAction: 'none: the in-flight call' + pidText + ' cannot be interrupted by Factory and will finish on its own; ' + c.watch + ' follows it'
-        + (hold ? '; then operator ' + hold + ' blocks the next launch until ' + c.cmd('resume') : ''),
+      operatorAction: fill(m.wait, pidText, c.watch) + (hold ? fill(m.runningHold, hold, c.cmd('resume')) : ''),
     };
   }
   if (call === 'unproven') {
     return {
       running: 'unknown', phase, finished, required: true,
-      operatorAction: 'A process' + pidText + ' is alive but cannot be proven to be a Factory call for ' + name
-        + '. If a Factory command for it is running, wait; if none is, ' + stale,
+      operatorAction: fill(m.unproven, pidText, name) + '. ' + m.waitCheck + stale,
     };
   }
   // An unclosed record is never reported as stopped, at any phase: it blocks run and verify until resume closes it.
@@ -130,9 +147,9 @@ export function operatorStatus({
   if (unclosed && !inFlight) {
     return {
       running: 'unknown', phase, finished, required: true,
-      operatorAction: 'An unclosed Factory call record' + pidText + ' blocks run and verify for ' + name
-        + ', and nothing proves that call has ended. If a Factory command for ' + name + ' is still running, wait; if none is, '
-        + stale + ' and names the next step',
+      operatorAction: fill(m.unclosed, pidText, name) + '. ' + (c.english
+        ? 'If a Factory command for ' + name + ' is still running, wait; if none is, ' + stale + ' and names the next step'
+        : m.waitCheck + stale + m.then + c.status),
     };
   }
   if (inFlight && call !== 'gone') {
@@ -140,55 +157,47 @@ export function operatorStatus({
     return {
       running: 'unknown', phase, finished, required: true,
       operatorAction: call === 'orphaned'
-        ? 'The Factory process' + pidText + ' ended without recording a result, but its ' + child + ' process may still be running. When none is left, ' + stale
-        : 'No record proves whether a Factory ' + (useAgents ? 'run' : 'verify') + ' call for ' + name
-          + ' is running. If one is running in another terminal, wait; if none is, ' + stale,
+        ? fill(m.orphan, pidText, child) + stale
+        : fill(m.noProof, useAgents ? 'run' : 'verify', name) + '. '
+          + (c.english ? 'If one is running in another terminal, wait; if none is, ' : m.waitCheck) + stale,
     };
   }
-  if (workflow?.prompt?.analysisDecision && workflow.phase === 'proposal'
+  if (workflow?.prompt?.analysisDecision?.answer === 'yes' && workflow.phase === 'proposal'
       && (!agents || key === 'uncertain' || key === 'planning-blocked' || (key === 'budget' && !recoverable))) {
     return {
-      running: false, phase, required: true, finished: '3+1 planning stopped without an accepted plan',
-      operatorAction: 'Inspect the analysis and reconcile usage. Do not replay. A new launch needs a new task and fresh consent.'
-        + (hold ? ' Lift the hold with ' + c.cmd('resume') + '.' : ''),
+      running: false, phase, required: true, finished: m.analysis,
+      operatorAction: m.consent + (hold ? m.lift + c.cmd('resume') + '.' : ''),
     };
   }
   if (key === 'quick' && workflow.quickCall && !hold) {
     const returned = workflow.quickCall.phase === 'quick';
     return {
       running: false, phase, required: true,
-      finished: returned ? 'Quick session returned' : 'Quick stopped, check usage and outcome',
-      operatorAction: (returned ? 'Inspect checks with ' : 'Reconcile provider spend before continuing. Do not replay. Inspect with ') + c.report,
+      finished: returned ? m.quick : m.quickStop,
+      operatorAction: (returned ? m.checks : m.reconcile) + c.report,
     };
   }
-  const callResult = c.providers ? 'call (no accepted result)' : 'call (interrupted, result not recorded)';
+  const callResult = c.providers ? m.absent : m.lost;
+  const reasonText = useAgents && RESUMABLE.includes(key) && typeof agentsNext === 'string' && agentsNext
+    || rerunnable && typeof refused === 'string' && refused;
   return {
     running: false, phase,
-    finished: inFlight ? (useAgents ? role + ' ' + callResult : 'verify (interrupted, attempt spent)') : finished,
-    operatorAction: hold ? 'Operator ' + hold + ' is active (pause and stop differ only in this label): ' + c.cmd('resume') + ' lifts it'
-      : useAgents && RESUMABLE.includes(key) && typeof agentsNext === 'string' && agentsNext ? agentsNext + ', then ' + rerun(c)
-        : rerunnable && typeof refused === 'string' && refused ? refused + ', then ' + rerun(c) : row,
+    finished: inFlight ? (useAgents ? role + ' ' + callResult : m.spentAttempt) : finished,
+    operatorAction: hold ? fill(m.hold, hold, c.cmd('resume'))
+      : reasonText ? (c.english ? reasonText : m.safe) + m.then + rerun(c) : row,
     required: true,
   };
 }
 
 // The only place that turns a status into the line shown to the operator.
-export function renderOperator(name, status) {
-  const state = status.running === true ? 'RUNNING' : status.running === false
-    ? 'STOPPED (nothing is running)' : 'UNKNOWN (cannot tell whether a call is running)';
-  return 'Factory ' + name + ': ' + state + ' | phase: ' + status.phase + ' | finished: ' + (status.finished ?? 'unknown')
-    + ' | action required: ' + status.operatorAction;
+export function renderOperator(name, status, m = statusMessages.en) {
+  const state = status.running === true ? m.running : status.running === false ? m.stopped : m.uncertain;
+  return 'Factory ' + name + ': ' + state + ' | ' + m.phase + ': ' + status.phase + ' | ' + m.finished + ': '
+    + (status.finished ?? m.unknown) + ' | ' + m.action + ': ' + status.operatorAction;
 }
 
-export function holdEffect(status) {
-  const tail = ' Factory start, verify and run launch nothing until resume. pause and stop differ only in the recorded label.';
-  if (status.running === true) {
-    return 'The in-flight call cannot be interrupted by Factory: it runs to completion and records its result and spent attempt.'
-      + ' Stopping its process by hand would leave the adapter or check process running and its result unrecorded.' + tail;
-  }
-  if (status.running === false) return 'No Factory call is in flight, so nothing is interrupted.' + tail;
-  return 'Cannot tell whether a call is in flight. If one is, Factory cannot interrupt it and it records its result when it ends;'
-    + ' if it was interrupted earlier, its attempt stays spent and it is never replayed automatically.' + tail;
+export function holdEffect(status, m = statusMessages.en) {
+  return (status.running === true ? m.active : status.running === false ? m.idle : m.unsure) + m.tail;
 }
 
 const store = (cwd, kind, name) => join(cwd, '.agents/factory', kind, name + '.json');
@@ -207,12 +216,12 @@ function irregular(cwd, name) {
 }
 
 // What the operator has to remove by hand before any command can continue.
-function obstacle(cwd, name) {
+function obstacle(cwd, name, localized) {
   const link = ['.agents', '.agents/factory', '.agents/factory/running', '.agents/factory/holds']
     .find(path => lstatSync(join(cwd, path), { throwIfNoEntry: false })?.isSymbolicLink() === true);
-  if (link) return 'the symbolic link ' + link;
+  if (link) return localized ? link : 'the symbolic link ' + link;
   const path = irregular(cwd, name);
-  return path === null ? null : path + ' (not a regular file)';
+  return localized || path === null ? path : path + ' (not a regular file)';
 }
 
 function regularOnly(cwd, name) {
@@ -306,20 +315,24 @@ function recordInfo(cwd, name) {
 
 export const callState = (cwd, name) => callInfo(cwd, name).state;
 
-function liveRefusal(name, prefix, info) {
+function liveRefusal(cwd, name, prefix, info) {
   const c = commands(name, prefix);
+  const m = statusMessages[storedLanguage(cwd, name)] ?? statusMessages.en;
+  if (m !== statusMessages.en) return info.state === 'alive'
+    ? fill(m.wait, ' (pid ' + info.pid + ')', c.watch)
+    : fill(m.unclosed, '', name) + '. ' + m.waitCheck + c.cmd('resume') + m.stale;
   if (info.state === 'alive') {
     return 'A Factory call for ' + name + ' is running (pid ' + info.pid + '). Factory cannot interrupt it; it will finish and record its own result.'
       + ' Nothing was changed. Retry when ' + c.watch + ' ends';
   }
   return 'An unclosed Factory call record exists for ' + name + ' and nothing proves that call has ended. Nothing was changed.'
-    + ' If no Factory command for it is running, ' + c.cmd('resume') + ' closes the stale record';
+    + ' If no Factory command for it is running, ' + c.cmd('resume') + m.stale;
 }
 
 // State-changing commands wait for a proven live call instead of rewriting its state.
 export function guardLive(cwd, name, prefix = INSTALLED_PREFIX) {
   const info = callInfo(cwd, name);
-  if (info.state === 'alive' && !info.mine) throw refusal(liveRefusal(name, prefix, info));
+  if (info.state === 'alive' && !info.mine) throw refusal(liveRefusal(cwd, name, prefix, info));
 }
 
 // The operator runs resume after checking that no call is left; a proven live call is never closed.
@@ -345,11 +358,11 @@ export function markRunning(cwd, name, command, prefix = INSTALLED_PREFIX) {
   try {
     writeFileSync(lockFile(cwd, name), String(process.pid), { mode: 0o600, flag: 'wx' });
   } catch (error) {
-    throw error.code === 'EEXIST' ? refusal(liveRefusal(name, prefix, { state: 'unknown' })) : error;
+    throw error.code === 'EEXIST' ? refusal(liveRefusal(cwd, name, prefix, { state: 'unknown' })) : error;
   }
   try {
     const info = recordInfo(cwd, name);
-    if (info.open && !info.mine) throw refusal(liveRefusal(name, prefix, info));
+    if (info.open && !info.mine) throw refusal(liveRefusal(cwd, name, prefix, info));
     write(file, mark);
   } finally {
     rmSync(lockFile(cwd, name), { force: true });
@@ -364,10 +377,14 @@ export function markRunning(cwd, name, command, prefix = INSTALLED_PREFIX) {
 }
 
 function snapshot(cwd, name) {
-  const blocked = obstacle(cwd, name);
+  const workflowFile = store(cwd, 'workflows', name);
+  const workflow = linked(cwd, 'workflows') || lstatSync(workflowFile, { throwIfNoEntry: false })?.isSymbolicLink()
+    ? 'unreadable' : load(workflowFile);
+  const m = catalog(workflow);
+  const blocked = obstacle(cwd, name, m !== statusMessages.en);
   const { state, open, pid } = callInfo(cwd, name);
   return {
-    workflow: load(store(cwd, 'workflows', name)), agents: load(store(cwd, 'agents', name)),
+    workflow, agents: load(store(cwd, 'agents', name)),
     // A hold behind an obstacle is not read; the obstacle alone decides the line.
     hold: blocked === null ? readHold(cwd, name) : null, call: state, open, pid, obstacle: blocked,
   };
@@ -375,8 +392,9 @@ function snapshot(cwd, name) {
 
 // Read-only: never creates a directory or a file.
 export function factoryStatus(cwd, name, options = {}) {
-  const status = operatorStatus({ name, ...options, ...snapshot(cwd, name) });
-  return { ...status, line: renderOperator(name, status) };
+  const data = snapshot(cwd, name);
+  const status = operatorStatus({ name, ...options, ...data });
+  return { ...status, line: renderOperator(name, status, catalog(data.workflow)) };
 }
 
 const NOT_RUN = {
@@ -403,15 +421,64 @@ export function operatorFor(cwd, name, options = {}) {
 
 export const usageLine = () => renderOperator('(command not run)', NOT_RUN.usage);
 
-const pick = (value, keys) => record(value)
-  ? Object.fromEntries(keys.filter(key => value[key] !== undefined).map(key => [key, value[key]])) : value;
+const count = n => Number.isSafeInteger(n) && n >= 0;
+const meterValue = n => n === null || count(n);
+const pick = (value, fields) => Object.fromEntries(Object.entries(fields)
+  .filter(([key, valid]) => valid(value[key])).map(([key]) => [key, value[key]]));
+const counters = { tokens: meterValue, costMicros: meterValue };
+
+function agentStatus(run) {
+  if (!record(run)) return run;
+  const report = pick(run, {
+    phase: phase => typeof phase === 'string' && Object.hasOwn(AGENT_PHASES, phase),
+    reserved: role => AGENT_ROLES.includes(role), repairs: count, planningRepairs: count,
+  });
+  if (record(run.usage)) report.usage = pick(run.usage, counters);
+  if (record(run.byRole)) report.byRole = Object.fromEntries(AGENT_ROLES.filter(role => record(run.byRole[role]))
+    .map(role => [role, pick(run.byRole[role], { attempts: count, ...counters })]));
+  return report;
+}
+
+function withProcessProof(estimate, running) {
+  if (running || !estimate?.phases) return estimate;
+  return { ...estimate, phases: estimate.phases.map(row => row.state === 'pending' ? { ...row, state: 'unknown' } : row) };
+}
+
+function legacyQuickEstimate(call) {
+  if (Object.hasOwn(call, 'phaseDigest') || Object.hasOwn(call, 'phaseCalls')) return;
+  const pricing = codexPricingFor(call.codexEstimate);
+  if (!pricing || !meterValue(call.codexEstimate.estimatedMicros)) return;
+  const estimate = { ...pricing, roles: ['Quick'], estimatedMicros: call.codexEstimate.estimatedMicros };
+  if (isDeepStrictEqual(estimate, call.codexEstimate)) return estimate;
+}
+
+function quickStatus(workflow, running) {
+  const { quickCall: call, prompt } = workflow;
+  if (workflow.tier !== 'Quick' || !['quick', 'human-pr'].includes(workflow.phase) || !record(prompt)
+      || !['pending', 'quick', 'budget', 'uncertain'].includes(call.phase)) return;
+  const report = { phase: call.phase };
+  try {
+    const planned = Object.hasOwn(prompt, 'phasePlan');
+    const limits = normalizeLimits(planned ? prompt.limits : prompt);
+    if (!limits.initialCostMicros) return report;
+    if (planned) analysisConsent(workflow, limits);
+    const estimate = planned ? withProcessProof(quickEstimate(workflow), running) : legacyQuickEstimate(call);
+    if (planned && !estimate) return report;
+    if (record(call.usage)) report.usage = pick(call.usage, counters);
+    report.usd = spending(limits, report.usage?.costMicros ?? null, estimate);
+    if (estimate) report.codexEstimate = estimate;
+  } catch {
+    // A damaged prompt cannot supply a trusted price or budget.
+  }
+  return report;
+}
 
 function meter(cap, used) {
   return { cap, used, remaining: used === null ? null : Math.max(0, cap - used) };
 }
 
 // Keep the input profile, historical evidence and individual charges in the private store.
-function taskBudgetStatus({ workflow, agents, call }, running) {
+function taskBudgetStatus({ workflow, agents }, running, estimate) {
   const snapshot = checkBudget(workflow);
   if (!snapshot || !Object.hasOwn(WORKFLOW_PHASES, workflow.phase)
       || (agents && !Object.hasOwn(AGENT_PHASES, agents.phase))) throw Error('Unknown budget state');
@@ -420,7 +487,7 @@ function taskBudgetStatus({ workflow, agents, call }, running) {
   const effective = agents ? validateCharges(agents, snapshot) : limits;
   const outstanding = agents?.phase === 'uncertain' && agents.taskBudget.charges.length
     < AGENT_ROLES.reduce((sum, role) => sum + agents.byRole[role].attempts, 0);
-  const pending = outstanding && call === 'alive' && running?.command === 'run';
+  const pending = outstanding && running;
   const state = !agents ? 'provisional' : pending ? 'pending' : outstanding ? 'unknown' : 'recorded';
   const advisory = advisoryBudget(snapshot);
   const tokens = meter(advisory ? limits.tokens : effective.tokens, state === 'unknown' ? null : agents ? agents.usage.tokens : 0);
@@ -432,7 +499,7 @@ function taskBudgetStatus({ workflow, agents, call }, running) {
       tokenLimit: agents ? effective.tokens ?? null : null,
       exceeded: Object.entries({ tokens, timeMs }).filter(([, meter]) => meter.used > meter.cap).map(([key]) => key),
     }),
-    ...(effective.initialCostMicros && { usd: spending(effective, state === 'unknown' ? null : agents.usage.costMicros, codexEstimate(agents)) }),
+    ...(effective.initialCostMicros && { usd: spending(effective, state === 'unknown' ? null : agents.usage.costMicros, estimate) }),
     tokens, timeMs,
     repairs: meter(effective.repairs, agents ? agents.repairs : 0),
     verify: meter(limits.verify, workflow.attempts),
@@ -448,24 +515,31 @@ export function statusReport(cwd, name, options = {}) {
     found = { workflow: 'unreadable', agents: null, hold: null };
   }
   const { workflow, agents, hold } = found;
+  const running = found.call === 'alive' && load(store(cwd, 'running', name))?.command === 'run';
   const report = {
-    name, workflow: pick(workflow, ['tier', 'phase', 'attempts', 'budget']),
-    agents: pick(agents, ['phase', 'reserved', 'repairs', 'planningRepairs', 'usage', 'byRole']),
+    name, workflow: record(workflow) ? pick(workflow, {
+      tier: tier => ['Quick', 'Standard', 'Strict'].includes(tier),
+      phase: phase => typeof phase === 'string' && Object.hasOwn(WORKFLOW_PHASES, phase),
+      attempts: count, budget: count,
+    }) : workflow,
+    agents: agentStatus(agents),
     hold, operator: operatorFor(cwd, name, options),
   };
-  if (workflow?.quickCall) report.quickCall = pick(workflow.quickCall, ['phase', 'usage', 'usd', 'codexEstimate']);
+  const language = storedLanguage(cwd, name);
+  if (language && record(report.workflow)) report.workflow.language = language;
+  if (workflow?.quickCall) report.quickCall = quickStatus(workflow, running);
   const design = workflow?.design;
   if (['figma', 'image', 'project'].includes(design?.source) && validName(name)
       && [design.assets, design.warnings].every(n => Number.isSafeInteger(n) && n >= 0)) {
     report.design = { source: design.source, brief: 'openspec/changes/' + name + '/design-brief.md',
       assets: design.assets, warnings: design.warnings };
   }
-  const estimate = codexEstimate(agents);
+  const estimate = report.agents?.phase && report.workflow?.phase && ['Standard', 'Strict'].includes(workflow.tier)
+    ? withProcessProof(codexEstimate(agents, workflow), running) : undefined;
   if (estimate) report.agents.codexEstimate = estimate;
   if (workflow?.taskBudget !== undefined || agents?.taskBudget !== undefined) {
     try {
-      const mark = found.call === 'alive' ? load(store(cwd, 'running', name)) : null;
-      report.taskBudget = taskBudgetStatus(found, mark);
+      report.taskBudget = taskBudgetStatus(found, running, estimate);
       if (agents?.analysis) report.agents.analysis = analysisReport(agents);
       if (agents) report.agents.limits = agents.taskBudget.effectiveLimits;
     } catch {
@@ -479,7 +553,7 @@ export function statusReport(cwd, name, options = {}) {
 export function holdFactory(cwd, name, kind, options = {}) {
   if (!HOLD_KINDS.includes(kind)) throw Error('Invalid hold');
   if (!intakeDone(cwd, name)) throw Error('Run intake first');
-  const inFlight = holdEffect(factoryStatus(cwd, name, options));
+  const inFlight = holdEffect(factoryStatus(cwd, name, options), statusMessages[storedLanguage(cwd, name)]);
   safeDir(cwd, 'holds');
   write(store(cwd, 'holds', name), { kind, at: Date.now() });
   return { hold: kind, inFlight, operator: factoryStatus(cwd, name, options) };

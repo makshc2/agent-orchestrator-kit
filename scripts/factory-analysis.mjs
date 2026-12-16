@@ -1,8 +1,10 @@
+import { validateLanguage } from './factory-language.mjs';
 import { execFile, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dispatchAnalysis } from './factory-providers.mjs';
+import { supportedPair } from './factory-phase-models.mjs';
 
 export const coordinator = fileURLToPath(import.meta.url);
 const slots = [1, 2, 3];
@@ -25,6 +27,20 @@ function worker(route, request, timeout) {
   });
 }
 
+function requestsForSlots(route, request) {
+  if (!Array.isArray(request)) return slots.map(slot => ({ ...request, slot }));
+  if (request.length !== slots.length || request.some(item => !item || item.slot !== undefined)) {
+    throw Error('Invalid analysis requests');
+  }
+  if (request.some(item => item.language !== request[0].language)) throw Error('Task language changed');
+  if (request[0].language !== undefined) validateLanguage(request[0].language);
+  if (request.some(item => item.codexEffort !== undefined)
+      && (route.provider !== 'codex' || !request.every(item => supportedPair(item.codexModel, item.codexEffort)))) {
+    throw Error('Invalid analysis selection');
+  }
+  return slots.map((slot, i) => ({ ...request[i], slot }));
+}
+
 export function analyze(route, request, { cwd, timeout }) {
   const child = spawnSync(process.execPath, [coordinator, 'batch'], {
     cwd, input: JSON.stringify({ route, request, timeout }), encoding: 'utf8',
@@ -43,7 +59,8 @@ if (process.argv[1] && resolve(process.argv[1]) === coordinator) {
       const result = dispatchAnalysis(route, request, { cwd: process.cwd(), timeout });
       process.stdout.write(JSON.stringify(result));
     } else if (process.argv[2] === 'batch') {
-      const results = await Promise.allSettled(slots.map(slot => worker(route, { ...request, slot }, timeout)));
+      const requests = requestsForSlots(route, request);
+      const results = await Promise.allSettled(requests.map(item => worker(route, item, timeout)));
       process.stdout.write(JSON.stringify(results.map(result => result.status === 'fulfilled' ? result.value : null)));
     } else process.exitCode = 1;
   } catch {

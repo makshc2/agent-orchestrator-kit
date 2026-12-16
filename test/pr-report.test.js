@@ -1,3 +1,4 @@
+import { cliMessages } from "../scripts/factory-cli-messages.mjs";
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -9,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 import { scopeIds } from '../bin/hooks/adapters/shared.js';
 import { bindSession } from '../bin/hooks/binding.js';
-import { readVerifierConfig } from '../bin/hooks/workflow/evidence.js';
+import { readVerifierConfig, runVerification } from '../bin/hooks/workflow/evidence.js';
 import { PROOF_MARKER } from '../bin/hooks/workflow/learning-proof.js';
 import { fingerprint } from '../bin/hooks/workflow/fingerprint.js';
 import { changeStore } from '../bin/hooks/workflow/stores.js';
@@ -70,11 +71,18 @@ function makeProject({ command = 'node probe.cjs', handoff = null } = {}) {
   writeFileSync(join(dir, 'probe.cjs'), "require('node:fs').writeFileSync('runs.txt','1');\n");
   writeFileSync(join(dir, '.agents', 'orchestrator.yaml'), `verifier:\n  test_command: ${command}\n`);
   writeFileSync(join(change, 'specs', 'report', 'spec.md'), SPEC);
-  writeFileSync(join(change, 'tasks.md'), '## 1. Work\n\n- [x] 1.1 First\n- [ ] 1.2 Second\n');
+  writeFileSync(join(change, 'tasks.md'), '## 1. Work\n\n- [x] 1.1 First\n- [ ] 1.2 Second\n  Files: src/a.js\n');
   if (handoff !== null) writeFileSync(join(change, 'handoff.md'), handoff);
   git(dir, ['add', '.']);
   git(dir, ['commit', '-m', 'base', '--quiet']);
   return { dir, ids: scopeIds(dir) };
+}
+
+async function verify(dir, ids, session, options = {}) {
+  await bindSession({ projectDir: dir, ids, change: CHANGE, role: 'implementer', task: '1.2', session });
+  const result = await runVerification({ projectDir: dir, ids, changeId: CHANGE, sessionId: session, ...options });
+  assert.equal(result.ok, true, result.reason);
+  return result;
 }
 
 async function current(dir) {
@@ -159,14 +167,20 @@ test('scoped evidence listing is read-only, worktree-isolated and flags corrupt 
 });
 
 test('a latest copy next to the primary record does not add a check', async () => {
-  const { dir, ids } = makeProject();
+  const { dir, ids } = makeProject({ command: 'node --version' });
   try {
-    const cur = await current(dir);
-    const store = await seed(dir, ids, 'key-full', execution(cur));
-    await store.transact('verification-evidence', 'latest', () => execution(cur));
+    const first = await verify(dir, ids, 'first');
+    const second = await verify(dir, ids, 'second');
+    assert.equal(second.reused, true);
+    assert.equal(second.record.evidenceId, first.record.evidenceId);
+    const before = treeState(dir);
     const report = await buildReport({ projectDir: dir, ids, changeId: CHANGE });
-    assert.deepEqual(report.checks.map((check) => check.key), ['key-full']);
+    assert.deepEqual(report.checks.map(({ key, evidenceId }) => ({ key, evidenceId })), [
+      { key: first.key, evidenceId: first.record.evidenceId },
+    ]);
+    assert.match(first.record.evidenceId, /^[a-f0-9]{64}$/);
     assert.equal(report.metrics.checksByStatus.PASS, 1);
+    assert.equal(treeState(dir), before);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -174,15 +188,15 @@ test('a latest copy next to the primary record does not add a check', async () =
 
 // --- 1.3 ----------------------------------------------------------------------------------
 
-test('classification covers six statuses and keeps the original outcome and scope', () => {
+test('classification rejects incomplete successes and keeps the original outcome and scope', () => {
   const cur = { digest: 'D', baseDigest: 'B', unstable: false };
   const rec = (value) => ({ key: 'k', ok: true, value: { baseDigest: 'B', inputDigest: 'D', postDigest: 'D', unstable: false, scope: { mode: 'full' }, ...value } });
   assert.deepEqual(
     [classifyRecord(rec({ status: 'full' }), cur).status, classifyRecord(rec({ status: 'full' }), cur).scope],
-    ['PASS', 'full'],
+    ['UNAVAILABLE', 'full'],
   );
   const narrowed = classifyRecord(rec({ status: 'narrowed', scope: { mode: 'narrowed' } }), cur);
-  assert.deepEqual([narrowed.status, narrowed.scope, narrowed.reason], ['PASS', 'narrowed', 'passed-narrowed']);
+  assert.deepEqual([narrowed.status, narrowed.scope, narrowed.reason], ['UNAVAILABLE', 'narrowed', 'invalid-success']);
   assert.equal(classifyRecord(rec({ status: 'failed' }), cur).status, 'FAIL');
   const accepted = classifyRecord(rec({ status: 'accepted-preexisting-failure' }), cur);
   assert.deepEqual([accepted.status, accepted.accepted, accepted.outcome], ['FAIL', true, 'accepted-preexisting-failure']);
@@ -202,18 +216,26 @@ test('classification covers six statuses and keeps the original outcome and scop
 });
 
 test('dirty edits at the same HEAD and command drift make passes STALE; narrowed never counts as full', async () => {
-  const { dir, ids } = makeProject();
+  const { dir, ids } = makeProject({ command: 'node --version' });
   try {
-    const cur = await current(dir);
-    await seed(dir, ids, 'key-full', execution(cur));
-    await seed(dir, ids, 'key-narrow', execution(cur, { status: 'narrowed', scope: { mode: 'narrowed', reason: 'busy', files: ['src/a.js'] } }));
+    const full = await verify(dir, ids, 'full');
+    const narrow = await verify(dir, ids, 'narrow', { narrowCommand: 'node -v', reason: 'busy' });
     let report = await buildReport({ projectDir: dir, ids, changeId: CHANGE });
-    assert.deepEqual(report.checks.map((c) => `${c.key}:${c.status}:${c.scope}`), ['key-full:PASS:full', 'key-narrow:PASS:narrowed']);
+    assert.deepEqual(report.checks.map((c) => `${c.key}:${c.status}:${c.scope}`),
+      [`${full.key}:PASS:full`, `${narrow.key}:PASS:narrowed`].sort());
+
+    await seed(dir, ids, full.key, { ...full.record, reusable: false });
+    report = await buildReport({ projectDir: dir, ids, changeId: CHANGE });
+    assert.equal(report.checks.find((c) => c.key === full.key).status, 'UNAVAILABLE');
+    assert.equal(report.checks.find((c) => c.key === narrow.key).status, 'PASS');
+    const replacement = await verify(dir, ids, 'replacement');
+    assert.equal(replacement.key, full.key);
+    assert.notEqual(replacement.record.evidenceId, full.record.evidenceId);
 
     writeFileSync(join(dir, 'src', 'a.js'), 'dirty\n');
     report = await buildReport({ projectDir: dir, ids, changeId: CHANGE });
     assert.deepEqual(report.checks.map((c) => c.status), ['STALE', 'STALE']);
-    assert.deepEqual(report.checks.map((c) => c.outcome), ['full', 'narrowed']);
+    assert.deepEqual(report.checks.map((c) => c.outcome).sort(), ['full', 'narrowed']);
 
     writeFileSync(join(dir, 'src', 'a.js'), 'base\n');
     writeFileSync(join(dir, '.agents', 'orchestrator.yaml'), 'verifier:\n  test_command: node other.cjs\n');
@@ -237,17 +259,16 @@ test('a configured command without evidence is UNAVAILABLE', async () => {
 // --- 2.1 ----------------------------------------------------------------------------------
 
 test('traceability: linked and unlinked requirements, unknown review, every invalid input class rejected', async () => {
-  const { dir, ids } = makeProject();
+  const { dir, ids } = makeProject({ command: 'node --version' });
   try {
-    const cur = await current(dir);
-    await seed(dir, ids, 'key-full', execution(cur));
+    const { key } = await verify(dir, ids, 'full');
     const plain = await buildReport({ projectDir: dir, ids, changeId: CHANGE });
     assert.deepEqual(plain.requirements.map((r) => r.id), [REQ_A, REQ_B], 'REMOVED requirements are not indexed');
     assert.deepEqual(plain.tasks, ['1.1', '1.2']);
     assert.equal(plain.review.status, 'unknown');
     assert.equal(plain.metrics.openFindingsBySeverity, null);
 
-    const good = { version: 1, change: CHANGE, links: [{ requirement: REQ_A, task: '1.1', check: 'key-full' }], findings: [] };
+    const good = { version: 1, change: CHANGE, links: [{ requirement: REQ_A, task: '1.1', check: key }], findings: [] };
     const linked = await buildReport({ projectDir: dir, ids, changeId: CHANGE, input: good });
     assert.deepEqual(linked.requirements.map((r) => r.links.length), [1, 0]);
     assert.ok(linked.gaps.some((gap) => gap.id === REQ_B && gap.reason === 'unlinked'));
@@ -258,10 +279,10 @@ test('traceability: linked and unlinked requirements, unknown review, every inva
       { ...good, change: 'other' },
       { ...good, extra: true },
       { ...good, links: {} },
-      { ...good, links: [{ requirement: 'report#Nope', task: '1.1', check: 'key-full' }] },
-      { ...good, links: [{ requirement: REQ_A, task: '9.9', check: 'key-full' }] },
+      { ...good, links: [{ requirement: 'report#Nope', task: '1.1', check: key }] },
+      { ...good, links: [{ requirement: REQ_A, task: '9.9', check: key }] },
       { ...good, links: [{ requirement: REQ_A, task: '1.1', check: 'missing' }] },
-      { ...good, links: [{ requirement: REQ_A, task: '', check: 'key-full' }] },
+      { ...good, links: [{ requirement: REQ_A, task: '', check: key }] },
       { ...good, findings: [finding, { ...finding }] },
       { ...good, findings: [{ ...finding, severity: 'blocker' }] },
       { ...good, findings: [{ ...finding, state: 'wip' }] },
@@ -354,6 +375,10 @@ none
     const summary = mixed ? 'Checks: 1 passed, 2 failed, 3 unavailable' : 'Checks: 0 passed, 0 failed, 0 unavailable';
     assert.equal(renderMarkdown(report), markdown);
     assert.equal(renderMarkdown(report, { summarizeChecks: true }), markdown.replace(details, `${summary}\n\n${details}`));
+    const pl = renderMarkdown(report, { summarizeChecks: true, messages: cliMessages.pl });
+    assert.match(pl, /## Bieżące kontrole/);
+    assert.ok(pl.includes(mixed ? "Kontrole: udane 1, nieudane 2, niedostępne 3" : "Kontrole: udane 0, nieudane 0, niedostępne 0"));
+    assert.equal(renderMarkdown(report), markdown);
     assert.equal(renderJson(report), json);
   });
 }
@@ -369,10 +394,9 @@ test('quality line: quick/full markers parsed, legacy or invalid markers stay un
 
 test('manual quick results add no current passes; finding edits change only identity and review data', async () => {
   const handoff = '# Handoff\n\n## Done\n- quality: quick review=APPROVE build=PASS lint=PASS tests=PASS scope=narrowed\n\n## Blocked\nnone\n';
-  const { dir, ids } = makeProject({ handoff });
+  const { dir, ids } = makeProject({ handoff, command: 'node --version' });
   try {
-    const cur = await current(dir);
-    await seed(dir, ids, 'key-full', execution(cur));
+    const { key } = await verify(dir, ids, 'full');
     const quickOnly = await buildReport({ projectDir: dir, ids: { ...ids, worktreeId: 'wt-none' }, changeId: CHANGE });
     assert.equal(quickOnly.session.mode, 'quick');
     assert.equal(quickOnly.metrics.checksByStatus.PASS, 0, 'the session summary never becomes a current pass');
@@ -381,7 +405,7 @@ test('manual quick results add no current passes; finding edits change only iden
     const input = (summary) => ({
       version: 1,
       change: CHANGE,
-      links: [{ requirement: REQ_A, task: '1.1', check: 'key-full' }],
+      links: [{ requirement: REQ_A, task: '1.1', check: key }],
       findings: [{ id: 'F1', severity: 'low', state: 'open', summary }],
     });
     const one = await buildReport({ projectDir: dir, ids, changeId: CHANGE, input: input('first') });
@@ -472,7 +496,7 @@ test('private failure proof preserves the bytes and fingerprint of both public r
     assert.equal(verification.status, 0, verification.stderr);
     if (privatePipe) assert.equal(JSON.parse(verification.output[3]).cases.length, 1);
     else assert.equal(verification.output[3], '');
-    const report = (...args) => execFileSync(process.execPath, [CLI, ...args], { cwd: dir, encoding: 'utf8', timeout: 30000 });
+    const report = (...args) => execFileSync(process.execPath, [CLI, ...args], { cwd: dir, env, encoding: 'utf8', timeout: 30000 });
     const hooks = ['hooks', 'report', '--change', CHANGE];
     const factory = ['factory', 'report', CHANGE];
     const json = report(...hooks, '--json');
@@ -496,4 +520,41 @@ test('the report module stays out of gates, completion, jobs and the network', (
     assert.ok(!source.includes(forbidden), `pr-report.js must not use ${forbidden}`);
   }
   assert.equal(typeof renderMarkdown, 'function');
+});
+
+test('replacement of a narrow-only PATH executable invalidates its report and cache', async t => {
+  const { dir, ids } = makeProject({ command: 'node -v' });
+  const bin = mkdtempSync(join(tmpdir(), 'report-tools-'));
+  const path = process.env.PATH;
+  t.after(() => {
+    process.env.PATH = path;
+    for (const root of [dir, bin]) rmSync(root, { recursive: true, force: true });
+  });
+  process.env.PATH = bin + ':' + path;
+  const tool = join(bin, 'private-tool');
+  writeFileSync(tool, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const narrow = { narrowCommand: 'exec private-tool', reason: 'busy' };
+  const run = await verify(dir, ids, 'narrow', narrow);
+  assert.equal(JSON.stringify(run.record).includes('private-tool'), false);
+  const status = async () => (await buildReport({ projectDir: dir, ids, changeId: CHANGE })).checks[0].status;
+  assert.equal(await status(), 'PASS');
+  writeFileSync(tool, '#!/bin/sh\n# replacement\nexit 0\n');
+  assert.equal(await status(), 'STALE');
+  assert.equal((await verify(dir, ids, 'next', narrow)).reused, false);
+  writeFileSync(join(dir, '.agents/orchestrator.yaml'), 'verifier:\n  test_command: PATH=' + bin + ' private-tool\n');
+  assert.equal((await fingerprint(dir, CHANGE)).unstable, true);
+});
+
+test('a project-relative narrowed tool stays current until its content changes', async t => {
+  const { dir, ids } = makeProject({ command: 'node -v' });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tool = join(dir, 'src', 'local-tool');
+  writeFileSync(tool, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const narrow = { narrowCommand: './src/local-tool', reason: 'busy' };
+  const status = async () => (await buildReport({ projectDir: dir, ids, changeId: CHANGE })).checks[0].status;
+  await verify(dir, ids, 'first', narrow);
+  assert.equal(await status(), 'PASS');
+  assert.equal((await verify(dir, ids, 'second', narrow)).reused, true);
+  writeFileSync(tool, '#!/bin/sh\nexit 1\n');
+  assert.equal(await status(), 'STALE');
 });

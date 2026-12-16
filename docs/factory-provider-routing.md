@@ -33,13 +33,34 @@ The direct Grok adapter uses the same protocol as `--adapter`. Read a single JSO
 
 ## Codex token estimates
 
-With a USD limit, Factory resolves the model before the first Codex call. It uses `CODEX_THREAD_ID` (or `CODEX_SESSION_ID`) to find the corresponding rollout under `$CODEX_HOME/sessions` and checks the latest turn context. It never picks a session by recency. If there is no matching model, it reads the top-level `model` in the user's [config.toml](https://learn.chatgpt.com/docs/config-file/config-basic). The default Codex home is `~/.codex`. Factory needs a known model and a matching entry in its local pricing table to launch. An unknown active model cannot inherit a different model's rate.
+Factory selects a model and reasoning effort after assigning each provider. An identified Codex session can give Codex priority in automatic setup. New built-in Codex calls, including direct `factory run` and token-only runs, use the following policy. Other providers and custom adapters keep their own settings.
 
-`factory prompt` shows the detected model, source and rates in `preview.codexPricing`. `preview.forecast.codexTokens` gives the estimated input and output totals for Codex roles when a forecast is available. A change before confirmation requires a fresh preview. After approval, the built-in route and bundled adapter pass the same model to `codex exec --model` for each Codex role, including retries and continuations. A conflicting model in the CLI telemetry invalidates the estimate. A new task checks the active model again.
+| Phase | Effort | Family order |
+| --- | --- | --- |
+| One-file Quick | low | Luna, Terra, Sol, Astra |
+| Multi-file Quick or ordinary Standard planning and implementation | medium | Terra, Sol, Astra, Luna |
+| Standard plan corrections, code fixes, reviews and repeated reviews | high | Sol, Astra, Terra |
+| Strict analysis slots 1 to 3 | high | Sol, Astra, Terra |
+| Other Strict phases, high risk or sensitive paths, including synthesis | high | Astra, Sol, Terra |
+
+Strict and sensitive work take precedence over file count and ordinary Standard defaults. Within a family, policy v1 tries these exact IDs in order.
+
+| Family | IDs |
+| --- | --- |
+| Luna | `gpt-6-luna`, `gpt-5.6-luna` |
+| Terra | `gpt-6.1-terra` |
+| Sol | `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6-sol` |
+| Astra | `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6-astra` |
+
+Factory checks `$CODEX_HOME/models_cache.json` (default `~/.codex/models_cache.json`) offline. A candidate must have a listed slug, a supported effort in `supported_reasoning_levels`, no explicit exclusion from API use and an exact local price. Hidden models are skipped. An unusable catalog blocks selection. When the file is absent, Factory uses its bundled supported pairs and warns that account access is unverified. For a new catalog version, verify the visible IDs and their effort levels, update the versioned policy in `scripts/factory-phase-models.mjs`, check the independent rates in `bin/openai-cost-estimate.js` and run the offline selection and routing tests. Keep readers for frozen policies.
+
+Compare the ordinary and enhanced schedules in `offer.phasePlans`. The difference includes three independent analyses and the cost of synthesis in place of ordinary planning. Only the selected schedule appears in `preview.phasePlan.rows`. Each row shows a model, effort, reason, rates, forecast per occurrence and maximum occurrences. Allowances include up to two plan corrections, fixes and repeated reviews. Each allowance uses a quarter of its role’s initial volume. The forecast rounds each volume and output share up to whole tokens, sums the per-call estimates by role and rounds each role up to cents once. It excludes cache discounts.
+
+A changed schedule needs new consent before launch. Selection freezes at approval or direct launch. Each Codex call receives `--model` and a TOML-quoted `-c model_reasoning_effort` override. Continuations use the approved pairs and rates even when the catalog changes. Conflicting CLI model or effort telemetry leaves the call unpriced and stops progress. A legacy checkpoint keeps its original model behavior and hash inputs. Status remains inspectable after an upgrade, but a changed bound router, adapter or analysis coordinator prevents continuation. Resume with the original installation and unchanged files.
 
 Factory uses [standard short-context API rates](https://developers.openai.com/api/docs/pricing/). The [CLI completion event](https://learn.chatgpt.com/docs/non-interactive-mode) includes cached tokens in the input total. Factory subtracts cached input before applying the regular input rate. It prices cached input and output separately, then rounds up once per call to a whole microdollar. Missing cache counts receive no discount. A missing input or output count cannot establish a price.
 
-Factory counts this estimate against the existing balance, including repeat calls. `codexEstimate` shows the model, rates and roles. `usd.codexEstimatedUsd` is already part of `usd.spentUsd`. These values can differ from your bill or subscription usage. Uncapped and token-only calls keep the CLI’s default model and unknown USD cost. A custom adapter with the same filename does not qualify for built-in pricing.
+Factory counts this estimate against the existing balance, including repeat calls. `codexEstimate.phases` shows the forecast and actual estimated charges for each phase. `codexEstimate.byModel` totals the same calls by model. `usd.codexEstimatedUsd` is already part of `usd.spentUsd`. These values can differ from your bill or subscription usage. New uncapped and token-only built-in runs also record the estimate. A monetary limit applies only when configured. A custom adapter with the same filename does not qualify for built-in pricing.
 
 ## Limits and recovery
 
@@ -54,7 +75,7 @@ An explicit `costMicros` or Claude's `total_cost_usd` from the CLI envelope take
 With `--providers`, a completed call can have trustworthy usage even if its answer is malformed, has unexpected fields or lacks a usable `summary`. Factory records that usage once, rejects the verdict and stops. It cannot approve the work or request a repair from this answer.
 
 - For `claude`, `cursor` and `grok-cursor`, the CLI must return a successful result envelope with a valid session ID, a result string and at least one known counter. A reported zero counts. A missing counter remains `null`. A refusal, invalid envelope or invalid supplied counter makes the usage untrustworthy.
-- For the built-in `codex` route, a successful CLI process and validated completion telemetry can confirm the token count even if the final answer file cannot be parsed. Cost remains `null`. The adapter still signals an answer error.
+- For a paired built-in Codex Reviewer, a successful CLI completion with validated input, output and optional cached input counters permits one estimate at the frozen rates even when the answer file is invalid. The adapter reports a null price and the conductor computes the estimate. A legacy total alone leaves cost unknown. Neither response can authorize a verdict or a repair.
 - Direct Grok and the single `--adapter` mode retain their existing response protocol.
 
 For example, suppose usage before review is 14 tokens and 18 costMicros. Cursor confirms 7 tokens and 9 costMicros but returns only the text `APPROVE` without a summary. Usage becomes 21 tokens and 27 costMicros. The Reviewer has one attempt and the event reports 7 tokens. Repeating the command cannot add another charge.

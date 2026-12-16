@@ -358,3 +358,32 @@ test('reported cost takes precedence, estimates use only exact tariffs and round
     assert.deepEqual([got.costMicros, got.costSource], [expected, expected === null ? null : 'estimated']);
   }
 });
+
+test('grok receives localized instructions in its child environment with original stdin', t => {
+  const { cwd, bin, request, fake } = fixture(t);
+  const adapter = join(bin, 'direct.mjs');
+  fake('direct.mjs', `
+    import fs from 'node:fs';
+    fs.writeFileSync('received', JSON.stringify([process.env.FACTORY_TASK_LANGUAGE,
+      process.env.FACTORY_TASK_INSTRUCTIONS, fs.readFileSync(0, 'utf8')]));
+    console.log(JSON.stringify(${JSON.stringify(ok)}));
+  `);
+  const env = { FACTORY_TASK_LANGUAGE: 'en' };
+  dispatchProvider({ provider: 'grok', adapter }, { ...request, language: 'uk' }, { cwd, env });
+  const [language, instruction, input] = JSON.parse(readFileSync(join(cwd, 'received')));
+  assert.equal(language, 'uk');
+  assert.match(instruction, /українською/);
+  assert.equal(input, JSON.stringify(request));
+  assert.deepEqual(env, { FACTORY_TASK_LANGUAGE: 'en' });
+});
+
+test('localized CLI prompts precede the unchanged task identity', t => {
+  const { request, options, call } = analysisFixture(t);
+  for (const route of [claude, cursor, grokCursor]) {
+    dispatchProvider(route, { ...request, language: 'de' }, options());
+    const lines = JSON.parse(readFileSync(call)).input.split('\n');
+    assert.equal(JSON.parse(lines.pop()).identity, request.identity);
+    assert.match(lines[0], /Gib nur ein JSON/);
+    assert.match(lines.join('\n'), /auf Deutsch/);
+  }
+});

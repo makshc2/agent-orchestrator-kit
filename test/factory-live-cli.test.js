@@ -2,12 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync,
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runAgents } from '../scripts/factory-agents.mjs';
+import { phaseCharge, phasePlanFor, phaseRow } from '../scripts/factory-phase-models.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const entry = join(root, 'bin/agent-orchestrator.js');
@@ -259,6 +260,67 @@ test('1.2(4) watch --live prints on a tuple change and not on duration alone', {
 
   helper.kill('SIGKILL');
   assert.equal(await Promise.race([closed, sleep(30000).then(() => 'timeout')]), 0);
+});
+
+test('watch --live refreshes for a phase charge alone, without a budget or a changed journal', { skip: needProc }, async t => {
+  const f = fixture(t);
+  const file = join(f.cwd, '.agents/factory/agents/demo.json');
+  const workflow = JSON.parse(readFileSync(join(f.cwd, '.agents/factory/workflows/demo.json')));
+  const phasePlan = phasePlanFor({ tier: workflow.tier, assessment: workflow.triage, repairs: 1,
+    executors: { Architect: 'grok', Implementer: 'codex', Reviewer: 'claude' } }, { source: 'bundled' });
+  const pending = {
+    phase: 'uncertain', reserved: 'Implementer', repairs: 0, planningRepairs: 0,
+    phasePlan, phaseCalls: [], usage: { tokens: 3, costMicros: 5 }, previous: 'PRIVATE feedback',
+    byRole: {
+      Architect: { attempts: 1, tokens: 3, costMicros: 5 },
+      Implementer: { attempts: 1, tokens: 0, costMicros: 0 },
+      Reviewer: { attempts: 0, tokens: 0, costMicros: 0 },
+    },
+  };
+  mkdirSync(join(file, '..'), { recursive: true });
+  const save = checkpoint => {
+    writeFileSync(file + '.tmp', JSON.stringify(checkpoint));
+    renameSync(file + '.tmp', file);
+  };
+  save(pending);
+  const read = () => JSON.parse(kit(f.cwd, 'status', 'demo', '--live', '--json').stdout);
+  assert.deepEqual(read().live.codexEstimate.phases.map(row => row.state), ['unknown', 'unused']);
+  const helper = idler(t);
+  const mark = { id: 'r1', pid: helper.pid, command: 'run', proc: identity(helper.pid) };
+  writeRecord(f, mark);
+  writeJournal(f, { ...VALID, calls: [pendingCall({ executor: 'codex' })] });
+  const before = readFileSync(f.journalPath, 'utf8');
+  const child = spawn(process.execPath, [entry, 'factory', 'watch', 'demo', '--live', '--interval', '0.05', '--timeout', '15'],
+    { cwd: f.cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(() => child.kill('SIGKILL'));
+  let out = '';
+  child.stdout.on('data', chunk => { out += chunk; });
+  const closed = new Promise(done => child.on('close', done));
+  await waitFor(() => out.includes('incurred estimate: pending'));
+  const charge = phaseCharge(phaseRow(phasePlan, 'Implementer', 1),
+    { tokens: 7, inputTokens: 5, cacheReadTokens: 2, outputTokens: 2 });
+  const charged = { ...pending, phaseCalls: [charge], usage: { tokens: 10, costMicros: 19 },
+    byRole: { ...pending.byRole, Implementer: { attempts: 1, tokens: 7, costMicros: 14 } } };
+  save(charged);
+  await waitFor(() => out.includes('incurred estimate: charged $0.000014'));
+  assert.equal(out.split('\n').filter(line => line.startsWith('Factory demo:')).length, 1);
+  assert.equal(readFileSync(f.journalPath, 'utf8'), before);
+  assert.doesNotMatch(out, /PRIVATE|Codex architect|Codex review/);
+  writeRecord(f, { ...mark, done: true });
+  assert.equal(await closed, 0);
+  const report = read();
+  assert.equal(report.taskBudget, undefined);
+  assert.deepEqual(report.live.codexEstimate.roles, ['Implementer']);
+  assert.equal(report.live.codexEstimate.estimatedMicros, 14);
+  assert.equal(report.agents.usage.costMicros, 19);
+
+  const damaged = structuredClone(charged);
+  damaged.phasePlan.rows[0].model = 'claude-PRIVATE';
+  damaged.byRole.Architect.sessionId = 'PRIVATE';
+  damaged.codexEstimate = { phases: [{ model: 'PRIVATE' }] };
+  save(damaged);
+  assert.equal(read().live.codexEstimate, undefined);
+  assert.doesNotMatch(JSON.stringify(read()) + kit(f.cwd, 'watch', 'demo', '--live').stdout, /PRIVATE|gpt-/);
 });
 
 test('1.2(5) a linked or regular events path changes neither output nor target', t => {
