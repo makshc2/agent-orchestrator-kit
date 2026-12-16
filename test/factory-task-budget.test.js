@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -76,7 +77,7 @@ test('effective tier chooses the base, preview is read-only and no manual defaul
   assert.equal(intake.budget, 4);
   const { hash, ...snapshot } = read(f.state).taskBudget;
   assert.match(hash, /^[a-f0-9]{64}$/);
-  assert.deepEqual(snapshot, { version: 2, inputs: { tier: 'Strict', config: budget, budget: null }, calculation: preview });
+  assert.deepEqual(snapshot, { version: 3, inputs: { tier: 'Strict', config: budget, budget: null }, calculation: preview });
 });
 
 test('closed profile and overrides are checked before either command writes state', t => {
@@ -152,6 +153,12 @@ function agentRecord(state, limits, tokens = 30, timeMs = 10, repairs = 0) {
   const { executors } = state.taskBudget.inputs.config.profile;
   const roles = ['Architect', ...Array(repairs + 1).fill(['Implementer', 'Reviewer']).flat()];
   const charges = roles.map(role => ({ role, tokens, costMicros: null, timeMs }));
+  const calls = charges.map((charge, i) => ({
+    role: charge.role, attempt: roles.slice(0, i + 1).filter(role => role === charge.role).length, slot: null,
+    executor: executors[charge.role], kind: 'linked', fingerprint: createHash('sha256').update('call-' + i).digest('hex'),
+    tokens: charge.tokens, costMicros: null, costSource: null,
+    freshInput: null, output: null, cacheRead: null, cacheWrite: null,
+  }));
   const byRole = {};
   for (const role of roles) {
     const count = role === 'Architect' ? 1 : repairs + 1;
@@ -160,7 +167,8 @@ function agentRecord(state, limits, tokens = 30, timeMs = 10, repairs = 0) {
   return {
     phase: 'verify', plan: state.run, usage: { tokens: tokens * roles.length, costMicros: null }, byRole,
     timeMs: timeMs * roles.length, repairs, planningRepairs: 0,
-    taskBudget: { snapshotHash: state.taskBudget.hash, executors, originalLimits: limits, effectiveLimits: limits, charges },
+    taskBudget: { snapshotHash: state.taskBudget.hash, executors, originalLimits: limits, effectiveLimits: limits, charges,
+      ...(state.taskBudget.version === 3 && { calls }) },
   };
 }
 
@@ -217,12 +225,19 @@ test('verify-counter: Strict spends one attempt even when Factory already verifi
 const previous = 'private-history';
 function history(f, {
   executors = labels('adapter'), cap = vector(100, 30, 1, 4), limits = { tokens: 100, repairs: 1 },
-  tokens, timeMs, repairs, attempts = 1, name = previous, startedAt = 11, tier, mode = 'hard',
+  tokens, timeMs, repairs, attempts = 1, name = previous, startedAt = 11, tier, mode = 'hard', version = 2,
 } = {}) {
   const files = f.paths(name);
   f.assess('intake', { ...config(executors, cap), mode }, { tier }, name);
   const plan = { digest: name, startedAt };
   const state = { ...read(files.state), phase: 'human-pr', run: plan, attempts, success: attempts };
+  // Historical fixtures predate per-call attribution.
+  const { hash, ...snapshot } = state.taskBudget;
+  snapshot.version = version;
+  if (version === 1) delete snapshot.inputs.config.mode;
+  const canonical = JSON.stringify(snapshot, (_, value) => value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+  state.taskBudget = { ...snapshot, hash: createHash('sha256').update(canonical).digest('hex') };
   const record = { ...plan, attempts, checks, planDrift: false, passed: true };
   const agents = agentRecord(state, limits, tokens, timeMs, repairs);
   function save(rows, target = files) {
@@ -362,6 +377,19 @@ function diagnosis(f, status, counters, { name = previous, executors = codex, ti
   assert.deepEqual(projectBytes(f.cwd), before);
   assert.deepEqual(triage(), preview);
 }
+
+test('v1 and v2 budgets still reconcile all-Codex ledgers and reject mixed schemas', t => {
+  for (const version of [1, 2]) {
+    const f = project(t);
+    const { files, rows } = history(f, { executors: codex, version });
+    put(metrics(f), ledger());
+    assert.equal(Object.hasOwn(rows.agents.taskBudget, 'calls'), false);
+    diagnosis(f, 'confirmed', oneRun);
+    rows.agents.taskBudget.calls = [];
+    put(files.agents, rows.agents);
+    diagnosis(f, 'ineligible', { invalid: 1 });
+  }
+});
 
 test('budget-check distinguishes absent, active, archived and disputed proof for the same 90 tokens', t => {
   const f = project(t);
@@ -676,6 +704,9 @@ test('both dispatch modes intersect limits and preserve the unused reviewer rese
     assert.deepEqual(read(f.agents).taskBudget, {
       snapshotHash: read(f.state).taskBudget.hash, executors: labels(providers ? 'grok' : 'adapter'),
       originalLimits: limits, effectiveLimits: { ...limits, tokens: 100 },
+      calls: calls.map(({ role }) => ({ role, executor: providers ? 'grok' : 'adapter', attempt: 1, slot: null,
+        fingerprint: createHash('sha256').update(role).digest('hex'), kind: 'linked', tokens: 10, costMicros: 4,
+        costSource: 'reported', freshInput: null, output: null, cacheRead: null, cacheWrite: null })),
       charges: calls.map(({ role }) => ({ role, costMicros: 4, tokens: 10, timeMs: 1 })),
     });
     assert.doesNotMatch(JSON.stringify(f.status()), /PRIVATE|snapshotHash|originalLimits|charges/);
@@ -730,6 +761,28 @@ test('resume validates the snapshot, charges, and even limits clipped away befor
   assert.equal(f.calls().length, 1);
 });
 
+test('damaged v3 evidence blocks workflow resume, start and verify before any state is written', t => {
+  const f = pilot(t);
+  assert.equal(f.run().phase, 'review');
+  assert.equal(f.run().phase, 'verify');
+  const agents = read(f.agents);
+  for (const damage of [a => delete a.taskBudget.calls, a => a.taskBudget.calls[0].attempt++, a => a.taskBudget.calls.pop()]) {
+    const broken = structuredClone(agents);
+    damage(broken);
+    put(f.agents, broken);
+    const before = projectBytes(f.cwd);
+    assert.throws(f.run, /Invalid taskBudget/);
+    assert.deepEqual(projectBytes(f.cwd), before);
+    for (const action of ['resume', 'start', 'verify']) {
+      assert.throws(() => workflow([action, 'demo'], {
+        cwd: f.cwd, prepareStore() { assert.fail('must validate before preparing storage'); },
+        execute() { assert.fail('must not start a check'); },
+      }), /Invalid taskBudget/);
+      assert.deepEqual(projectBytes(f.cwd), before);
+    }
+  }
+});
+
 test('rounded dispatch time survives review, planning and code retries and is accepted as history', t => {
   const roles = ['Architect', 'Architect', 'Implementer', 'Reviewer', 'Implementer', 'Reviewer'];
   const times = [10, 20, 5, 5, 5, 5];
@@ -755,6 +808,10 @@ test('rounded dispatch time survives review, planning and code retries and is ac
     assert.deepEqual(calls.map(c => c.role), roles);
     assert.deepEqual(calls.map(c => c.remaining.tokens), [40, 30, 20, 30, 10, 10]);
     assert.deepEqual(saved.taskBudget.charges, charges);
+    assert.deepEqual(saved.taskBudget.calls.map(c => [c.role, c.attempt, c.slot]), [
+      ['Architect', 1, null], ['Architect', 2, null], ['Implementer', 1, null],
+      ['Reviewer', 1, null], ['Implementer', 2, null], ['Reviewer', 2, null],
+    ]);
     assert.deepEqual([saved.planningRepairs, saved.repairs, saved.timeMs], [1, 1, 50]);
     for (const report of [result, agents, saved]) {
       assert.equal(report.phase, 'verify');
@@ -800,6 +857,63 @@ test('the final charge precedes approval, and budget stops survive run and resum
     assert.match(operator.operatorAction, /by hand/);
     assert.deepEqual(taskBudget.tokens, { cap: 100, used: tokens, remaining: tokens === null ? null : Math.max(0, 100 - tokens) });
     assert.deepEqual(taskBudget.timeMs, { cap: 50, used: timeMs, remaining: Math.max(0, 50 - timeMs) });
+  }
+});
+
+test('corrections validate the existing role charges before touching the project cache', async t => {
+  const { recordCorrection } = await import('../bin/factory-learning.js');
+  const f = pilot(t);
+  assert.equal(spawnSync('git', ['init', '--quiet'], { cwd: f.cwd }).status, 0);
+  writeFileSync(join(f.cwd, '.gitignore'), '.agents/factory/\n');
+  assert.equal(f.run().phase, 'review');
+  const saved = read(f.agents);
+  const damaged = structuredClone(saved);
+  delete damaged.taskBudget.calls;
+  put(f.agents, damaged);
+  const finding = {
+    topic: 'charge-review', role: 'Implementer', path: 'src/usage.js', rule: 'Charge completed reviews.',
+    example: 'A review was omitted.', reason: 'Each call incurs usage.', benefit: 'The balance remains accurate.',
+  };
+  assert.throws(() => recordCorrection(f.cwd, 'demo', finding));
+  assert.equal(existsSync(join(f.cwd, '.agents/factory/learning')), false);
+  put(f.agents, saved);
+  assert.equal(recordCorrection(f.cwd, 'demo', finding).recorded, true);
+  assert.deepEqual(read(f.agents), saved);
+});
+
+test('an exhausted repair budget records only an independent review within every hard allowance', t => {
+  const summary = 'LEARNING_V1 ' + JSON.stringify({
+    topic: 'charge-review', role: 'Implementer', path: 'src/usage.js', rule: 'Charge completed reviews.',
+    example: 'A review was omitted.', reason: 'Each call incurs usage.', benefit: 'The balance remains accurate.',
+  });
+  for (const [providers, patch, timeMs, accepted = false] of [
+    [false, {}, 48, true], [true, {}, 48, true], [false, { agent: ' Implementer ' }, 48],
+    [true, { agent: ' Implementer ' }, 48], [false, { usageOnly: true }, 48], [true, { usageOnly: true }, 48],
+    [true, { tokens: 11 }, 48], [false, { tokens: null }, 48], [true, { costMicros: 5 }, 48],
+    [false, { costMicros: null }, 48], [false, {}, 49],
+  ]) {
+    const reply = { summary, verdict: 'REQUEST CHANGES', tokens: 10, costMicros: 4, ...patch };
+    const f = pilot(t, {
+      providers, limits: { repairs: 0, tokens: 30, costMicros: 12 }, durations: [1, 1, timeMs],
+      replies: [{ costMicros: 4 }, { costMicros: 4 }, reply],
+    });
+    assert.equal(spawnSync('git', ['init', '--quiet'], { cwd: f.cwd }).status, 0);
+    writeFileSync(join(f.cwd, '.gitignore'), '.agents/factory/\n');
+    const cache = join(f.cwd, '.agents/factory/learning/cache.json');
+    assert.equal(f.run().phase, 'review');
+    const output = f.run();
+    assert.equal(output.phase, 'budget');
+    const saved = read(f.agents);
+    assert.equal(saved.reserved, undefined);
+    assert.deepEqual(saved.taskBudget.charges.at(-1), {
+      role: 'Reviewer', tokens: reply.tokens, costMicros: reply.costMicros, timeMs,
+    });
+    assert.deepEqual(f.run(), output);
+    assert.deepEqual(read(f.agents), saved);
+    assert.equal(f.calls().length, 3);
+    assert.equal(saved.taskBudget.calls.length, 3);
+    assert.equal(existsSync(cache) ? read(cache).observations.length : 0, Number(accepted));
+    assert.doesNotMatch(JSON.stringify(output), /PRIVATE|LEARNING_V1|charge-review/);
   }
 });
 
@@ -922,6 +1036,11 @@ test('reply-usage: a reserved Cursor review without a summary is charged once ac
     { role: 'Reviewer', ...usage, timeMs: 4 },
   ]);
   assert.deepEqual([saved.phase, saved.reserved, saved.repairs, saved.timeMs], ['uncertain', 'Reviewer', 0, 7]);
+  assert.equal(saved.taskBudget.calls.length, 3);
+  const evidence = saved.taskBudget.calls[2];
+  assert.equal(evidence.kind, 'linked');
+  assert.equal(evidence.fingerprint, createHash('sha256').update('PRIVATE-review').digest('hex'));
+  assert.equal(evidence.costSource, 'reported');
   assert.deepEqual(saved.byRole.Reviewer, { attempts: 1, ...usage });
   assert.deepEqual(saved.usage, { tokens: 21, costMicros: 27 });
 
@@ -955,6 +1074,7 @@ test('an interrupted call remains reserved without a fabricated zero charge or r
     const saved = read(f.agents);
     assert.deepEqual(f.calls().map(c => c.role), ['Architect', 'Implementer']);
     assert.deepEqual(saved.taskBudget.charges, [{ role: 'Architect', ...pilotUsage, timeMs: 1 }]);
+    assert.deepEqual(saved.taskBudget.calls.map(c => c.role), ['Architect']);
     assert.equal(saved.reserved, 'Implementer');
     assert.equal(agents.reserved, 'Implementer');
     for (const report of [result, agents, saved]) {

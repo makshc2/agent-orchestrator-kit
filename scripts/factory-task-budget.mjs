@@ -29,10 +29,16 @@ function caps(input, global = false) {
 }
 
 export function normalizeLimits(input) {
-  if (!count(input?.repairs) || !fields(input, ['repairs', ...meters, 'roles', 'reviewerReserve'])) {
+  if (!count(input?.repairs) || !fields(input, ['repairs', ...meters, 'roles', 'reviewerReserve', 'initialCostMicros'])) {
     throw Error('Invalid limits');
   }
   const limits = { repairs: input.repairs, ...caps(input, true) };
+  if (input.initialCostMicros !== undefined) {
+    if (!count(input.initialCostMicros) || !input.initialCostMicros || !(input.initialCostMicros <= limits.costMicros)) {
+      throw Error('Invalid initial cost');
+    }
+    limits.initialCostMicros = input.initialCostMicros;
+  }
   if (input.roles !== undefined) {
     if (!fields(input.roles, roles)) throw Error('Invalid roles');
     limits.roles = {};
@@ -75,6 +81,69 @@ export function allowance(limits, run, role) {
   return remaining;
 }
 
+export function analysisShare(remaining, limits) {
+  if (!remaining) return null;
+  const share = { repairs: remaining.repairs };
+  for (const key of meters) {
+    if (remaining[key] === undefined) continue;
+    const available = key === 'costMicros' && limits.initialCostMicros
+      ? Math.min(remaining[key], limits.initialCostMicros) : remaining[key];
+    share[key] = Math.floor(available / 4);
+    if (!share[key]) return null;
+  }
+  return share;
+}
+
+export function analysisConsent(intake, limits) {
+  const { prompt } = intake;
+  if (!prompt || equal(prompt, limits)) return undefined;
+  const decision = prompt.analysisDecision;
+  requireValid(exact(prompt, ['limits', 'analysisDecision']) && equal(prompt.limits, limits)
+    && intake.tier === 'Strict' && intake.triage?.recommended === 'Strict' && intake.taskBudget
+    && exact(decision, ['offerDigest', 'answer']) && decision.answer === 'yes'
+    && typeof decision.offerDigest === 'string' && /^[0-9a-f]{64}$/.test(decision.offerDigest));
+  return decision;
+}
+
+export function validateAnalysis(run, intake) {
+  const decision = analysisConsent(intake, run.taskBudget?.originalLimits);
+  if (!decision) return requireValid(!Object.hasOwn(run, 'analysis'));
+  requireValid(exact(run.analysis, ['offerDigest', 'slots']) && run.analysis.offerDigest === decision.offerDigest
+    && equal(run.analysis.slots, [1, 2, 3]));
+}
+
+function validateBatch(charge, share, run) {
+  requireValid(share && Array.isArray(charge.items) && charge.items.length === 3);
+  const totals = { tokens: 0, costMicros: 0 };
+  let complete = true;
+  for (const [index, item] of charge.items.entries()) {
+    requireValid(exact(item, ['slot', 'outcome', ...meters]) && item.slot === index + 1
+      && ['ok', 'invalid', 'unknown', 'budget'].includes(item.outcome));
+    if (item.outcome !== 'ok') complete = false;
+    for (const key of meters) {
+      const value = item[key];
+      requireValid(value === null || count(value));
+      if (item.outcome === 'ok' && share[key] !== undefined) requireValid(value !== null && value <= share[key]);
+      const sum = totals[key] === null || value === null ? null : totals[key] + value;
+      if (sum !== null && !count(sum)) complete = false;
+      totals[key] = count(sum) ? sum : null;
+    }
+  }
+  requireValid(meters.every(key => totals[key] === charge[key]));
+  if (!complete) requireValid(run.byRole.Architect.attempts === 1);
+}
+
+export function analysisReport(run) {
+  if (!run?.analysis) return undefined;
+  const [batch, synthesis] = run.taskBudget.charges;
+  const slots = batch?.items ?? run.analysis.slots.map(slot => ({ slot, outcome: run.byRole.Architect.attempts ? 'pending' : 'skipped' }));
+  const publicSlots = slots.map(({ slot, outcome, tokens, costMicros }) => ({ slot, outcome,
+    ...(tokens !== undefined && { tokens }), ...(costMicros !== undefined && { costMicros }) }));
+  return { slots: publicSlots, synthesis: synthesis
+    ? { outcome: synthesis.outcome, tokens: synthesis.tokens, costMicros: synthesis.costMicros }
+    : { outcome: run.byRole.Architect.attempts >= 2 ? 'pending' : 'skipped' } };
+}
+
 export function effectiveLimits(originalLimits, snapshot) {
   const original = normalizeLimits(originalLimits);
   const { tokens, repairs } = snapshot.calculation.limits;
@@ -86,13 +155,13 @@ export function effectiveLimits(originalLimits, snapshot) {
 }
 
 export function advisoryBudget(snapshot) {
-  return snapshot?.version === 2 && snapshot.inputs.config.mode !== 'hard';
+  return snapshot?.version >= 2 && snapshot.inputs.config.mode !== 'hard';
 }
 
 export function raisedTokenLimits(originalLimits, snapshot, tokens, limits = effectiveLimits(originalLimits, snapshot)) {
   requireValid(count(limits.tokens) && count(tokens) && tokens > limits.tokens
     && tokens <= snapshot.calculation.ceilings.tokens
-    && (snapshot.version === 2 || tokens <= (originalLimits.tokens ?? Infinity)));
+    && (snapshot.version >= 2 || tokens <= (originalLimits.tokens ?? Infinity)));
   return { ...limits, tokens };
 }
 
@@ -138,7 +207,7 @@ function calculate({ tier, config, budget }, history) {
   return { base, history, ceilings, recommended, override, limits: { ...recommended, ...override } };
 }
 
-function snapshotOf(inputs, history, version = 2) {
+function snapshotOf(inputs, history, version = 3) {
   const snapshot = { version, inputs, calculation: calculate(inputs, history) };
   const canonical = JSON.stringify(snapshot, (_, value) => record(value)
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
@@ -165,7 +234,7 @@ export function checkBudget(workflow) {
   const maximum = history.maximum;
   requireValid(history.accepted === 0 ? maximum === null
     : exact(maximum, dimensions) && dimensions.every(key => count(maximum[key])) && maximum.verify > 0);
-  requireValid([1, 2].includes(snapshot.version) && (snapshot.version === 2 || !Object.hasOwn(inputs.config, 'mode'))
+  requireValid([1, 2, 3].includes(snapshot.version) && (snapshot.version >= 2 || !Object.hasOwn(inputs.config, 'mode'))
     && equal(snapshot, snapshotOf(inputs, history, snapshot.version)) && workflow.budget === snapshot.calculation.limits.verify);
   const { attempts, reservation, success } = workflow;
   requireValid(count(attempts) && attempts <= workflow.budget);
@@ -177,15 +246,22 @@ export function checkBudget(workflow) {
   return snapshot;
 }
 
-function checkPhase(run, byRole) {
+function checkPhase(run, byRole, limits) {
   const a = byRole.Architect.attempts;
   const i = byRole.Implementer.attempts;
   const r = byRole.Reviewer.attempts;
   if (a === 0) {
     requireValid(run.phase === 'budget' && run.planningRepairs === 0 && run.repairs === 0);
+    if (run.analysis) requireValid(!i && !r && !run.budgetResume && !run.plan
+      && !analysisShare(allowance(limits, run, 'Architect'), limits));
     return;
   }
-  requireValid(a === run.planningRepairs + 1);
+  if (run.analysis && a === 1) {
+    requireValid(['budget', 'uncertain', 'planning-blocked'].includes(run.phase) && !run.budgetResume
+      && !run.plan && run.planningRepairs === 0 && run.repairs === 0 && !i && !r);
+    return;
+  }
+  requireValid(a === run.planningRepairs + (run.analysis ? 2 : 1));
   const phase = run.phase === 'uncertain' ? run.reserved : run.phase;
   if (['Architect', 'planning', 'planning-blocked', 'review'].includes(phase)) {
     requireValid(i === 0 && run.repairs === 0);
@@ -200,14 +276,45 @@ function checkPhase(run, byRole) {
   }
 }
 
+const components = ['freshInput', 'output', 'cacheRead', 'cacheWrite'];
+const validFingerprint = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+
+function validateCall(call, charge, role, attempt, executor) {
+  requireValid(exact(call, ['role', 'attempt', 'slot', 'executor', 'kind', 'fingerprint', ...components, ...meters, 'costSource'])
+    && call.role === role && call.attempt === attempt && call.executor === executor && call.slot === (charge.slot ?? null)
+    && meters.every(key => call[key] === charge[key])
+    && components.every(key => call[key] === null || count(call[key]))
+    && (call.costMicros === null ? call.costSource === null : ['reported', 'estimated'].includes(call.costSource)));
+  if (charge.outcome === 'unknown') {
+    requireValid(call.kind === 'unknown' && call.fingerprint === null && [...components, ...meters].every(key => call[key] === null));
+    return;
+  }
+  requireValid(call.kind === 'linked' ? validFingerprint(call.fingerprint)
+    : call.kind === 'unlinked' && executor === 'codex' && call.fingerprint === null && meters.some(key => count(call[key])));
+  if (call.tokens !== null) {
+    const sum = components.reduce((n, key) => n + (call[key] ?? 0), 0);
+    requireValid(sum <= call.tokens && (components.some(key => call[key] === null) || sum === call.tokens));
+  }
+}
+
 export function validateCharges(run, snapshot) {
   const data = run?.taskBudget;
   const legacyRaise = Object.hasOwn(data ?? {}, 'raisedTokens');
   const raised = Object.hasOwn(data ?? {}, 'tokenRaises');
   const keys = ['snapshotHash', 'executors', 'originalLimits', 'effectiveLimits', 'charges'];
+  let cursor = 0;
+  if (snapshot.version === 3) {
+    keys.push('calls');
+    requireValid(Array.isArray(data?.calls));
+  }
   requireValid(!(legacyRaise && raised) && exact(data, legacyRaise ? [...keys, 'raisedTokens'] : raised ? [...keys, 'tokenRaises'] : keys)
     && data.snapshotHash === snapshot.hash && equal(data.executors, snapshot.inputs.config.profile.executors));
   const { originalLimits, charges } = data;
+  if (Object.hasOwn(run, 'analysis')) {
+    requireValid(!legacyRaise && snapshot.inputs.tier === 'Strict'
+      && exact(run.analysis, ['offerDigest', 'slots']) && equal(run.analysis.slots, [1, 2, 3])
+      && typeof run.analysis.offerDigest === 'string' && /^[0-9a-f]{64}$/.test(run.analysis.offerDigest));
+  }
   let limits = effectiveLimits(originalLimits, snapshot);
   const raises = legacyRaise ? [{ after: run.planningRepairs + 1, tokens: data.raisedTokens }] : raised ? data.tokenRaises : [];
   requireValid(Array.isArray(charges) && Array.isArray(raises) && (!raised || raises.length > 0)
@@ -227,7 +334,7 @@ export function validateCharges(run, snapshot) {
   let nextRaise = 0;
   let timeMs = 0;
   for (let index = 0; index < calls; index++) {
-    const position = index - run.planningRepairs - 1;
+    const position = index - run.planningRepairs - (run.analysis ? 2 : 1);
     const role = position < 0 ? 'Architect' : position % 2 ? 'Reviewer' : 'Implementer';
     const repairs = position < 0 ? 0 : Math.floor(position / 2);
     const last = index === calls - 1;
@@ -237,7 +344,18 @@ export function validateCharges(run, snapshot) {
     byRole[role].attempts++;
     if (index === charges.length) break;
     const charge = charges[index];
-    requireValid(exact(charge, ['role', ...meters, 'timeMs']) && charge.role === role && count(charge.timeMs));
+    const extra = run.analysis && index < 2 ? [index === 0 ? 'items' : 'outcome'] : [];
+    requireValid(exact(charge, ['role', ...meters, 'timeMs', ...extra]) && charge.role === role && count(charge.timeMs));
+    if (run.analysis && index === 0) validateBatch(charge, analysisShare(remaining, limits), run);
+    if (run.analysis && index === 1) {
+      requireValid(charge.outcome === 'ok' || (charge.outcome === 'invalid' && last
+        && ['planning-blocked', 'uncertain', 'budget'].includes(run.phase) && !run.budgetResume));
+    }
+    if (snapshot.version === 3) {
+      for (const item of charge.items ?? [charge]) {
+        validateCall(data.calls[cursor++], item, role, byRole[role].attempts, data.executors[role]);
+      }
+    }
     timeMs += charge.timeMs;
     let exceeded = timeMs > deadline;
     let tokenOverrun = false;
@@ -256,6 +374,7 @@ export function validateCharges(run, snapshot) {
     }
     const increase = raises[nextRaise];
     if (increase?.after === index + 1) {
+      requireValid(!run.analysis || index > 0);
       limits = raisedTokenLimits(originalLimits, snapshot, increase.tokens, limits);
       requireValid(!exceeded && count(usage.tokens) && usage.tokens <= limits.tokens
         && byRole[role].tokens !== null && byRole[role].tokens <= (limits.roles?.[role]?.tokens ?? Infinity));
@@ -267,9 +386,10 @@ export function validateCharges(run, snapshot) {
       requireValid(last && (uncertain || run.phase === 'budget'));
     }
   }
+  if (snapshot.version === 3) requireValid(cursor === data.calls.length);
   requireValid(nextRaise === raises.length && equal(limits, data.effectiveLimits));
   requireValid(equal(byRole, run.byRole) && equal(usage, run.usage) && timeMs === run.timeMs);
-  checkPhase(run, byRole);
+  checkPhase(run, byRole, limits);
   return limits;
 }
 
@@ -288,6 +408,19 @@ function read(file) {
   return JSON.parse(readFileSync(file, 'utf8'));
 }
 
+// Check saved charges before a command changes the running marker or workflow.
+// A manual workflow can legitimately have no role checkpoint.
+export function checkedAgents(cwd, name, state) {
+  if (!state?.taskBudget) return;
+  const dir = resolve(cwd, '.agents/factory/agents');
+  const file = join(dir, name + '.json');
+  if (!directory(dir) || !lstatSync(file, { throwIfNoEntry: false })) return;
+  const agents = read(file);
+  validateAnalysis(agents, state);
+  validateCharges(agents, state.taskBudget);
+  return agents;
+}
+
 function rows(value) {
   if (value === undefined) return [];
   requireValid(Array.isArray(value));
@@ -296,12 +429,36 @@ function rows(value) {
 
 // A source may appear in several fields of one session. A second session or
 // progress point, even in a change outside the sample, defeats attribution.
+const digestKey = id => createHash('sha256').update(id.trim()).digest('hex');
+
+function indexGroup(index, session, platform, fingerprint) {
+  if (!['claude', 'cursor', 'codex'].includes(platform) || !validFingerprint(fingerprint)) return;
+  const key = platform + '/' + fingerprint;
+  if (!index.groups.has(key)) index.groups.set(key, session);
+  else if (index.groups.get(key) !== session) index.groups.set(key, null);
+}
+
 function indexSources(index, ledger) {
   requireValid(Array.isArray(ledger.sessions));
   for (const session of ledger.sessions) {
     requireValid(record(session));
     const ids = new Set(rows(session.sourceIds));
-    for (const source of rows(session.sources)) ids.add(source?.id);
+    for (const source of rows(session.sources)) {
+      ids.add(source?.id);
+      const platform = source?.platform ?? session.platform;
+      if (platform === 'claude' || platform === 'cursor') {
+        const raw = platform === 'claude' ? source?.sessionId : source?.conversationId;
+        if (text(raw)) indexGroup(index, session, platform, digestKey(raw));
+        indexGroup(index, session, platform, source?.fingerprint);
+      }
+    }
+    if (session.sourceBindings !== undefined) {
+      requireValid(record(session.sourceBindings));
+      for (const [id, binding] of Object.entries(session.sourceBindings)) {
+        ids.add(id);
+        indexGroup(index, session, binding?.platform, binding?.fingerprint);
+      }
+    }
     if (session.sourceTotals !== undefined) {
       requireValid(record(session.sourceTotals));
       for (const id of Object.keys(session.sourceTotals)) {
@@ -311,6 +468,7 @@ function indexSources(index, ledger) {
     }
     for (const id of ids) {
       requireValid(text(id));
+      if (session.platform === 'codex') indexGroup(index, session, 'codex', digestKey(id));
       if (index.sources.has(id)) index.disputed.add(id);
       index.sources.add(id);
     }
@@ -332,7 +490,7 @@ function indexSources(index, ledger) {
 
 function ledgerIndex(cwd) {
   const index = {
-    files: new Map(), sources: new Set(), points: new Map(), legacy: new Set(),
+    files: new Map(), groups: new Map(), sources: new Set(), points: new Map(), legacy: new Set(),
     disputed: new Set(), overlaps: new Set(), complete: true, listed: true,
   };
   function scan(root, archive) {
@@ -370,43 +528,82 @@ function ledgerIndex(cwd) {
   return index;
 }
 
-function confirmLedger(index, name, executors, tokens) {
+function confirmLedger(index, name, executors, { tokens, calls, byRole }) {
   requireValid(index.listed && !index.overlaps.has(name));
   if (!index.files.has(name)) return 'missing';
   const ledger = index.files.get(name);
-  requireValid(index.complete && roles.every(role => executors[role] === 'codex')
+  requireValid(index.complete && (calls || roles.every(role => executors[role] === 'codex'))
     && ledger?.version === 2 && ledger.change === name && ledger.pending == null && ledger.sessions.length > 0);
+  const expected = new Map();
+  const roleTotals = { Architect: 0, Implementer: 0, Reviewer: 0 };
+  const threads = new Set();
+  for (const call of calls ?? []) {
+    const platform = call.executor === 'grok-cursor' ? 'cursor' : call.executor;
+    const key = platform + '/' + call.fingerprint;
+    requireValid(call.kind === 'linked' && !expected.has(key) && count(call.tokens));
+    expected.set(key, call);
+  }
   let total = 0;
   for (const session of ledger.sessions) {
-    const { sourceIds, sourceSessions, sourceTotals, sources } = session;
+    const { platform, sourceIds, sourceSessions, sourceBindings, sourceTotals, sources } = session;
+    const codex = platform === 'codex';
     const ended = Date.parse(session.endedAt);
-    requireValid(session.platform === 'codex' && session.spendSource === 'adapter'
+    requireValid((codex || (calls && ['claude', 'cursor'].includes(platform))) && session.spendSource === 'adapter'
       && text(session.endedAt) && Number.isFinite(ended)
       && (session.startedAt === undefined || (text(session.startedAt) && Date.parse(session.startedAt) <= ended))
-      && rows(session.byModel).every(model => model?.platform === 'codex')
-      && Array.isArray(sourceIds) && sourceIds.length > 0
-      && exact(sourceSessions, sourceIds) && exact(sourceTotals, sourceIds));
+      && rows(session.byModel).every(model => model?.platform === platform)
+      && Array.isArray(sourceIds) && sourceIds.length > 0 && exact(sourceTotals, sourceIds)
+      && (codex ? exact(sourceSessions, sourceIds) && (!calls || sourceBindings === undefined)
+        : exact(sourceBindings, sourceIds) && sourceSessions === undefined));
     const unmatched = new Set(sourceIds);
     requireValid(unmatched.size === sourceIds.length);
     if (sources !== undefined) {
       for (const source of rows(sources)) {
-        requireValid(record(source) && unmatched.delete(source.id) && source.platform === 'codex'
-          && source.sessionId === sourceSessions[source.id] && source.totalTokens === sourceTotals[source.id]);
+        requireValid(record(source) && unmatched.delete(source.id) && source.platform === platform
+          && source.totalTokens === sourceTotals[source.id]);
+        if (codex) requireValid(source.sessionId === sourceSessions[source.id]);
+        else {
+          const raw = platform === 'cursor' ? source.conversationId : source.sessionId;
+          const binding = sourceBindings[source.id];
+          if (raw !== undefined) requireValid(text(raw) && digestKey(raw) === binding.fingerprint);
+          if (source.fingerprint !== undefined) requireValid(source.fingerprint === binding.fingerprint);
+        }
       }
       requireValid(unmatched.size === 0);
     }
+    const groups = new Map();
     let subtotal = 0;
     for (const id of sourceIds) {
-      const sessionId = sourceSessions[id];
-      const owner = index.points.get(id);
-      requireValid(text(sessionId) && !index.legacy.has(sessionId) && !index.disputed.has(id)
-        && owner?.ledger === ledger && owner.point.sessionId === sessionId
-        && count(sourceTotals[id]) && owner.point.totalTokens === sourceTotals[id]);
+      requireValid(!index.disputed.has(id) && count(sourceTotals[id]));
+      let key;
+      if (codex) {
+        const sessionId = sourceSessions[id];
+        const owner = index.points.get(id);
+        requireValid(text(sessionId) && !index.legacy.has(sessionId)
+          && owner?.ledger === ledger && owner.point.sessionId === sessionId && owner.point.totalTokens === sourceTotals[id]);
+        threads.add(id);
+        key = 'codex/' + digestKey(id);
+      } else {
+        const binding = sourceBindings[id];
+        requireValid(exact(binding, ['platform', 'fingerprint']) && binding.platform === platform
+          && validFingerprint(binding.fingerprint) && !index.points.has(id));
+        key = platform + '/' + binding.fingerprint;
+      }
+      if (calls) requireValid(index.groups.get(key) === session);
+      groups.set(key, (groups.get(key) ?? 0) + sourceTotals[id]);
       subtotal += sourceTotals[id];
+    }
+    if (calls) for (const [key, amount] of groups) {
+      const call = expected.get(key);
+      requireValid(call && call.tokens === amount && session.role === (call.role === 'Reviewer' ? 'Spec Reviewer' : call.role));
+      roleTotals[call.role] += amount;
+      expected.delete(key);
     }
     requireValid(count(subtotal) && subtotal === session.totalTokens);
     total += subtotal;
   }
+  if (calls) requireValid(!expected.size && threads.size === rows(ledger.codexProgress).length
+    && !rows(ledger.codexOverlaps).length && roles.every(role => roleTotals[role] === byRole[role].tokens));
   requireValid(total === tokens && total === ledger.spend?.totalTokens);
   return 'confirmed';
 }
@@ -428,12 +625,13 @@ function observation(root, name, workflow, tier, executors) {
     && (verification.retries === undefined || verification.retries === verification.attempts - 1)
     && Array.isArray(verification.checks) && verification.checks.some(check => check?.scope === 'full')
     && verification.checks.every(check => check?.status === 'PASS'));
+  validateAnalysis(agents, workflow);
   validateCharges(agents, snapshot);
   if (advisoryBudget(snapshot)) {
     requireValid(count(agents.usage.tokens) && agents.usage.tokens <= snapshot.calculation.limits.tokens
       && count(agents.timeMs) && agents.timeMs <= snapshot.calculation.limits.timeMs);
   }
-  return { tokens: agents.usage.tokens, timeMs: agents.timeMs, repairs: agents.repairs, verify: workflow.attempts };
+  return { calls: agents.taskBudget.calls, byRole: agents.byRole, tokens: agents.usage.tokens, timeMs: agents.timeMs, repairs: agents.repairs, verify: workflow.attempts };
 }
 
 function scanHistory(cwd, current) {
@@ -483,7 +681,7 @@ function checkCandidate(scan, name, tier, executors) {
   }
   try {
     scan.index ??= ledgerIndex(scan.cwd);
-    return { status: confirmLedger(scan.index, name, executors, sample.tokens), sample };
+    return { status: confirmLedger(scan.index, name, executors, sample), sample };
   } catch {
     return { status: 'unreliable' };
   }

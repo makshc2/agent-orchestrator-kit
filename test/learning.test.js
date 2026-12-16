@@ -4,7 +4,9 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, 
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { CANONICAL_ROLE_TOKENS as roles } from '../bin/agent-orchestrator.js';
-import { buildDrafts, compareDraft, loadLearningInputs, normalizeRule, scanLearning, validateLearning } from '../bin/learning.js';
+import { buildDrafts, compareDraft, loadLearningInputs, normalizeRule, scanLearning, validDraft, validateLearning } from '../bin/learning.js';
+import { makeObservation } from '../bin/learning-store.js';
+import { formatLearningDraft } from '../bin/factory-learning.js';
 
 const review = {
   source: 'add-pr-evidence-report', ref: 'finding-1', kind: 'review', topic: 'hook-writes', role: 'Implementer',
@@ -104,6 +106,58 @@ test('one draft from matching incidents regardless of order with replay deduplic
   assert.deepEqual(buildDrafts([review, review]), []);
   assert.deepEqual(buildDrafts([review, { ...check, role: 'Architect' }]), []);
   assert.deepEqual(buildDrafts([review, { ...check, path: 'bin/hooks/a.js' }]), []);
+});
+
+test('one source counts once, every example is bound, and the two displayed examples are independent', () => {
+  const other = { ...review, ref: 'finding-2', example: 'Same change again.' };
+  assert.deepEqual(buildDrafts([review, other]), []);
+  const [item] = scanLearning([correction, other, review, other], [lesson]);
+  const { draft } = item;
+  assert.equal(draft.version, 2);
+  assert.equal(validDraft(draft, draft.digest), true);
+  assert.deepEqual(draft.examples, [review, other, correction].map(({ source, ref, example }) => ({ source, ref, example })));
+  assert.equal(draft.example, draft.examples[0].example);
+  const text = formatLearningDraft(item);
+  assert.match(text, /finding-1 — Report reads only\./);
+  assert.match(text, /edit-1 — Later example\./);
+  assert.doesNotMatch(text, /Same change again/);
+  assert.match(text, /finding-2 \(review\)/);
+  assert.match(text, /acknowledge hook-lesson/);
+  for (const index of [1, 2]) {
+    const list = [review, other, correction];
+    list[index] = { ...list[index], example: 'New detail.' };
+    const [revision] = buildDrafts(list);
+    assert.equal(revision.key, draft.key);
+    assert.notEqual(revision.digest, draft.digest);
+  }
+});
+
+test('merge gives curated sources precedence but binds all claims to the reviewed set', (t) => {
+  const { root, save } = project(t);
+  const { source, ref, kind, ...finding } = review;
+  const shadow = makeObservation(source, 'correction', { ...finding, example: 'Secondary.' });
+  const long = makeObservation('b'.repeat(100), 'review', finding);
+  const one = makeObservation('unrelated', 'review', { ...finding, topic: 'unrelated' });
+  const load = (observations, project = 'demo') => loadLearningInputs(root, roles, { project, evidence: { version: 1, observations } });
+  assert.match(validateLearning({ version: 1, incidents: [long] }, roles), /invalid source/);
+  const extra = { ...review, ref: 'another' };
+  save([extra, review]);
+  const all = load([long, shadow, one]);
+  assert.equal(all.error, null);
+  assert.deepEqual(all.incidents, [extra, review, long, one]);
+  const [draft] = buildDrafts(all.incidents);
+  assert.equal(validDraft(draft, draft.digest), true);
+  assert.deepEqual(draft.references.map(item => item.ref), [extra.ref, ref, long.ref]);
+  save([review, extra]);
+  assert.equal(load([one, shadow, long]).evidenceDigest, all.evidenceDigest);
+  for (const variant of [load([long]), load([long, shadow]), load([long, one]), load([long, shadow, one], 'other')]) {
+    assert.deepEqual(buildDrafts(variant.incidents), [draft]);
+    assert.notEqual(variant.evidenceDigest, all.evidenceDigest);
+  }
+  save([shadow]);
+  assert.deepEqual(load([shadow]).incidents, [shadow]);
+  save([{ ...shadow, kind: 'review' }]);
+  assert.match(load([shadow]).error, /inconsistent evidence reference/);
 });
 
 test('compares scopes, flags duplicates, conflicts and acknowledgements and skips stale', () => {

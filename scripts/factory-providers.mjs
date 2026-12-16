@@ -1,10 +1,12 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ratesForModel as cursorRates } from '../bin/cursor-cost-estimate.js';
+import { ratesForModel as claudeRates } from '../bin/claude-cost-estimate.js';
 import { closed } from '../bin/project-knowledge.js';
-import { buildPrompt, CODEX_RESPONSE_EXIT } from './factory-codex-adapter.mjs';
+import { buildAnalysisPrompt, buildPrompt, CODEX_RESPONSE_EXIT, executeCodexAnalysis } from './factory-codex-adapter.mjs';
 
 const codex = fileURLToPath(new URL('./factory-codex-adapter.mjs', import.meta.url));
 const roles = ['Architect', 'Implementer', 'Reviewer'];
@@ -49,7 +51,31 @@ export function loadProviders(absoluteMap) {
   }
 }
 
-function invocation(route, request, cwd) {
+const commands = { claude: 'claude', codex: 'codex', cursor: 'cursor-agent' };
+
+export function installedProviders() {
+  const found = {};
+  for (const [key, command] of Object.entries(commands)) {
+    for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+      if (!isAbsolute(dir)) continue;
+      try {
+        const path = join(dir, command);
+        accessSync(path, constants.X_OK);
+        const stat = statSync(path);
+        if (!stat.isFile()) continue;
+        found[key] = [realpathSync(path), stat.dev, stat.ino, stat.size, stat.ctimeMs];
+        break;
+      } catch { /* No executable here. Never run a provider to preview a plan. */ }
+    }
+  }
+  return found;
+}
+
+export function supportsAnalysis(route) {
+  return ['codex', 'claude', 'cursor'].includes(route?.provider) && closed(route, ['provider']);
+}
+
+function invocation(route, request, cwd, analysis) {
   const { provider } = route;
   if (provider === 'codex' || provider === 'grok') {
     const args = provider === 'codex' ? [codex, '--defer-verdict'] : [route.adapter];
@@ -60,45 +86,158 @@ function invocation(route, request, cwd) {
   const args = ['-p', '--output-format', 'json'];
   if (provider === 'claude') {
     args.push('--no-session-persistence', '--safe-mode', '--permission-prompts', 'none');
-    if (review) args.push('--tools', 'Read,Grep,Glob');
+    if (review || analysis) args.push('--tools', 'Read,Grep,Glob');
   } else {
     check(provider === 'cursor' || provider === 'grok-cursor');
-    if (review) args.push('--mode', 'ask');
+    if (review || analysis) args.push('--mode', 'ask');
     if (provider === 'grok-cursor') args.push('--model', route.model);
   }
   const format = review
     ? 'Return only one JSON object with exactly two fields, a string "summary" and "verdict" ("APPROVE" or "REQUEST CHANGES").'
     : 'Return only one JSON object with exactly one field, a string "summary".';
-  const input = format + '\n' + buildPrompt(request, cwd);
+  const input = format + '\n' + (analysis ? buildAnalysisPrompt(request, cwd) : buildPrompt(request, cwd));
   return { command: provider === 'claude' ? 'claude' : 'cursor-agent', args, input };
 }
 
-function cliReply(result, review) {
-  check(result?.type === 'result' && result.is_error === false && typeof result.result === 'string');
+// Decimal USD and per-million-token rates both need a single final ceiling.
+function micros(terms) {
+  let sum = 0n;
+  let scale = 1n;
+  for (const [units, rate] of terms) {
+    const [base, power = 0] = String(rate).split('e');
+    const [whole, fraction = ''] = base.split('.');
+    const places = fraction.length - Number(power);
+    const divisor = 10n ** BigInt(Math.max(0, places));
+    if (divisor > scale) {
+      sum *= divisor / scale;
+      scale = divisor;
+    }
+    sum += BigInt(units) * BigInt(whole + fraction) * 10n ** BigInt(Math.max(0, -places)) * (scale / divisor);
+  }
+  const amount = Number((sum + scale - 1n) / scale);
+  return meter(amount) ? amount : null;
+}
+
+function estimateMicros(claude, model, { freshInput, output, cacheRead, cacheWrite }) {
+  if ([freshInput, output, cacheRead, cacheWrite].includes(null)) return null;
+  const rates = (claude ? claudeRates : cursorRates)(model, { exact: true });
+  if (!rates) return null;
+  if (claude) return micros([[freshInput, rates.input], [cacheRead, rates.cacheRead],
+    [cacheWrite, rates.cacheWrite], [output, rates.output]]);
+  // The local Cursor table has no distinct cache-write tariff.
+  if (cacheWrite !== 0) return null;
+  const long = freshInput + cacheRead >= rates.longAt;
+  return micros([[freshInput, long ? rates.longInputPerM : rates.inputPerM],
+    [cacheRead, long ? rates.longCachedPerM : rates.cachedPerM],
+    [output, long ? rates.longOutputPerM : rates.outputPerM]]);
+}
+
+function tokenBreakdown(usage, claude) {
+  const input = (claude ? usage.input_tokens : usage.inputTokens) ?? null;
+  const output = (claude ? usage.output_tokens : usage.outputTokens) ?? null;
+  const cacheRead = (claude ? usage.cache_read_input_tokens : usage.cacheReadTokens) ?? null;
+  const cacheWrite = (claude ? usage.cache_creation_input_tokens : usage.cacheWriteTokens) ?? null;
+  const total = usage.total_tokens ?? usage.totalTokens ?? null;
+  const short = usage.cache_creation?.ephemeral_5m_input_tokens ?? null;
+  const long = usage.cache_creation?.ephemeral_1h_input_tokens ?? null;
+  const reasoning = usage.reasoningTokens ?? null;
+  check([input, output, cacheRead, cacheWrite, total, usage.totalTokens ?? null, reasoning, short, long].every(meter));
+
+  // A cache TTL breakdown subdivides the parent counter. A reasoning
+  // breakdown must never be added to an output counter a second time.
+  const ttl = (short ?? 0) + (long ?? 0);
+  const cache = (cacheRead ?? 0) + Math.max(cacheWrite ?? 0, ttl);
+  const lower = (claude ? (input ?? 0) + cache : Math.max(input ?? 0, cache)) + Math.max(output ?? 0, reasoning ?? 0);
+  const complete = ![input, output, cacheRead, cacheWrite].includes(null);
+  let freshInput = claude || (cacheRead === 0 && cacheWrite === 0) ? input : null;
+  let tokens = total;
+  if (complete && (!reasoning || total !== null)) {
+    if (freshInput !== null) {
+      const sum = freshInput + cache + output;
+      tokens = total === null || total === sum ? sum : null;
+    } else if (total !== null) {
+      // Cursor can include reads, writes, both, or neither in input. A
+      // control total must select a possible overlap before we subtract it.
+      const overlap = [0, cacheRead, cacheWrite, cache]
+        .find(n => n <= input && input - n + cache + output === total);
+      if (overlap === undefined) tokens = null;
+      else freshInput = input - overlap;
+    }
+  }
+  if (!meter(lower) || !meter(tokens) || (tokens !== null && tokens < lower)
+      || (usage.totalTokens != null && usage.totalTokens !== total)
+      || (cacheWrite !== null && (ttl > cacheWrite || (short !== null && long !== null && ttl !== cacheWrite)))) {
+    tokens = null;
+    if (!claude && (cacheRead || cacheWrite)) freshInput = null;
+  }
+  return { freshInput, output, cacheRead, cacheWrite, tokens };
+}
+
+function accounting(result, provider) {
+  const usage = result.usage ?? {};
+  const claude = provider === 'claude';
+  const breakdown = tokenBreakdown(usage, claude);
+  const price = result.costMicros ?? null;
+  const usd = result.total_cost_usd;
+  check(meter(price) && (usd == null || (Number.isFinite(usd) && usd >= 0)));
+
+  // These adapters launch a fresh CLI process without --resume. They do
+  // not possess an earlier reading for a session-wide cumulative counter.
+  const parts = usage.cumulative === true || result.cumulative === true
+    ? { freshInput: null, output: null, cacheRead: null, cacheWrite: null, tokens: null }
+    : breakdown;
+  if (result.cumulative === true) return { ...parts, costMicros: null, costSource: null };
+  let costMicros = price;
+  let costSource = 'reported';
+  if (claude && usd != null) {
+    const converted = micros([[1000000, usd]]);
+    costMicros = price === null || price === converted ? converted : null;
+  } else if (price === null && parts.tokens !== null && !usage.reasoningTokens
+      && !usage.cache_creation?.ephemeral_1h_input_tokens) {
+    costMicros = estimateMicros(claude, result.model, parts);
+    costSource = 'estimated';
+  }
+  return { ...parts, costMicros, costSource: costMicros === null ? null : costSource };
+}
+
+function cliReply(result, review, provider, analysis) {
+  check(result?.type === 'result' && result.is_error === false);
   check(result.subtype === undefined || result.subtype === 'success');
   const denials = result.permission_denials;
   check(denials === undefined || (Array.isArray(denials) && !denials.length));
   check(result.usage == null || (typeof result.usage === 'object' && !Array.isArray(result.usage)));
   const agent = result.session_id;
-  const tokens = result.usage?.total_tokens ?? null;
-  const costMicros = result.costMicros ?? null;
-  check(text(agent, 128) && meter(tokens) && meter(costMicros));
+  check(text(agent, 128) && typeof result.result === 'string');
+  const evidence = accounting(result, provider);
+  evidence.fingerprint = createHash('sha256').update(agent.trim()).digest('hex');
   try {
     const reply = JSON.parse(result.result);
     check(closed(reply, ['summary']) || (review && closed(reply, ['summary', 'verdict'])));
     check(text(reply.summary, 4096));
-    return { ...reply, agent, tokens, costMicros };
+    return { ...reply, agent, ...evidence };
   } catch {
-    check(review && (tokens !== null || costMicros !== null));
-    return { usageOnly: true, tokens, costMicros };
+    check((review || analysis) && (evidence.tokens !== null || evidence.costMicros !== null));
+    return { usageOnly: true, ...evidence };
   }
 }
 
-export function dispatchProvider(route, request, { cwd = process.cwd(), timeout = 300000, env = process.env } = {}) {
+export function dispatchProvider(route, request, options = {}) {
+  check(request?.kind === undefined && (request?.proposals === undefined || supportsAnalysis(route)));
+  return dispatch(route, request, options, false);
+}
+
+export function dispatchAnalysis(route, request, options = {}) {
+  check(supportsAnalysis(route));
+  if (route.provider === 'codex') return executeCodexAnalysis(request, options);
+  check(request?.codexModel === undefined);
+  return dispatch(route, request, options, true);
+}
+
+function dispatch(route, request, { cwd = process.cwd(), timeout = 300000, env = process.env, reviewEvidence }, analysis) {
   let child;
   let invalidResponse;
   try {
-    const { command, args, input } = invocation(route, request, cwd);
+    const { command, args, input } = invocation(route, request, cwd, analysis);
     child = spawnSync(command, args, {
       cwd, env, input, encoding: 'utf8', timeout, killSignal: 'SIGKILL', shell: false, maxBuffer: 4 * 1024 * 1024,
     });
@@ -111,6 +250,9 @@ export function dispatchProvider(route, request, { cwd = process.cwd(), timeout 
   try {
     const review = request.role === 'Reviewer';
     const result = JSON.parse(child.stdout);
+    // Legacy provider envelopes may include both metering-only and otherwise
+    // complete fields. Exclude those claims without changing the role protocol.
+    if (review && reviewEvidence && result?.usageOnly) reviewEvidence.usageOnly = true;
     if (invalidResponse) {
       check(review && closed(result, ['tokens', 'costMicros']) && result.costMicros === null
         && result.tokens !== null && meter(result.tokens));
@@ -120,8 +262,12 @@ export function dispatchProvider(route, request, { cwd = process.cwd(), timeout 
     if (route.provider === 'codex' || route.provider === 'grok') {
       check(text(reply.agent, 128) && text(reply.summary, 4096) && meter(reply.tokens) && meter(reply.costMicros));
     } else {
-      reply = cliReply(result, review);
-      if (reply.usageOnly) return reply;
+      reply = cliReply(result, review, route.provider, analysis);
+      if (review && !['APPROVE', 'REQUEST CHANGES'].includes(reply.verdict)) {
+        check(reply.tokens !== null || reply.costMicros !== null);
+        delete reply.verdict;
+      }
+      return reply;
     }
     const { agent, summary, tokens, costMicros, verdict } = reply;
     // The conductor accounts for a completed review before checking its verdict.

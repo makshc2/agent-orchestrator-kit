@@ -3,9 +3,20 @@
 // session after `stop` has written `.agents/spend/cursor-usage.jsonl`.
 // Fail-open and silent — never block the agent loop.
 'use strict';
+const { createHash } = require('node:crypto');
 
 const { existsSync, readdirSync, readFileSync, writeFileSync, statSync } = require('fs');
 const { join, resolve } = require('path');
+
+function bindingKey(value) {
+  return typeof value === 'string' && value.trim()
+    ? createHash('sha256').update(value.trim()).digest('hex') : null;
+}
+
+function observeKey(keys, id, value) {
+  const key = bindingKey(value);
+  keys.set(id, keys.has(id) && keys.get(id) !== key ? null : key);
+}
 
 function numOrNull(value) {
   if (value == null || value === '') return null;
@@ -268,12 +279,16 @@ function cursorSpendFingerprint(row) {
   if (input == null && output == null) return null;
   const model = String(row.model || row.modelId || '');
   const cache = numOrNull(row.cacheReadTokens) ?? 0;
-  return `${model}|${input ?? 0}|${output ?? 0}|${cache}`;
+  const key = row.fingerprint ?? bindingKey(row.conversationId);
+  return `${key ?? ''}|${model}|${input ?? 0}|${output ?? 0}|${cache}`;
 }
 
-function preferCursorSource(previous, next) {
+function preferCursorSource(previous, next, recorded) {
   if (!previous) return next;
   if (!next) return previous;
+  if (recorded && recorded.has(previous.id) !== recorded.has(next.id)) {
+    return recorded.has(previous.id) ? previous : next;
+  }
   if (next.event === 'stop' && previous.event !== 'stop') return next;
   if (previous.event === 'stop' && next.event !== 'stop') return previous;
   const prevAt = Date.parse(previous.at);
@@ -322,16 +337,9 @@ function leftoverEndExclusive(metrics) {
   return Boolean(metrics.pending && metrics.pending.startedAt);
 }
 
-function existingIds(metrics) {
-  const ids = new Set();
-  for (const session of metrics.sessions || []) {
-    for (const id of session.sourceIds || []) ids.add(String(id));
-  }
-  return ids;
-}
-
-function loadCursorUsageById(cwd) {
+function loadCursorUsageById(cwd, recorded, credited) {
   const filePath = join(cwd, '.agents', 'spend', 'cursor-usage.jsonl');
+  const keys = new Map();
   const bestById = new Map();
   if (!existsSync(filePath)) return bestById;
   let text;
@@ -351,16 +359,22 @@ function loadCursorUsageById(cwd) {
     if (!row || typeof row !== 'object') continue;
     const id = row.id == null || row.id === '' ? null : String(row.id);
     if (!id) continue;
+    observeKey(keys, id, row.conversationId);
     const inputTokens = numOrNull(row.inputTokens);
     const outputTokens = numOrNull(row.outputTokens);
     if (inputTokens == null && outputTokens == null) continue;
     const totalTokens = (inputTokens ?? 0) + (outputTokens ?? 0);
+    // The paired stop may have a new id after afterAgentResponse was credited.
+    if (recorded.has(id) && (recorded.get(id) == null || totalTokens <= recorded.get(id))) {
+      credited.add(cursorSpendFingerprint({ ...row, fingerprint: bindingKey(row.conversationId) }));
+    }
     const previous = bestById.get(id);
     const previousTotal = previous
       ? (numOrNull(previous.inputTokens) ?? 0) + (numOrNull(previous.outputTokens) ?? 0)
       : -1;
     if (!previous || totalTokens >= previousTotal) bestById.set(id, row);
   }
+  for (const [id, row] of bestById) row.fingerprint = keys.get(id);
   return bestById;
 }
 
@@ -583,7 +597,7 @@ function recompute(metrics) {
   metrics.spendByModel = [...byModel.values()];
 }
 
-function incomingCursorSources(cwd, existing, fingerprints, windowStart, windowEnd, byId, exclusiveEnd, filterConversationId) {
+function incomingCursorSources(windowStart, windowEnd, byId, exclusiveEnd, filterConversationId, credited, recorded) {
   const startMs = windowStart ? Date.parse(windowStart) : NaN;
   const endMs = windowEnd ? Date.parse(windowEnd) : NaN;
   const filterId = String(filterConversationId || '').trim();
@@ -605,12 +619,11 @@ function incomingCursorSources(cwd, existing, fingerprints, windowStart, windowE
     const inputTokens = numOrNull(row.inputTokens);
     const outputTokens = numOrNull(row.outputTokens);
     if (inputTokens == null && outputTokens == null) continue;
-    const fp = cursorSpendFingerprint(row);
-    if (fp && fingerprints.has(fp)) continue;
     const cacheReadTokens = numOrNull(row.cacheReadTokens);
     const record = {
       id,
       platform: 'cursor',
+      fingerprint: row.fingerprint,
       model: row.model || row.modelId || null,
       inputTokens,
       outputTokens,
@@ -630,13 +643,10 @@ function incomingCursorSources(cwd, existing, fingerprints, windowStart, windowE
   const bestByFingerprint = new Map();
   for (const record of bestById.values()) {
     const fp = cursorSpendFingerprint(record) || record.id;
-    bestByFingerprint.set(fp, preferCursorSource(bestByFingerprint.get(fp), record));
+    if (credited.has(fp)) continue;
+    bestByFingerprint.set(fp, preferCursorSource(bestByFingerprint.get(fp), record, recorded));
   }
   return [...bestByFingerprint.values()].map(stripCursorCollectMeta);
-}
-
-function existingFingerprints(metrics) {
-  return new Set();
 }
 
 function sessionHasSpendNumbers(session) {
@@ -765,7 +775,11 @@ function mergeIncomingCompact(session, incoming) {
     const id = String(source.id);
     const previous = numOrNull(session.sourceTotals[id]);
     const next = numOrNull(source.totalTokens);
-    if (!session.sourceIds.includes(id)) session.sourceIds.push(id);
+    if (!session.sourceIds.includes(id)) {
+      if (source.fingerprint) session.sourceBindings = { ...session.sourceBindings,
+        [id]: { platform: 'cursor', fingerprint: source.fingerprint } };
+      session.sourceIds.push(id);
+    }
     if (next != null) session.sourceTotals[id] = Math.max(previous ?? 0, next);
     if (previous == null || next == null) {
       deltaSources.push(source);
@@ -798,20 +812,34 @@ function backfillMetricsFile(cwd, filePath) {
   const sessions = Array.isArray(metrics.sessions) ? metrics.sessions : [];
   if (!sessions.length) return;
   const last = sessions[sessions.length - 1];
-  const byId = loadCursorUsageById(cwd);
+  const recorded = new Map(sessions.flatMap(s => s.sourceIds.map(id => [id, numOrNull(s.sourceTotals[id])])));
+  const credited = new Set();
+  const byId = loadCursorUsageById(cwd, recorded, credited);
+  const owned = new Set(sessions.slice(0, -1).flatMap(s => s.sourceIds));
+  let invalidated = false;
+  for (const session of sessions) {
+    for (const [id, binding] of Object.entries(session.sourceBindings || {})) {
+      if (binding?.platform === 'cursor' && byId.has(id) && byId.get(id).fingerprint !== binding.fingerprint) {
+        delete session.sourceBindings[id];
+        invalidated = true;
+      }
+    }
+  }
   const leftoverEnd = leftoverWindowEnd(metrics, last);
   const incoming = (last.endedAt && leftoverEnd
     ? incomingCursorSources(
-      cwd,
-      existingIds(metrics),
-      existingFingerprints(metrics),
       last.endedAt,
       leftoverEnd,
       byId,
       leftoverEndExclusive(metrics),
       last.threadId,
+      credited,
+      recorded,
     )
     : []).filter((source) => {
+      if (owned.has(source.id)) return false;
+      const binding = last.sourceBindings?.[source.id];
+      if (binding && binding.platform !== 'cursor') return false;
       const previous = numOrNull(last.sourceTotals && last.sourceTotals[source.id]);
       return previous == null || (numOrNull(source.totalTokens) ?? 0) > previous;
     });
@@ -830,7 +858,7 @@ function backfillMetricsFile(cwd, filePath) {
     }
   }
   const enriched = enrichMetrics(metrics, cwd);
-  if (!incoming.length && !enriched && !schemaChanged) return;
+  if (!incoming.length && !enriched && !schemaChanged && !invalidated) return;
   metrics.updatedAt = new Date().toISOString();
   recompute(metrics);
   writeFileSync(filePath, `${JSON.stringify(metrics, null, 2)}\n`);

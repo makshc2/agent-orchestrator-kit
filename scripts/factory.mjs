@@ -1,17 +1,26 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { reviewVerdicts } from '../bin/review-verdict.js';
+import { readVerifierConfig } from '../bin/hooks/workflow/evidence.js';
+import { confirmedFailure, PROOF_MARKER } from '../bin/hooks/workflow/learning-proof.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = path => readFileSync(path, 'utf8');
 
 export function runKit(cwd, ...args) {
-  return spawnSync(process.execPath, [join(root, 'bin/agent-orchestrator.js'), ...args], {
-    cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-  });
+  return kitProcess(cwd, args);
+}
+
+function kitProcess(cwd, args, session) {
+  const options = { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] };
+  if (session) {
+    options.stdio.push('pipe');
+    options.env = { ...process.env, [PROOF_MARKER]: createHash('sha256').update(session).digest('hex') };
+  }
+  return spawnSync(process.execPath, [join(root, 'bin/agent-orchestrator.js'), ...args], options);
 }
 
 function reviewedPlan(dir, name, run) {
@@ -21,9 +30,45 @@ function reviewedPlan(dir, name, run) {
   return readPlan(dir);
 }
 
-function readPlan(dir) {
+// Freeze the same local references for planning, implementation and verification.
+// Preserve the previous digest for every task without a design brief.
+export function designDigest(dir) {
+  const brief = join(dir, 'design-brief.md');
+  const info = path => lstatSync(path, { throwIfNoEntry: false });
+  if (!info(brief)) return null;
+  const hash = createHash('sha256');
+  let remaining = 72 * 1024 * 1024;
+  function add(file) {
+    const path = join(dir, file);
+    const entry = info(path);
+    if (entry?.isDirectory() && file !== 'design-brief.md') {
+      for (const child of readdirSync(path).sort()) add(join(file, child));
+      return;
+    }
+    if (!entry?.isFile() || (remaining -= entry.size) < 0) throw Error('Check local design files');
+    hash.update(JSON.stringify([file, entry.size])).update(readFileSync(path));
+  }
+  if (!info(dir)?.isDirectory()) throw Error('Check local design directory');
+  add('design-brief.md');
+  if (info(join(dir, 'assets'))) add('assets');
+  return hash.digest('hex');
+}
+
+export const designChanged = Error('Restore the captured design-brief.md and assets/ before continuing. Use a new task for a different design.');
+
+export function checkDesign(dir, design) {
+  if (!design) return;
+  try {
+    if (design.digest && designDigest(dir) === design.digest) return;
+  } catch { /* Treat missing, unreadable and linked references alike. */ }
+  throw designChanged;
+}
+
+export function readPlan(dir) {
   const specs = readdirSync(join(dir, 'specs')).sort().map(id => join('specs', id, 'spec.md'));
   const hash = createHash('sha256');
+  const design = designDigest(dir);
+  if (design) hash.update(design);
   let task;
   for (const file of ['proposal.md', 'design.md', 'review.md', 'apply-notes.md', 'tasks.md', ...specs]) {
     let text = read(join(dir, file));
@@ -46,14 +91,12 @@ function save(file, state) {
   renameSync(tmp, file);
 }
 
-function safeChecks(report) {
-  if (report.status !== 0) return [];
-  let checks;
-  try {
-    checks = JSON.parse(report.stdout).checks;
-  } catch {
-    return [];
-  }
+function readReport(report) {
+  if (report.status !== 0) return null;
+  try { return JSON.parse(report.stdout); } catch { return null; }
+}
+
+function safeChecks(checks) {
   if (!Array.isArray(checks)) return [];
   return checks.map(check => ({
     status: ['PASS', 'FAIL', 'TIMEOUT', 'SKIPPED', 'STALE'].includes(check?.status) ? check.status : 'UNAVAILABLE',
@@ -61,7 +104,8 @@ function safeChecks(report) {
   }));
 }
 
-export function factory([action, name, ...options], cwd = root, run = (...args) => runKit(cwd, ...args)) {
+export function factory([action, name, ...options], cwd = root, runner, onFailure) {
+  const run = runner ?? ((...args) => runKit(cwd, ...args));
   if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name ?? '') || name === 'archive') throw Error('Invalid change');
   if (!['start', 'verify'].includes(action)) throw Error('Expected start or verify');
   let interventions = null;
@@ -84,9 +128,10 @@ export function factory([action, name, ...options], cwd = root, run = (...args) 
     const binding = ['--change', name, '--session', session];
     const bind = run('hooks', 'bind', ...binding, '--role', 'implementer', '--task', task);
     if (bind.status !== 0) throw Error('Session binding failed');
-    const verification = run('hooks', 'verify', ...binding);
-    const report = run('hooks', 'report', '--change', name, '--json');
-    const checks = safeChecks(report);
+    const verify = ['hooks', 'verify', ...binding];
+    const verification = onFailure && !runner ? kitProcess(cwd, verify, session) : run(...verify);
+    const report = readReport(run('hooks', 'report', '--change', name, '--json'));
+    const checks = safeChecks(report?.checks);
     // The hooks can see a newer plan than the one approved at start.
     let planDrift;
     try {
@@ -101,6 +146,12 @@ export function factory([action, name, ...options], cwd = root, run = (...args) 
       attempts: prior.attempts + 1, retries: prior.attempts, interventions, checks, planDrift, passed,
     };
     save(file, state);
+    if (onFailure && !passed && !planDrift && verification.output?.[3]) {
+      try {
+        const proof = confirmedFailure(cwd, name, session, verification, report, readVerifierConfig(cwd));
+        if (proof) onFailure(proof);
+      } catch { /* No private evidence on an unreadable or inconsistent snapshot. */ }
+    }
     return state;
   }
   if (prior?.digest === digest) return prior;

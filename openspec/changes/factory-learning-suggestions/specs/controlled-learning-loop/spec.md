@@ -1,0 +1,195 @@
+## MODIFIED Requirements
+
+### Requirement: Offline drafts
+Standard and Strict Factory workflows SHALL collect local incidents automatically. Scan and decisions SHALL combine validated automatic and curated evidence. Two distinct changes sharing topic, role, path and normalized rule MUST yield one deterministic draft with rule, examples from two changes, reason, scope, expected benefit, source references and revision digest.
+
+#### Scenario: One pattern across sources
+- **WHEN** a review finding and a failed check share a group and a correction provides a third matching incident
+- **THEN** one draft references all three regardless of input order
+
+#### Scenario: Insufficient evidence
+- **WHEN** one incident repeats or two incidents have different roles
+- **THEN** neither group qualifies
+
+#### Scenario: Quick isolation
+- **WHEN** Quick finishes with malformed learning data and no maintainer access
+- **THEN** it performs no learning reads, jobs or waits and retains its existing result
+
+#### Scenario: Unsafe input
+- **WHEN** scan encounters unsafe, oversized, symlinked or invalid learning or knowledge data
+- **THEN** it fails without exposing raw values or modifying state
+
+#### Scenario: Independent changes
+- **WHEN** retries, multiple channels and two curated references describe a pattern in one change
+- **THEN** each distinct curated reference remains auditable and the change counts once
+- **AND** a matching second change qualifies the group with one displayed example from each change
+
+#### Scenario: Retry after a later pass
+- **WHEN** another run reports the same pattern for that change and a later verification passes
+- **THEN** the initial confirmed automatic observation remains once while retained
+
+## ADDED Requirements
+
+### Requirement: Shared finding contract
+Reviewer findings and user corrections MUST use the same closed object of topic, role, path, rule, example, reason and benefit. Factory SHALL validate the target and derive change, kind and reference locally. It MUST keep the existing provider contracts and never dispatch extra model calls to collect evidence.
+
+#### Scenario: Safe targets
+- **WHEN** a finding targets Reviewer with a valid project-relative path
+- **THEN** its target becomes Spec Reviewer and the local change and group determine the reference
+
+#### Scenario: Bounded input
+- **WHEN** a JSON payload exceeds 4096 UTF-8 bytes, lacks any field, adds a service field, uses an unknown role or invalid scope, or includes unsafe or oversized text
+- **THEN** collection rejects it without reproducing its contents
+
+### Requirement: Independent review observations
+Factory SHALL collect prefixed LEARNING_V1 findings from a validated, independently identified Reviewer requesting changes only after successful accounting and durable acceptance. It MUST preserve existing verdicts, binding checks, limits, phases, charges and reservation handling.
+
+#### Scenario: Accepted independent reply
+- **WHEN** a Reviewer distinct from the Implementer returns REQUEST CHANGES with valid prefixed lines, ordinary prose and malformed lines within the allowance
+- **THEN** only the distinct valid patterns are recorded once the final checkpoint has been saved
+
+#### Scenario: Last repair
+- **WHEN** an otherwise acceptable independent REQUEST CHANGES exhausts only repairs
+- **THEN** collection retains its findings in both the legacy blocked and task-budget budget paths without dispatching another call
+
+#### Scenario: Insufficient acceptance
+- **WHEN** the reply is usageOnly, lacks a valid verdict or identity, reuses the Implementer identity, overflows accounting, violates a meter or remains uncertain
+- **THEN** there is no observation even when repairs are exhausted or charges were saved
+
+#### Scenario: Compatible summary
+- **WHEN** a legacy adapter returns prose alone or a reviewer approves
+- **THEN** the existing response handling continues with no finding
+
+### Requirement: Explicit corrections during ongoing work
+The parent chat conductor SHALL submit only a user's explicit correction to a known Standard or Strict workflow using learning record-correction and literal JSON stdin. The route MUST be available on continuation and restoration without repeating intake. Recording MUST confer no decision rights.
+
+#### Scenario: Restored task
+- **WHEN** the user explicitly corrects work in a restored known Standard or Strict task in this checkout or an installed profile
+- **THEN** the conductor submits one safe correction using the local CLI without editing files by hand or beginning another task
+
+#### Scenario: Unknown scope
+- **WHEN** a direct correction has an ambiguous change, target role or path
+- **THEN** the conductor clarifies the missing scope before recording anything
+
+#### Scenario: Excluded feedback
+- **WHEN** a message is a question, quote, incidental discussion, agent response or Quick follow-up
+- **THEN** no correction is submitted
+
+#### Scenario: Forged authority
+- **WHEN** a correction supplies extra records, service fields, decision instructions or an invalid workflow
+- **THEN** it grants no privileges and invalid input is refused without a cache update
+
+### Requirement: Identifiable test failures
+Factory SHALL group automatic check incidents only by a specific failed case in a verified project test file. The identity MUST be stable across runs and independent of command, input hash, ordinal, source line and task file list. Unsupported, ambiguous and unscoped failures MUST contribute no observation.
+
+#### Scenario: Same suite, different tests
+- **WHEN** two changes fail different Node TAP 13 assertions under the same command, including different titles in the same file or the same title in different files
+- **THEN** the failures do not corroborate each other
+
+#### Scenario: Recurring assertion
+- **WHEN** the same uniquely named assertion in the same test file fails across two changes at different lines and input fingerprints
+- **THEN** one Implementer suggestion identifies that test file, case and both references
+- **AND** confirmed advice for its parent path participates in collision checks while a similarly prefixed sibling does not
+
+#### Scenario: No reliable case
+- **WHEN** a suite exits nonzero without a complete supported assertion, or the title is ambiguous, the path escapes the project or the test file is linked
+- **THEN** no check observation is created from the exit, command or task scope
+
+### Requirement: Private verification evidence
+Factory MUST collect a test failure only from a freshly completed full verification of the same change, session, check, configured command, stable inputs, reviewed plan, started run and reserved next attempt. Private proof SHALL leave public reports, fingerprints, PASS logic, charging and exit codes unchanged.
+
+#### Scenario: Red test in a successful hook
+- **WHEN** the bound hook exits zero after a real nonzero test exit and its private proof matches the current full FAIL with outcome failed and the exact reserved run
+- **THEN** the failed workflow retains one safe observation per identified case with its report fingerprint
+
+#### Scenario: Mismatched evidence
+- **WHEN** the session, check key, command, pre/post/current digest, plan, change, run start or absolute reserved attempt differs or is missing
+- **THEN** the workflow records no check incident
+
+#### Scenario: No fresh execution
+- **WHEN** the verifier fails to spawn, signals, times out, skips, reuses evidence, narrows scope, accepts a pre-existing failure, interrupts or has stale or unavailable evidence
+- **THEN** no incident is collected and resume cannot invent one from prior status
+
+#### Scenario: Public compatibility
+- **WHEN** the same snapshot is rendered with or without private collection
+- **THEN** both hooks and Factory reports preserve their existing JSON bytes, Markdown and report fingerprint
+- **AND** normal CLI calls do not write private proof to an inherited descriptor
+
+### Requirement: Bounded project evidence
+Factory SHALL keep at most 128 sanitized automatic observations and 128 notification digests within 64 KiB in an isolated Git-ignored private directory. All writers MUST serialize updates atomically and avoid exposing raw replies, commands, test output or session identifiers. Collection failures MUST preserve workflow results.
+
+#### Scenario: Independent files and identifiers
+- **WHEN** a change named learning starts and two safe 100-character names share their first 64 characters
+- **THEN** the run file and cache coexist and the long names count as separate sources
+
+#### Scenario: Unsafe or unavailable storage
+- **WHEN** any writer encounters tracked or unignored destinations, linked or unsafe paths, malformed data, a busy lock or unavailable storage
+- **THEN** it refuses the unsafe update without disclosing values, disturbing existing data or changing Factory results
+
+#### Scenario: Concurrent and isolated writes
+- **WHEN** writers record independent changes concurrently and another project has the same names
+- **THEN** successful updates survive together within retention limits and projects remain separate
+
+#### Scenario: Capacity reached
+- **WHEN** new observations or marks would exceed count or byte limits
+- **THEN** oldest entries are evicted within bounds without editing curated files or protected history
+
+### Requirement: One automatic suggestion
+Factory SHALL expose at most one unseen revision per outer Standard or Strict result, ordered by key, in CLI JSON, human output and chat. It MUST show rule, reason, two linked examples, references, benefit, role, path, digest and warnings. Workspace suggestions MUST state that decision status is unchecked.
+
+#### Scenario: Multiple eligible patterns
+- **WHEN** several patterns qualify together during nested workflow calls
+- **THEN** the outer result alone announces and marks the first revision and the next result can present the next unseen revision
+
+#### Scenario: Retry after presentation
+- **WHEN** an announced digest remains in notification history and no other draft qualifies
+- **THEN** resume emits no suggestion and explicit scan still permits inspection
+
+#### Scenario: Competing advice
+- **WHEN** a hidden peer or confirmed knowledge overlaps the selected suggestion
+- **THEN** it identifies applicable blockers and required acknowledgements even when the competing draft is not displayed
+
+### Requirement: Historical decision compatibility
+The ledger MUST validate original snapshots by their original format and new snapshots by strict reconstruction binding all references and linked examples. Protected scan and decisions SHALL exclude exact decided revisions and new revisions whose original-format projection was already decided.
+
+#### Scenario: Historical pair from one change
+- **WHEN** a historical snapshot relies on two references in one change
+- **THEN** its history remains valid and those references alone cannot form a new draft
+
+#### Scenario: Previously decided evidence
+- **WHEN** an approved, rejected, replaced or disabled original revision projects from the current evidence
+- **THEN** it stays closed under the new format and repeated approval leaves the active advice and any binding intact
+
+#### Scenario: New successor
+- **WHEN** an independent new source changes the projection of an active original revision
+- **THEN** the successor is eligible for fresh review and only a successful explicit approval replaces the active revision
+
+#### Scenario: Altered examples
+- **WHEN** a displayed second example changes on a new-format draft or a historical snapshot is malformed
+- **THEN** the old approval digest cannot authorize the change and malformed history is refused
+
+### Requirement: Reviewed evidence transfer
+Protected approval and rejection involving automatic observations MUST bind the target digest and a separate complete evidence fingerprint from a protected scan. Only the isolated maintainer SHALL decide. Workspace exports and chat MUST confer no authority. Approval MUST repeat current collision, acknowledgement and replay checks.
+
+#### Scenario: Separate checkouts
+- **WHEN** the maintainer reviews the exported observations and performs a protected scan with matching curated inputs
+- **THEN** the target digest matches Factory and the scan supplies a distinct fingerprint covering the full evidence set
+
+#### Scenario: Missing conflicting neighbor
+- **WHEN** group B conflicts with group A at protected scan and B is removed from the transfer before a decision on A without changing A's digest
+- **THEN** the reviewed fingerprint no longer matches and no decision or binding change occurs
+
+#### Scenario: Authority and current state
+- **WHEN** a transfer supplies its own authority, omits the separately reviewed fingerprint or approval encounters a new duplicate, conflict, closed revision or missing acknowledgement
+- **THEN** no approval or retirement occurs
+
+#### Scenario: Existing commands
+- **WHEN** a workspace has no protected access or a maintainer uses only curated v1 data
+- **THEN** draft-only scan still works independently and curated-only protected commands retain their established syntax
+
+### Requirement: Readable decision events
+Before any binding retirement or append, the maintainer command SHALL verify that the complete serialized event fits the ledger reader's limit. Automatic processing MUST never approve, reject, disable, bind, promote or edit rules.
+
+#### Scenario: Event expansion
+- **WHEN** valid inputs produce a formatted event exceeding 256 KiB including UTF-8 encoding and final newline
+- **THEN** the decision is refused before retiring any binding or modifying history

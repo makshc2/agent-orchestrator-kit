@@ -2,9 +2,9 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { execFile, spawnSync } from 'node:child_process';
+import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { closeSync, existsSync, openSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -15,6 +15,7 @@ import { dispatch, builtinPolicies } from '../bin/hooks/index.js';
 import { createStore } from '../bin/hooks/store.js';
 import { runScopedChecks } from '../bin/hooks/workflow/checks.js';
 import { runVerification } from '../bin/hooks/workflow/evidence.js';
+import { PROOF_MARKER, tapAssertions } from '../bin/hooks/workflow/learning-proof.js';
 import { changeStore } from '../bin/hooks/workflow/stores.js';
 
 const execFileAsync = promisify(execFile);
@@ -81,6 +82,187 @@ const options = {
   generatedOutputs: ['runs.txt', 'formatting.txt'],
   environmentNames: ['AOK_EVIDENCE_SAMPLE'],
 };
+
+const hash = value => createHash('sha256').update(value).digest('hex');
+
+test('split Node TAP retains only the case identity and declaration, independent of line or ordinal', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tap-assertions-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  async function run(path, prefix = '') {
+    await writeFile(join(dir, path), [
+      "const test = require('node:test');",
+      "const assert = require('node:assert/strict');",
+      prefix,
+      "test('private β', () => {",
+      "  assert.fail('sensitive stack and message');",
+      '});',
+      "test('different', () => assert.fail());",
+    ].join('\n'));
+    const child = spawnSync(process.execPath, ['--test', '--test-reporter=tap', path], { cwd: dir, env });
+    assert.equal(child.status, 1, child.stderr.toString());
+    const parser = tapAssertions(dir);
+    for (const byte of child.stdout) parser.push(Buffer.of(byte));
+    return parser.cases();
+  }
+  const path = 'red.test.cjs';
+  const check = title => hash(JSON.stringify(['node-tap-assertion-v1', path, title]));
+  const first = await run(path);
+  assert.deepEqual(first, [
+    { check: check('private β'), path, line: 4 },
+    { check: check('different'), path, line: 7 },
+  ]);
+  const shifted = await run(path, "test('passed', () => {});\n\n");
+  assert.deepEqual(shifted, first.map(item => ({ ...item, line: item.line + 2 })));
+  assert.notEqual((await run('other.test.cjs'))[0].check, first[0].check);
+  const nested = "test.describe('suite', () => { for (let i = 0; i < 3; i++) test.it('child ' + i, () => assert.fail()); });";
+  assert.deepEqual(await run(path, nested), first, 'nested failures count in the total but do not hide eligible top-level cases');
+});
+
+function assertion(title = 'one', ordinal = 1, path = 'test/red.cjs') {
+  return ['# Subtest: ' + title, 'not ok ' + ordinal + ' - ' + title, '  ---',
+    "  location: '" + path + ":3:1'", "  failureType: 'testCodeFailure'", "  code: 'ERR_ASSERTION'", '  ...'].join('\n');
+}
+
+test('TAP ignores directives, ambiguous cases, partial diagnostics and missing, escaping or linked files', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tap-files-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const root = join(dir, 'project');
+  const testDir = join(root, 'test');
+  const red = join(testDir, 'red.cjs');
+  await mkdir(testDir, { recursive: true });
+  await writeFile(red, 'test');
+  await writeFile(join(dir, 'outside.cjs'), 'test');
+  await symlink(red, join(testDir, 'linked.cjs'));
+  await symlink(testDir, join(root, 'linked-dir'));
+  const parse = text => {
+    const tap = tapAssertions(root);
+    tap.push(Buffer.from(text));
+    return tap.cases();
+  };
+  const complete = (body, total = 1) => 'TAP version 13\n' + body + '\n1..' + total + '\n# fail 1\n';
+  const valid = complete(assertion());
+  assert.equal(parse(valid.replaceAll('\n', '\r\n')).length, 1);
+  for (const malformed of [
+    valid.replace('version 13', 'version 12'), valid.replace('not ok 1 - one', 'not ok 1 - two'),
+    valid.replace('not ok 1 - one', 'not ok 1 - one # TODO later'),
+    complete(assertion('one # SKIP')), valid.replace('# Subtest:', '    # Subtest:'),
+    valid.replace('  ---', ''), valid.replace('  ...', ''), valid.replace('1..1', '1..2'),
+    valid.replace('# fail 1', '# fail 0'), valid.slice(0, -1), valid.split('1..')[0],
+    valid.replace('# fail 1', '# fail 2'), valid.replace('1..1', '# Subtest: truncated\n1..1'),
+    valid.replace('# fail 1', '# tests 1\n# fail 2'), valid.replace('# fail 1', '# tests 2\n# tests 2\n# fail 1'),
+    complete(assertion() + '\n' + assertion('two', 2).replace('  ...', 'incomplete'), 2),
+    valid.replace('ERR_ASSERTION', 'ERR_TEST_FAILURE'), valid.replace('testCodeFailure', 'subtestsFailed'),
+    valid.replace('  ...', "  location: 'test/red.cjs:2:1'\n  ..."),
+    valid.replace(':3:1', ':0:1'), valid.replace(':3:1', ':1:0'),
+    complete(assertion() + '\n# Subtest: one\nok 2 - one', 2),
+    ...['test/missing.cjs', 'test', '../outside.cjs', join(dir, 'outside.cjs'), 'test/../test/red.cjs',
+      'test/linked.cjs', 'linked-dir/red.cjs'].map(file => complete(assertion('one', 1, file))),
+  ]) assert.deepEqual(parse(malformed), []);
+  const long = 'a'.repeat(181);
+  await writeFile(join(root, long), 'test');
+  assert.deepEqual(parse(complete(assertion('one', 1, long))), []);
+  await link(red, join(root, 'hard.cjs'));
+  assert.deepEqual(parse(valid), []);
+});
+
+test('TAP overflows discard preceding evidence at the byte, title and case limits', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'tap-bounds-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, 'test'));
+  await writeFile(join(root, 'test/red.cjs'), 'test');
+  function count({ line = '', total = 1, red = 1 }) {
+    const tap = tapAssertions(root);
+    const push = text => tap.push(Buffer.from(text + '\n'));
+    push('TAP version 13');
+    for (let i = 1; i <= red; i++) push(assertion('red' + i, i));
+    for (let i = red + 1; i <= total; i++) push('# Subtest: green' + i + '\nok ' + i + ' - green' + i);
+    push(line);
+    push('1..' + total);
+    push('# fail ' + red);
+    return tap.cases().length;
+  }
+  assert.equal(count({ line: 'β'.repeat(4096), total: 8192, red: 16 }), 16);
+  assert.equal(count({ line: 'β'.repeat(4096) + 'a' }), 0);
+  assert.equal(count({ total: 8193 }), 0);
+  assert.equal(count({ total: 17, red: 17 }), 0);
+});
+
+test('only the bound private pipe receives a proof and the verifier inherits neither marker nor pipe', async t => {
+  const cli = fileURLToPath(new URL('../bin/agent-orchestrator.js', import.meta.url));
+  const { dir, ids } = await makeProject(yaml({ command: 'node probe.cjs', options }));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const marker = hash('sess-1');
+  const tap = 'TAP version 13\n' + assertion('PRIVATE_NAME', 1, 'probe.cjs') + '\n1..1\n# fail 1\n';
+  await writeFile(join(dir, 'probe.cjs'), [
+    "const fs = require('node:fs');",
+    "if (process.env." + PROOF_MARKER + ") process.exit(2);",
+    'try { const fd = fs.fstatSync(3); if (fd.isSocket() || fd.isFIFO()) process.exit(3); } catch {}',
+    'process.stderr.write(' + JSON.stringify(tap) + ');',
+    'process.stdout.write(' + JSON.stringify(tap) + ');',
+    'process.exitCode = 1;',
+  ].join('\n'));
+  function run(value, fd = 'pipe', session = 'sess-1', nodeArgs = []) {
+    const env = { ...process.env };
+    if (value) env[PROOF_MARKER] = value;
+    else delete env[PROOF_MARKER];
+    return spawnSync(process.execPath, [...nodeArgs, cli, 'hooks', 'verify', '--session', session, '--change', 'demo-change'],
+      { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe', fd], encoding: 'utf8', timeout: 30000 });
+  }
+  for (const value of [null, hash('foreign')]) {
+    const ordinary = run(value);
+    assert.equal(ordinary.status, 0, ordinary.stderr);
+    assert.equal(ordinary.output[3], '');
+  }
+  assert.equal(run(hash('foreign'), 'pipe', 'foreign').output[3], '');
+  const target = join(dir, 'runs.txt');
+  const fd = openSync(target, 'w');
+  try { assert.equal(run(marker, fd).status, 0); } finally { closeSync(fd); }
+  assert.equal(await readFile(target, 'utf8'), '');
+  const privateRun = run(marker);
+  assert.equal(privateRun.status, 0, privateRun.stderr);
+  const proof = JSON.parse(privateRun.output[3]);
+  const check = hash(JSON.stringify(['node-tap-assertion-v1', 'probe.cjs', 'PRIVATE_NAME']));
+  assert.deepEqual(proof.cases, [{ check, path: 'probe.cjs', line: 3 }]);
+  assert.deepEqual([proof.spawned, proof.closed, proof.error, proof.exitCode, proof.status, proof.sessionDigest],
+    [true, true, false, 1, 'failed', marker]);
+  const record = await changeStore(dir, ids, 'demo-change').read('verification-evidence', proof.key);
+  assert.equal(record.inputDigest, proof.inputDigest);
+  assert.equal(record.postDigest, proof.postDigest);
+  assert.doesNotMatch(privateRun.output[3], /PRIVATE_NAME|node probe|sess-1/);
+  const ordinary = JSON.stringify([record, privateRun.stdout, privateRun.stderr]);
+  for (const secret of ['PRIVATE_NAME', 'cases', check, marker]) assert.ok(!ordinary.includes(secret));
+
+  // Use the real spawn error event while keeping the CLI and Git executable.
+  await writeFile(join(dir, 'missing-shell.cjs'), [
+    "const cp = require('node:child_process');",
+    'const spawn = cp.spawn;',
+    "cp.spawn = (command, options) => spawn(command, { ...options, shell: './missing-shell' });",
+    "require('node:module').syncBuiltinESMExports();",
+  ].join('\n'));
+  const synthetic = run(marker, 'pipe', 'sess-1', ['--require', './missing-shell.cjs']);
+  assert.equal(synthetic.status, 0, synthetic.stderr);
+  const failed = JSON.parse(synthetic.output[3]);
+  assert.deepEqual([failed.status, failed.exitCode, failed.error, failed.spawned, failed.closed, failed.cases],
+    ['failed', 1, true, false, false, []]);
+  await writeFile(join(dir, 'probe.cjs'), 'process.stderr.write(' + JSON.stringify(tap) + ');');
+  const green = JSON.parse(run(marker).output[3]);
+  assert.deepEqual([green.status, green.exitCode, green.cases], ['full', 0, []]);
+  assert.equal(run(marker).output[3], '', 'reuse has no fresh proof');
+  const config = join(dir, '.agents/orchestrator.yaml');
+  await writeFile(join(dir, 'probe.cjs'), 'process.stdout.write(' + JSON.stringify(tap)
+    + ', () => process.kill(process.pid, "SIGTERM"));');
+  const shell = JSON.parse(run(marker).output[3]);
+  assert.ok(shell.exitCode === 143 || shell.signal === 'SIGTERM');
+  assert.deepEqual(shell.cases, []);
+  await writeFile(config, yaml({ command: 'exec node -e "process.kill(process.pid, \'SIGTERM\')"', options }));
+  const signalled = JSON.parse(run(marker).output[3]);
+  assert.deepEqual([signalled.exitCode, signalled.signal, signalled.timedOut], [null, 'SIGTERM', false]);
+  await writeFile(config, yaml({ command: 'node slow.cjs', options: { ...options, timeoutMs: 200 } }));
+  const timed = JSON.parse(run(marker).output[3]);
+  assert.deepEqual([timed.status, timed.timedOut], ['timeout', true]);
+});
 
 test('evidence tracks real inputs, reuses stable runs, and skips progress-only edits', async () => {
   process.env.AOK_EVIDENCE_SAMPLE = 'one';

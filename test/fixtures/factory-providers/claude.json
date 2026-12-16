@@ -1,0 +1,21 @@
+{
+  "cli": "claude",
+  "version": "2.0.76",
+  "result": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "total_cost_usd": 0.15374875000000002,
+    "usage": {
+      "input_tokens": 10,
+      "cache_creation_input_tokens": 21939,
+      "cache_read_input_tokens": 0,
+      "output_tokens": 252,
+      "cache_creation": {
+        "ephemeral_1h_input_tokens": 0,
+        "ephemeral_5m_input_tokens": 21939
+      }
+    },
+    "permission_denials": []
+  }
+}

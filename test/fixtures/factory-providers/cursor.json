@@ -1,0 +1,16 @@
+{
+  "cli": "cursor",
+  "version": "2026.12.14-b001b4d",
+  "result": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "usage": {
+      "inputTokens": 14802,
+      "outputTokens": 58,
+      "cacheReadTokens": 1152,
+      "cacheWriteTokens": 0,
+      "reasoningTokens": 52
+    }
+  }
+}

@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { factory, readPlan } from '../scripts/factory.mjs';
 import { workflow } from '../scripts/factory-workflow.mjs';
 
 function fixture(t) {
@@ -31,6 +34,25 @@ test('intake rejects invalid identity, paths, flags, counts and budget', t => {
   for (const name of ['../demo', 'archive', 'bad--name', 'a'.repeat(101)]) {
     assert.throws(() => workflow(['intake', name, 'x'], { cwd }), /Invalid name/);
   }
+});
+
+test('Only the private Strict prompt can carry a validated analysis decision', t => {
+  const { intake, checkpoint, deps } = fixture(t);
+  const decision = { answer: 'yes', offerDigest: 'a'.repeat(64) };
+  const limits = { repairs: 1, costMicros: 100 };
+  const base = { tokens: 200, timeMs: 500, repairs: 1, verify: 2 };
+  const executors = { Architect: 'claude', Implementer: 'codex', Reviewer: 'claude' };
+  const taskBudget = { profile: { Standard: base, Strict: base, executors }, global: base };
+  deps.prompt = { limits, analysisDecision: decision };
+  assert.throws(() => intake({ taskBudget, tier: 'Strict' }), /Invalid taskBudget/);
+  for (const patch of [{ answer: 'no' }, { offerDigest: '' }, { stale: true }]) {
+    deps.prompt.analysisDecision = { ...decision, ...patch };
+    assert.throws(() => intake({ taskBudget, highRisk: true }), /Invalid taskBudget/);
+  }
+  assert.equal(existsSync(checkpoint), false);
+  delete deps.prompt;
+  intake({ taskBudget, highRisk: true, prompt: { limits, analysisDecision: decision } });
+  assert.equal(JSON.parse(readFileSync(checkpoint)).prompt, undefined);
 });
 
 test('intake is private, idempotent and only escalates', t => {
@@ -199,6 +221,141 @@ test('last reservation cannot be retried but can still be reconciled', t => {
   persist();
   assert.equal(invoke('resume').phase, 'verified');
   assert.equal(options.calls, 1);
+});
+
+test('only the exact reviewed run and persisted next absolute attempt can record a failed check', t => {
+  for (const mismatch of ['none', 'plan', 'drift', 'run', 'start', 'attempt', 'result', 'reservation', 'invalid', 'interrupted']) {
+    const { cwd, deps, record, checkpoint, invoke, options, persist } = conductor(t);
+    execFileSync('git', ['init', '-q'], { cwd });
+    writeFileSync(join(cwd, '.gitignore'), '.agents/factory/\n');
+    const dir = join(cwd, 'openspec/changes/demo');
+    mkdirSync(join(dir, 'specs'));
+    for (const file of ['design', 'proposal', 'apply-notes']) writeFileSync(join(dir, file + '.md'), file);
+    writeFileSync(join(dir, 'review.md'), 'Verdict: APPROVE');
+    Object.assign(record, { digest: readPlan(dir).digest, attempts: mismatch === 'invalid' ? null : 7, planDrift: false });
+    invoke('start');
+    const cache = join(cwd, '.agents/factory/learning/cache.json');
+    options.passed = false;
+    const execute = deps.execute;
+    deps.execute = (args, onFailure) => {
+      const result = { ...execute(args) };
+      if (mismatch === 'invalid') {
+        assert.equal(onFailure, undefined);
+        return result;
+      }
+      assert.equal(JSON.parse(readFileSync(checkpoint)).reservation, 7);
+      assert.equal(existsSync(cache), false);
+      onFailure({ cases: [{ check: 'a'.repeat(64), path: 'red.test.js', line: 2 }], reportFingerprint: 'b'.repeat(64) });
+      if (mismatch === 'interrupted') throw Error('lost reply');
+      if (mismatch === 'plan') writeFileSync(join(dir, 'design.md'), 'edited');
+      if (mismatch === 'drift') record.planDrift = result.planDrift = true;
+      if (mismatch === 'run') record.digest = 'other';
+      if (mismatch === 'start') record.startedAt++;
+      if (mismatch === 'result') result.startedAt++;
+      if (mismatch === 'attempt') record.attempts = result.attempts = 9;
+      if (mismatch === 'reservation') {
+        const state = JSON.parse(readFileSync(checkpoint));
+        writeFileSync(checkpoint, JSON.stringify({ ...state, reservation: 6 }));
+      }
+      persist();
+      return result;
+    };
+    if (mismatch === 'interrupted') {
+      assert.throws(() => invoke('verify'), /lost reply/);
+      assert.equal(invoke('resume').phase, 'inspect');
+    } else {
+      assert.equal(invoke('verify').phase, 'failed');
+      assert.equal(JSON.parse(readFileSync(checkpoint)).reservation, undefined);
+    }
+    assert.equal(existsSync(cache), mismatch === 'none', mismatch);
+  }
+});
+
+test('reserved Standard and Strict failures group by real test case, retain the first declaration and respect path boundaries', t => {
+  const { cwd } = fixture(t);
+  const cli = fileURLToPath(new URL('../bin/agent-orchestrator.js', import.meta.url));
+  const env = { ...process.env, npm_config_offline: 'true', OPENSPEC_TELEMETRY: '0', DO_NOT_TRACK: '1' };
+  delete env.NODE_TEST_CONTEXT;
+  execFileSync('git', ['init', '-q'], { cwd });
+  symlinkSync(fileURLToPath(new URL('../node_modules/', import.meta.url)), join(cwd, 'node_modules'), 'junction');
+  const put = (file, text) => writeFileSync(join(cwd, file), text);
+  const load = file => JSON.parse(readFileSync(join(cwd, file)));
+  const cache = () => load('.agents/factory/learning/cache.json');
+  const command = (args, status = 0) => {
+    const child = spawnSync(process.execPath, [cli, ...args], { cwd, env, encoding: 'utf8', timeout: 60000 });
+    assert.equal(child.status, status, [args.join(' '), child.error, child.stdout, child.stderr].join('\n'));
+    assert.doesNotMatch(child.stdout + child.stderr, /PRIVATE|ERR_ASSERTION|assert\.equal/);
+    return JSON.parse(child.stdout);
+  };
+  for (const dir of ['.agents', 'test', 'openspec']) mkdirSync(join(cwd, dir));
+  put('.gitignore', '.agents/factory/\nnode_modules/\n');
+  put('.agents/orchestrator.yaml', 'verifier:\n  test_command: node --test --test-reporter=tap test/red.cjs\n');
+  put('unrelated.js', '');
+  put('openspec/knowledge.json', JSON.stringify({ version: 1, entries: ['test', 'test/red'].map((path, i) => ({
+    id: i ? 'sibling' : 'parent', source: 'demo', kind: 'lesson', status: 'confirmed', roles: ['Implementer'],
+    paths: [path], text: 'Read the test first.',
+  })) }));
+  for (const name of ['alpha', 'beta']) {
+    const strict = name === 'beta';
+    const dir = 'openspec/changes/' + name + '/';
+    mkdirSync(join(cwd, dir, 'specs/demo'), { recursive: true });
+    put('ticket.json', JSON.stringify({ ticket: name, files: 1, quick: false, local: true, knownCheck: true, highRisk: strict }));
+    put(dir + 'proposal.md', '## Why\nCheck greeting.\n## What Changes\nGreet.\n## Non-goals\nFlags.\n## Acceptance criteria\nGreeting.');
+    put(dir + 'design.md', 'Greeting.');
+    put(dir + 'apply-notes.md', 'Test the greeting.');
+    put(dir + 'tasks.md', '- [ ] 1.1 Greet\n  Files: unrelated.js\n  Do: Greet.\n  Done-when: Greeting is correct.\n');
+    put(dir + 'review.md', 'Verdict: APPROVE\n## Previous findings\nnone\n');
+    put(dir + 'specs/demo/spec.md', '## ADDED Requirements\n### Requirement: Greeting\nThe CLI SHALL greet.\n#### Scenario: Default\n- **WHEN** invoked\n- **THEN** hello appears\n');
+    put('test/red.cjs', [
+      "const test = require('node:test');",
+      "const assert = require('node:assert/strict');",
+      strict ? '\n\n' : '',
+      "test('PRIVATE common', () => {",
+      "  assert.equal('PRIVATE message', 'expected');",
+      '});',
+      "test('PRIVATE " + name + "', () => assert.fail());",
+    ].join('\n'));
+    const run = (action, ...args) => command(['factory', action, name, ...args]);
+    assert.equal(run('intake', 'ticket.json').tier, strict ? 'Strict' : 'Standard');
+    assert.equal(run('start').phase, 'apply');
+    if (!strict) {
+      const direct = factory(['verify', name], cwd, (...args) => spawnSync(process.execPath, [cli, ...args],
+        { cwd, env, encoding: 'utf8', timeout: 60000 }));
+      assert.deepEqual(direct.checks, [{ status: 'FAIL', scope: 'full' }]);
+      assert.equal(run('resume').attempts, 0);
+      assert.equal(existsSync(join(cwd, '.agents/factory/learning/cache.json')), false);
+    }
+    const failed = command(['factory', 'verify', name, ...(strict ? ['--reviewed'] : [])], 1);
+    assert.equal(failed.phase, 'failed');
+    const report = run('report', '--json');
+    const items = cache().observations.filter(item => item.source === name);
+    assert.equal(items.length, 2);
+    assert.notEqual(items[0].check, items[1].check);
+    assert.ok(items.every(item => item.kind === 'check' && item.path === 'test/red.cjs'
+      && item.check === item.topic && item.rule.includes(item.check) && item.fingerprint === report.reportFingerprint));
+    assert.doesNotMatch(JSON.stringify(cache()), /PRIVATE|ERR_ASSERTION|assert\.equal|unrelated/);
+    const record = load('.agents/factory/' + name + '.json');
+    assert.equal(record.attempts, strict ? 1 : 2);
+    assert.deepEqual(record.checks, [{ status: 'FAIL', scope: 'full' }]);
+    assert.doesNotMatch(JSON.stringify(record), /cases|reportFingerprint|red\.cjs|PRIVATE/);
+    if (strict) {
+      const { draft, comparison } = failed.learningSuggestion;
+      assert.deepEqual(draft.scope, { role: 'Implementer', path: 'test/red.cjs' });
+      assert.deepEqual(comparison.acknowledgements, ['parent']);
+      assert.deepEqual(draft.references.map(item => item.source), ['alpha', 'beta']);
+      assert.notEqual(draft.references[0].fingerprint, draft.references[1].fingerprint);
+      assert.match(draft.examples[0].example, /declared at line 4\b/);
+      assert.match(draft.examples[1].example, /declared at line 6\b/);
+    } else assert.equal(failed.learningSuggestion, undefined);
+    const before = cache();
+    assert.equal(run('resume').learningSuggestion, undefined);
+    assert.deepEqual(cache(), before);
+  }
+  const before = cache();
+  put('test/red.cjs', "require('node:test')('PRIVATE common', () => {});\n");
+  const green = command(['factory', 'verify', 'beta', '--reviewed']);
+  assert.equal(green.phase, 'verified');
+  assert.deepEqual(cache(), before);
 });
 
 test('relative intake and default start use the consumer context', t => {

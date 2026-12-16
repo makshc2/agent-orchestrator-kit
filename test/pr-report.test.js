@@ -1,13 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { scopeIds } from '../bin/hooks/adapters/shared.js';
+import { bindSession } from '../bin/hooks/binding.js';
 import { readVerifierConfig } from '../bin/hooks/workflow/evidence.js';
+import { PROOF_MARKER } from '../bin/hooks/workflow/learning-proof.js';
 import { fingerprint } from '../bin/hooks/workflow/fingerprint.js';
 import { changeStore } from '../bin/hooks/workflow/stores.js';
 import {
@@ -450,6 +453,41 @@ test('hooks report CLI: both formats, deterministic, redacted, no writes or test
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('private failure proof preserves the bytes and fingerprint of both public reports', async t => {
+  const { dir, ids } = makeProject({ command: 'node --test --test-reporter=tap probe.cjs' });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'probe.cjs'), "require('node:test')('PRIVATE TITLE', () => require('node:assert').fail('PRIVATE LOG'));\n");
+  async function snapshot(privatePipe) {
+    const session = privatePipe ? 'private-session' : 'ordinary-session';
+    await bindSession({ projectDir: dir, ids, change: CHANGE, role: 'implementer', task: '1.2', session });
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    delete env[PROOF_MARKER];
+    if (privatePipe) env[PROOF_MARKER] = createHash('sha256').update(session).digest('hex');
+    const verification = spawnSync(process.execPath, [CLI, 'hooks', 'verify', '--change', CHANGE, '--session', session], {
+      cwd: dir, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe', 'pipe'], timeout: 30000,
+    });
+    assert.equal(verification.status, 0, verification.stderr);
+    if (privatePipe) assert.equal(JSON.parse(verification.output[3]).cases.length, 1);
+    else assert.equal(verification.output[3], '');
+    const report = (...args) => execFileSync(process.execPath, [CLI, ...args], { cwd: dir, encoding: 'utf8', timeout: 30000 });
+    const hooks = ['hooks', 'report', '--change', CHANGE];
+    const factory = ['factory', 'report', CHANGE];
+    const json = report(...hooks, '--json');
+    const parsed = JSON.parse(json);
+    assert.equal(parsed.checks[0].status, 'FAIL');
+    assert.equal(report(...factory, '--json'), json);
+    const markdown = report(...hooks);
+    const summary = report(...factory);
+    for (const output of [markdown, summary, json]) {
+      assert.ok(output.includes(parsed.reportFingerprint));
+      assert.doesNotMatch(output, /PRIVATE|sessionDigest|cases|probe\.cjs/);
+    }
+    return { json, markdown, summary };
+  }
+  assert.deepEqual(await snapshot(false), await snapshot(true));
 });
 
 test('the report module stays out of gates, completion, jobs and the network', () => {

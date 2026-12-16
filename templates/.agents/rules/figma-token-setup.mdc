@@ -24,7 +24,7 @@ cp .agents/figma.local.env.example .agents/figma.local.env
 npx agent-orchestrator-kit figma-status
 ```
 
-Restart Cursor / Amp after saving. MCP starts via `scripts/figma-mcp-launcher.cjs` (no secret in `.mcp.json`).
+For MCP, restart Codex / Cursor / Amp after saving. MCP starts via `scripts/figma-mcp-launcher.cjs` (no secret in `.mcp.json`). Factory prompt uses REST directly after explicit approval. Use the selected frame links in the task and keep the generated brief and assets for all later roles.
 
 ## Agent rules
 

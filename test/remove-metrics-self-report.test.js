@@ -370,8 +370,10 @@ test('protocol texts carry no Metrics self-report and keep the persist rules', (
     sliceBetween(read('templates/.agents/subagents/session-handoff.md'), '## Persist mode', '## Rules').match(/^\d+\. /gm).length,
     6,
   );
-  assert.doesNotMatch(
-    sliceBetween(read('README.md'), '### Change metrics', '### Skill inventory'),
-    /self-report|spend_source|amp_credits|Fill `## Metrics`/,
-  );
+  for (const guide of ['README.md', 'docs/reference.md']) {
+    assert.doesNotMatch(
+      sliceBetween(read(guide), '### Change metrics', '### Skill inventory'),
+      /self-report|spend_source|amp_credits|Fill `## Metrics`/,
+    );
+  }
 });

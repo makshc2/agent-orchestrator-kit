@@ -4,10 +4,19 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { advisoryBudget, allowance, checkBudget, effectiveLimits, normalizeLimits, raisedTokenLimits, validateCharges } from './factory-task-budget.mjs';
+import {
+  advisoryBudget, allowance, analysisConsent, analysisReport, analysisShare, checkBudget, checkedAgents, effectiveLimits,
+  normalizeLimits, raisedTokenLimits, validateAnalysis, validateCharges,
+} from './factory-task-budget.mjs';
+import { analyze, coordinator } from './factory-analysis.mjs';
 import { workflow } from './factory-workflow.mjs';
+import { checkDesign, designChanged } from './factory.mjs';
 import { executorLabel, openJournal } from './factory-live.mjs';
-import { dispatchProvider, loadProviders } from './factory-providers.mjs';
+import { dispatchProvider, installedProviders, loadProviders, supportsAnalysis } from './factory-providers.mjs';
+import { allocation, codexEstimate, spending } from './factory-usd.mjs';
+import { collectReviewFindings, withLearning, printLearning } from '../bin/factory-learning.js';
+import { codexCostMicros, codexPricingFor } from '../bin/openai-cost-estimate.js';
+import { readCodexModel } from '../bin/session-client.js';
 import { SCRIPT_PREFIX, markRunning, operatorFor, readHold, validName } from './factory-status.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -19,13 +28,14 @@ const meters = ['tokens', 'costMicros'];
 
 function note(action) {
   try {
-    action();
+    return action();
   } catch {
     return;
   }
 }
 
 const roles = ['Architect', 'Implementer', 'Reviewer'];
+const missingCodexPrice = new Error('Cannot price the Codex model. Use an active Codex session or set a supported model in your Codex config.toml.');
 
 function fields(value, allowed) {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -48,15 +58,17 @@ function validateBreakdown(run, limits) {
   const r = data.Reviewer.attempts;
   // A reserve can leave no allowance even for the first planning call.
   const beforeLaunch = run.phase === 'budget' && !i && run.planningRepairs === 0
-    && meters.some(k => limits[k] !== undefined && limits.reviewerReserve?.[k] === limits[k]);
+    && (run.analysis ? !data.Architect.attempts && !analysisShare(allowance(limits, run, 'Architect'), limits)
+      : meters.some(k => limits[k] !== undefined && limits.reviewerReserve?.[k] === limits[k]));
+  const initial = run.analysis && data.Architect.attempts > 1 ? 2 : 1;
   if (meters.some(k => total[k] !== run.usage[k])
-      || data.Architect.attempts !== (beforeLaunch ? 0 : run.planningRepairs + 1)
+      || data.Architect.attempts !== (beforeLaunch ? 0 : run.planningRepairs + initial)
       || r > i || i - r > 1 || i < run.repairs || i - run.repairs > 1
       || (['review', 'planning', 'planning-blocked'].includes(run.phase) && i !== 0)
       || (run.phase === 'verify' && (!r || r !== i))) throw Error('Invalid checkpoint');
 }
 
-function loadRun(run, { binding, limits, snapshot, budget }) {
+function loadRun(run, { binding, limits, snapshot, budget, codexPricing, intake }) {
   const phases = ['uncertain', 'planning', 'review', 'Implementer', 'Reviewer', 'budget', 'blocked', 'planning-blocked', 'verify'];
   if (!phases.includes(run?.phase) || !count(run.repairs) || run.repairs > limits.repairs
       || (run.planningRepairs !== undefined && (!count(run.planningRepairs) || run.planningRepairs > 2))
@@ -64,9 +76,10 @@ function loadRun(run, { binding, limits, snapshot, budget }) {
       || meters.some(key => run.usage[key] !== null && !count(run.usage[key]))) {
     throw Error('Invalid checkpoint');
   }
+  validateAnalysis(run, intake);
   if (run.byRole !== undefined) validateBreakdown(run, limits);
   else if (limits.roles || limits.reviewerReserve) throw Error('Invalid legacy checkpoint');
-  if (run.binding !== binding) throw Error('Binding changed');
+  if (run.binding !== binding || !isDeepStrictEqual(run.codexPricing, codexPricing)) throw Error('Binding changed');
   if (run.budgetResume !== undefined && (!snapshot || run.phase !== 'budget'
       || !['review', 'Implementer', 'Reviewer', 'verify'].includes(run.budgetResume))) throw Error('Invalid budget stop');
   if (['Implementer', 'Reviewer', 'verify'].includes(run.budgetResume)
@@ -110,7 +123,14 @@ function dispatch(cwd, adapter, request, timeout) {
 }
 
 function result(phase, run, next) {
-  return { phase, usage: run?.usage ?? null, byRole: run?.byRole ?? null, next };
+  const limits = run?.taskBudget?.effectiveLimits;
+  const unreported = phase === 'uncertain' && limits?.initialCostMicros
+    && run.taskBudget.charges.length < roles.reduce((sum, role) => sum + run.byRole[role].attempts, 0);
+  const estimate = codexEstimate(run);
+  const usd = limits?.initialCostMicros && spending(limits, unreported ? null : run.usage.costMicros, estimate);
+  return { phase, usage: run?.usage ?? null, byRole: run?.byRole ?? null, next,
+    ...(run?.analysis && { analysis: analysisReport(run) }),
+    ...(usd && { usd }), ...(estimate && { codexEstimate: estimate }) };
 }
 
 function account(usage, reply, overflow) {
@@ -185,12 +205,70 @@ function handoff(run, name, tier, prefix = SCRIPT_PREFIX) {
     blocked: 'Inspect reviewer identity or exhausted repair allowance',
     budget: 'Inspect usage limits before further work',
   };
-  return result(run.phase, run, next[run.phase]);
+  const stoppedBatch = run.analysis && run.byRole.Architect.attempts === 1 && run.phase === 'planning-blocked';
+  return result(run.phase, run, stoppedBatch ? 'Inspect incomplete analysis. A new launch requires fresh consent.' : next[run.phase]);
+}
+
+function recordCall(run, role, reply, slot = null) {
+  const { calls, executors } = run.taskBudget;
+  if (!calls) return;
+  const executor = executors[role];
+  const cli = ['claude', 'cursor', 'grok-cursor'].includes(executor);
+  const fingerprint = cli ? reply?.fingerprint : reply?.agent && hash(reply.agent.trim());
+  const kind = !reply ? 'unknown' : fingerprint ? 'linked' : 'unlinked';
+  let { freshInput = null, output = null, cacheRead = null, cacheWrite = null } = cli && reply || {};
+  if (executor === 'codex' && reply && count(reply.outputTokens) && count(reply.inputTokens)
+      && reply.inputTokens + reply.outputTokens === reply.tokens) {
+    output = reply.outputTokens;
+    if (count(reply.cacheReadTokens) && reply.cacheReadTokens <= reply.inputTokens) {
+      cacheRead = reply.cacheReadTokens;
+      freshInput = reply.inputTokens - cacheRead;
+    }
+  }
+  const costMicros = reply?.costMicros ?? null;
+  const estimated = run.codexPricing?.roles.includes(role) || (cli && reply?.costSource === 'estimated');
+  calls.push({ role, attempt: run.byRole[role].attempts, slot, executor, kind, fingerprint: fingerprint ?? null,
+    freshInput, output, cacheRead, cacheWrite, tokens: reply?.tokens ?? null, costMicros,
+    costSource: costMicros === null ? null : estimated ? 'estimated' : 'reported' });
+}
+
+function collectAnalysis(replies, share, pricing, journal, events) {
+  const sessions = new Set();
+  const proposals = [];
+  const overflow = new Set();
+  let usage = { tokens: 0, costMicros: 0 };
+  const items = replies.map((reply, index) => {
+    if (reply) {
+      if (pricing) reply.costMicros = codexCostMicros(reply, pricing);
+      note(() => journal?.callClosed({
+        total: reply.tokens, in: reply.inputTokens, out: reply.outputTokens, cached: reply.cacheReadTokens,
+      }, events[index]));
+    } else note(() => journal?.callUnknown(events[index]));
+    const tokens = reply?.tokens ?? null;
+    const costMicros = reply?.costMicros ?? null;
+    const item = { slot: index + 1, tokens, costMicros, outcome: 'unknown' };
+    usage = account(usage, item, overflow);
+    if (reply) {
+      const id = reply.fingerprint ?? (text(reply.agent, 128) && hash(reply.agent.trim()));
+      if (!id || sessions.has(id) || reply.usageOnly || !text(reply.summary, 4096)) {
+        item.outcome = 'invalid';
+      } else {
+        sessions.add(id);
+        proposals.push(reply.summary);
+        item.outcome = 'ok';
+      }
+      if (meters.some(k => share[k] !== undefined && (item[k] === null || item[k] > share[k]))) item.outcome = 'budget';
+    }
+    return item;
+  });
+  const over = overflow.size || items.some(item => item.outcome === 'budget'
+    || meters.some(k => share[k] !== undefined && usage[k] === null));
+  return { items, usage, over, sessions, proposals };
 }
 
 function conduct(argv, {
   cwd = root, timeout = 300000, start = workflow, checkPlan = checkTier1, commandPrefix = SCRIPT_PREFIX, journal = null,
-  providers = false, raiseTokens, now = () => performance.now(),
+  providers = false, raiseTokens, confirmedPricing, confirmedAnalysis, now = () => performance.now(), learning,
 } = {}) {
   const [command, name, adapter, config] = argv;
   if (argv.length !== 4 || command !== 'run' || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name)
@@ -203,6 +281,8 @@ function conduct(argv, {
   const checkpoint = () => existsSync(file) ? readFileSync(file, 'utf8') : undefined;
   let previous = checkpoint();
   const saved = previous === undefined ? undefined : JSON.parse(previous);
+  // Keep the approved model through repairs, role changes and a resume in a different thread.
+  let selection = saved?.codexPricing ?? confirmedPricing;
   // Bind the report format so stripping a new breakdown cannot imitate a legacy run.
   const legacy = saved !== undefined && saved?.byRole === undefined;
   function inspect() {
@@ -211,6 +291,8 @@ function conduct(argv, {
     if (!['Standard', 'Strict'].includes(tier) || !text(identity, 65536)) throw Error('Invalid intake');
     const snapshot = checkBudget(intake);
     const originalLimits = normalizeLimits(read(config));
+    if (intake.prompt && !providers) throw Error('Prompt limits changed');
+    const decision = analysisConsent(intake, originalLimits);
     const map = providers ? loadProviders(adapter) : null;
     const source = map ? ['providers-v1', map.binding] : [adapter, hash(readFileSync(adapter))];
     let budget;
@@ -220,9 +302,30 @@ function conduct(argv, {
       budget = { snapshotHash: snapshot.hash, executors, originalLimits, effectiveLimits: effectiveLimits(originalLimits, snapshot) };
     }
     const parts = [name, identity, tier, ...source, budget ?? originalLimits];
+    if (intake.design) {
+      checkDesign(join(cwd, 'openspec/changes', name), intake.design);
+      parts.push('design-v1', intake.design.digest);
+    }
+    if (!saved && !isDeepStrictEqual(decision, confirmedAnalysis)) throw Error('Analysis approval changed');
+    if (decision) {
+      if (!supportsAnalysis(map.routes.Architect)) throw Error('Read-only analysis unavailable');
+      const binary = installedProviders()[map.routes.Architect.provider];
+      if (!binary) throw Error('Analysis provider missing');
+      parts.push('analysis-v1', decision.offerDigest, hash(readFileSync(coordinator)), binary);
+    }
+    const priced = roles.filter(role => (originalLimits.costMicros || originalLimits.roles?.[role]?.costMicros)
+      && (map ? map.routes[role].provider === 'codex' : adapter === join(root, 'scripts/factory-codex-adapter.mjs')));
+    let codexPricing;
+    if (priced.length) {
+      selection ??= readCodexModel();
+      const pricing = codexPricingFor(selection);
+      if (!pricing) throw missingCodexPrice;
+      codexPricing = { ...pricing, roles: priced };
+      parts.push(codexPricing);
+    }
     if (!legacy) parts.push('byRole');
     return {
-      intake, snapshot, map, budget,
+      intake, snapshot, map, budget, codexPricing, decision,
       limits: budget?.effectiveLimits ?? originalLimits, binding: hash(JSON.stringify(parts)),
     };
   }
@@ -234,8 +337,10 @@ function conduct(argv, {
   if (!state && phase !== 'proposal') throw Error('Expected proposal intake');
   const limits = state?.taskBudget?.effectiveLimits ?? context.limits;
   const run = state ?? {
+    ...(context.decision && { analysis: { offerDigest: context.decision.offerDigest, slots: [1, 2, 3] } }),
+    ...(context.codexPricing && { codexPricing: context.codexPricing }),
     ...(providers && { providers: true }),
-    ...(budget && { taskBudget: { ...budget, charges: [] }, timeMs: 0 }),
+    ...(budget && { taskBudget: { ...budget, charges: [], ...(snapshot.version === 3 && { calls: [] }) }, timeMs: 0 }),
     byRole: Object.fromEntries(roles.map(role => [role, { attempts: 0, tokens: 0, costMicros: 0 }])),
     binding, phase: 'Architect', usage: { tokens: 0, costMicros: 0 }, previous: null, repairs: 0, planningRepairs: 0,
   };
@@ -244,6 +349,7 @@ function conduct(argv, {
   function save() {
     // A gate or adapter may have changed the checkpoint since we validated it.
     if (budget && checkpoint() !== previous) throw Error('Checkpoint changed');
+    if (snapshot?.version === 3) validateCharges(run, snapshot);
     const temp = file + '.' + randomUUID();
     const body = JSON.stringify(run) + '\n';
     writeFileSync(temp, body, { mode: 0o600, flag: 'wx' });
@@ -260,7 +366,7 @@ function conduct(argv, {
   }
 
   if (raiseTokens !== undefined) {
-    const legacyPlan = phase === 'proposal' && run.byRole?.Architect.attempts > 0 && !run.byRole.Implementer.attempts;
+    const legacyPlan = !run.analysis && phase === 'proposal' && run.byRole?.Architect.attempts > 0 && !run.byRole.Implementer.attempts;
     const next = run.budgetResume ?? (legacyPlan ? 'review' : null);
     if (!snapshot || run.phase !== 'budget' || !next || readHold(cwd, name)) {
       throw Error('Token increase requires a recoverable budget stop');
@@ -287,11 +393,61 @@ function conduct(argv, {
   }
 
   note(() => journal?.start(limits, providers ? 'adapter' : executorLabel(adapter)));
+  let synthesis;
+  if (run.analysis && !state) {
+    const route = map.routes.Architect;
+    const share = analysisShare(allowance(limits, run, 'Architect'), limits);
+    if (!share) {
+      run.phase = 'budget';
+      run.previous = 'Insufficient analysis allowance';
+      save();
+      return handoff(run, name, tier, commandPrefix);
+    }
+    if (readHold(cwd, name)) return result('held', run, 'Analysis was not launched');
+    if (inspect().binding !== binding) throw Error('Binding changed');
+    run.phase = 'uncertain';
+    run.reserved = 'Architect';
+    run.byRole.Architect.attempts++;
+    save();
+    const events = run.analysis.slots.map(() => note(() => journal?.callOpen('Architect', 'uncertain', route.provider)));
+    const pricing = route.provider === 'codex' && context.codexPricing;
+    const started = now();
+    const replies = analyze(route, {
+      kind: 'analysis', name, identity, tier, changeDir: join(cwd, 'openspec/changes', name), remaining: share,
+      ...(pricing && { codexModel: pricing.model }),
+    }, { cwd, timeout });
+    const elapsed = now() - started;
+    if (elapsed < 0 || !count(Math.ceil(elapsed))) throw Error('Invalid dispatch time');
+    const { items, usage, over, sessions, proposals } = collectAnalysis(replies, share, pricing, journal, events);
+    replies.forEach((reply, i) => recordCall(run, 'Architect', reply, i + 1));
+    run.timeMs = Math.ceil(elapsed);
+    run.taskBudget.charges.push({ role: 'Architect', ...usage, timeMs: run.timeMs, items });
+    run.usage = usage;
+    Object.assign(run.byRole.Architect, usage);
+    // Keep the reservation durable until the next one replaces it. Proposals
+    // only exist in this invocation, so a crash here cannot resume synthesis.
+    save();
+    const exhausted = over || run.timeMs >= timeLimit || !allowance(limits, run, 'Architect');
+    if (exhausted || proposals.length !== 3 || readHold(cwd, name)) {
+      run.phase = exhausted ? 'budget' : 'planning-blocked';
+      run.previous = 'Analysis stopped before synthesis';
+      delete run.reserved;
+      save();
+      return handoff(run, name, tier, commandPrefix);
+    }
+    synthesis = { proposals, sessions };
+    run.phase = 'Architect';
+  }
   let feedback;
   while (['Architect', 'planning', 'review', 'Implementer', 'Reviewer'].includes(run.phase)) {
     if (readHold(cwd, name)) {
       // A pending plan repair becomes a checkpoint that can continue, not an uncertain reservation.
-      if (feedback) {
+      if (synthesis) {
+        run.phase = 'planning-blocked';
+        run.previous = 'Analysis interrupted before synthesis';
+        delete run.reserved;
+        save();
+      } else if (feedback) {
         run.phase = 'planning';
         save();
       }
@@ -322,10 +478,20 @@ function conduct(argv, {
       try {
         run.plan = approvedStart();
       } catch {
+        learning.invalidStart = true;
         return result('blocked', run, 'Check reviewed workflow start');
       }
     }
-    if (inspect().binding !== binding) throw Error('Binding changed');
+    try {
+      if (inspect().binding !== binding) throw Error('Binding changed');
+    } catch (error) {
+      if (!synthesis) throw error;
+      run.phase = 'planning-blocked';
+      run.previous = 'Analysis binding changed before synthesis';
+      delete run.reserved;
+      save();
+      return handoff(run, name, tier, commandPrefix);
+    }
     // Only a durable, validated reply can clear this reservation.
     if (feedback) run.planningRepairs++;
     run.phase = 'uncertain';
@@ -340,18 +506,34 @@ function conduct(argv, {
       const request = {
         name, identity, tier, role, changeDir: join(cwd, 'openspec/changes', name),
         previous: feedback ?? run.previous, remaining,
+        ...(synthesis && { proposals: synthesis.proposals }),
+        ...(context.codexPricing?.roles.includes(role) && { codexModel: context.codexPricing.model }),
       };
+      // The provider sees the current allocation. Only the confirmed ceiling is a hard stop.
+      if (limits.initialCostMicros) {
+        const spent = run.usage.costMicros;
+        request.remaining = { ...remaining, costMicros: Math.min(remaining.costMicros, allocation(limits, spent) - spent) };
+      }
       const started = budget && now();
-      const reply = providers ? dispatchProvider(route, request, { cwd, timeout }) : dispatch(cwd, adapter, request, timeout);
+      const reviewEvidence = {};
+      const reply = providers ? dispatchProvider(route, request, { cwd, timeout, reviewEvidence }) : dispatch(cwd, adapter, request, timeout);
+      if (request.codexModel && reply.costMicros === null) {
+        reply.costMicros = codexCostMicros(reply, context.codexPricing);
+      }
+      if (budget) recordCall(run, role, reply);
+      if (providers && !reply.usageOnly) reply.agent = reply.fingerprint ?? hash(reply.agent.trim());
+      const reused = synthesis && synthesis.sessions.has(reply.agent);
+      if (synthesis) reply.summary = 'Consolidated planning completed';
       if (budget) {
         const elapsed = now() - started;
         const timeMs = Math.ceil(elapsed);
         if (elapsed < 0 || !count(timeMs)) throw Error('Invalid dispatch time');
         const total = run.timeMs + timeMs;
         run.timeMs = count(total) ? total : null;
-        run.taskBudget.charges.push({ role, tokens: reply.tokens, costMicros: reply.costMicros, timeMs });
+        run.taskBudget.charges.push({ role, tokens: reply.tokens, costMicros: reply.costMicros, timeMs,
+          ...(synthesis && { outcome: reused ? 'invalid' : 'ok' }) });
       }
-      if (providers && !reply.usageOnly) reply.agent = hash(reply.agent.trim());
+      synthesis = undefined;
       const overflow = new Set();
       run.usage = account(run.usage, reply, overflow);
       if (row) Object.assign(row, account(row, reply, overflow));
@@ -360,11 +542,13 @@ function conduct(argv, {
         total: reply.tokens, in: reply.inputTokens ?? null, out: reply.outputTokens ?? null, cached: reply.cacheReadTokens,
       }));
       recorded = true;
-      if (role === 'Architect') feedback = planningFeedback(checkPlan, cwd, name, journal);
+      if (role === 'Architect') feedback = reused ? null : planningFeedback(checkPlan, cwd, name, journal);
+      const changesRequested = role === 'Reviewer' && reply.verdict === 'REQUEST CHANGES';
       const tokenStop = remaining.tokens !== undefined && (reply.tokens === null || reply.tokens > remaining.tokens);
-      const otherStop = (budget && (run.timeMs === null || run.timeMs > timeLimit))
-          || (budget && role === 'Reviewer' && reply.verdict === 'REQUEST CHANGES' && !remaining.repairs)
+      const timeOrCostStop = (budget && (run.timeMs === null || run.timeMs > timeLimit))
+          || (limits.initialCostMicros && role === 'Architect' && run.usage.costMicros === limits.costMicros)
           || (remaining.costMicros !== undefined && (reply.costMicros === null || reply.costMicros > remaining.costMicros));
+      const otherStop = timeOrCostStop || (budget && changesRequested && !remaining.repairs);
       if (tokenStop || otherStop) {
         const usable = !reply.usageOnly && !overflow.size && (role !== 'Reviewer' || ['APPROVE', 'REQUEST CHANGES'].includes(reply.verdict));
         const resume = budget && usable && tokenStop && !otherStop && count(run.usage.tokens)
@@ -393,6 +577,12 @@ function conduct(argv, {
       }
       delete run.reserved;
       save();
+      // A final independent finding still counts when only the repair allowance ran out.
+      if (changesRequested && !reply.usageOnly && !reviewEvidence.usageOnly && !overflow.size && !tokenStop && !timeOrCostStop
+          && text(reply.summary, 4096) && text(reply.agent, 128) && text(run.implementer, 128)
+          && reply.agent.trim() !== run.implementer.trim()) {
+        if (!note(() => collectReviewFindings(cwd, name, reply.summary))) learning.recordingFailed = true;
+      }
     } catch (error) {
       if (!recorded) note(() => journal?.callUnknown());
       const saved = loadRun(read(file), context);
@@ -411,7 +601,19 @@ export function runAgents(argv, options = {}) {
   const cwd = options.cwd ?? root;
   const prefix = options.commandPrefix ?? SCRIPT_PREFIX;
   const name = argv[1];
-  const known = validName(name) && existsSync(join(cwd, '.agents/factory/workflows', name + '.json'));
+  const intakeFile = validName(name) && join(cwd, '.agents/factory/workflows', name + '.json');
+  const known = intakeFile && existsSync(intakeFile);
+  const invalid = 'Check provider map, adapter, intake, limits and checkpoint before continuing';
+  if (known) {
+    try {
+      const intake = read(intakeFile);
+      checkBudget(intake);
+      checkedAgents(cwd, name, intake);
+    } catch (error) {
+      if (!options.providers) throw error;
+      return blockedRun(cwd, name, prefix, invalid);
+    }
+  }
   let end = () => {};
   try {
     if (known) end = markRunning(cwd, name, 'run', prefix);
@@ -421,18 +623,22 @@ export function runAgents(argv, options = {}) {
     return blockedRun(cwd, name, prefix, error.message);
   }
   const journal = openJournal(cwd, name, end.id ?? randomUUID());
+  const learning = { invalidStart: false, recordingFailed: false };
   let output;
   try {
-    output = conduct(argv, { ...options, journal });
+    output = conduct(argv, { ...options, journal, learning });
   } catch (error) {
-    if (!options.providers) throw error;
-    output = result('blocked', null, 'Check provider map, adapter, intake, limits and checkpoint before continuing');
+    learning.invalidStart = true;
+    if (error === missingCodexPrice || error === designChanged) output = result('blocked', null, error.message);
+    else if (options.providers) output = result('blocked', null, invalid);
+    else throw error;
   } finally {
     if (output) note(() => journal.finish(output.phase));
     end();
   }
   const agentsNext = output.phase === 'blocked' ? output.next : undefined;
-  return { ...output, operator: operatorFor(cwd, name, { prefix, agentsNext, providers: options.providers }) };
+  const response = { ...output, operator: operatorFor(cwd, name, { prefix, agentsNext, providers: options.providers }) };
+  return known && !learning.invalidStart ? withLearning(cwd, response, learning.recordingFailed) : response;
 }
 
 // A refused run still tells the operator what is running and what to do.
@@ -454,6 +660,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     output = refusedRun(root, process.argv[3]);
   }
   console.log(JSON.stringify(output));
+  printLearning(output);
   console.error(output.operator.line);
   if (!['review', 'verify'].includes(output.phase)) process.exitCode = 1;
 }

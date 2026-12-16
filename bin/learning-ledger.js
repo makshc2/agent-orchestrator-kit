@@ -147,19 +147,19 @@ function withLock(fs, dir, work) {
   }
 }
 
-function append(fs, dir, event) {
+function append(fs, dir, event, encoded) {
   const name = `${String(event.seq).padStart(6, '0')}.json`;
   const target = join(dir, name);
   if (stat(fs, target)) fail('learning ledger history is discontinuous');
   const temp = join(dir, `.tmp-${name}-${process.pid}`);
   const fd = fs.openSync(temp, 'wx', 0o600);
   try {
-    fs.writeSync(fd, JSON.stringify(event, null, 2) + '\n');
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  try {
+    try {
+      fs.writeFileSync(fd, encoded);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
     fs.renameSync(temp, target);
   } catch {
     try { fs.unlinkSync(temp); } catch { /* best effort */ }
@@ -194,7 +194,9 @@ export function protectedState(project, opts) {
 }
 
 // { ok, event } or { ok: false, error }. Approve/reject recompute drafts from projectRoot inputs under the lock.
-export function decide(action, digest, reason, acks = [], { project, projectRoot, roles, now = () => new Date(), ...ledger } = {}) {
+export function decide(action, digest, reason, acks = [], {
+  project, projectRoot, roles, evidence, evidenceDigest, now = () => new Date(), ...ledger
+} = {}) {
   return guard(() => {
     const o = options(ledger);
     if (!ACTIONS.includes(action)) fail('learning action must be approve, reject or disable');
@@ -206,13 +208,17 @@ export function decide(action, digest, reason, acks = [], { project, projectRoot
       const state = readHistory(o.fs, dir);
       let draft;
       if (action === 'disable') {
+        if (evidence !== undefined || evidenceDigest !== undefined) fail('disable takes no evidence');
         draft = state.active.find((item) => item.digest === digest);
         if (!draft) fail('learning digest is not active advice');
         if (acks.length) fail('learning acknowledgements are not required for this decision');
       } else {
         if (state.decided.includes(digest)) fail('learning digest was already decided');
-        const inputs = loadLearningInputs(projectRoot, roles);
+        const inputs = loadLearningInputs(projectRoot, roles, { project, evidence });
         if (inputs.error) fail(inputs.error);
+        if ((inputs.requiresEvidenceDigest || evidenceDigest !== undefined) && inputs.evidenceDigest !== evidenceDigest) {
+          fail('learning evidence digest is missing or changed. Repeat the protected scan.');
+        }
         const match = scanLearning(inputs.incidents, inputs.knowledge, { active: state.active, decided: state.decided })
           .find((item) => item.draft.digest === digest);
         if (!match) fail('learning digest does not match a current pending draft');
@@ -224,11 +230,6 @@ export function decide(action, digest, reason, acks = [], { project, projectRoot
         if (acks.some((id) => !required.includes(id))) fail('learning acknowledgements include ids that are not required');
         if (required.some((id) => !acks.includes(id))) fail('learning approval requires acknowledgement of overlapping registry entries');
       }
-      if (action === 'disable') retire(project, digest, o);
-      if (action === 'approve') {
-        const predecessor = state.active.find((item) => item.key === draft.key);
-        if (predecessor) retire(project, predecessor.digest, o);
-      }
       const event = {
         seq: state.history.length + 1,
         action,
@@ -239,7 +240,16 @@ export function decide(action, digest, reason, acks = [], { project, projectRoot
         rationale: reason.trim(),
         acknowledgements: [...acks].sort(),
       };
-      append(o.fs, dir, event);
+      // Refuse an unreadable event before retiring a live binding.
+      const encoded = Buffer.from(JSON.stringify(event, null, 2) + '\n');
+      if (encoded.length > EVENT_LIMIT) fail('learning event exceeds 256 KiB');
+      if (!validEvent(event, event.seq) || event.seq > 999999) fail('invalid learning event');
+      if (action === 'disable') retire(project, digest, o);
+      if (action === 'approve') {
+        const predecessor = state.active.find((item) => item.key === draft.key);
+        if (predecessor) retire(project, predecessor.digest, o);
+      }
+      append(o.fs, dir, event, encoded);
       return { event };
     });
   });

@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { withMetricsLock } from '../bin/codex-progress.js';
 import { estimateOpenAiCostUsd } from '../bin/openai-cost-estimate.js';
+import { codexEstimate, spending } from '../scripts/factory-usd.mjs';
 import { promisify } from 'node:util';
 import { execFile, spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -15,6 +16,21 @@ const model = 'gpt-5.4';
 const source = 'synthetic-rollout';
 const at = minute => new Date(Date.UTC(2026, 11, 1, 0, minute)).toISOString();
 const roles = { 'change-a': 'Spec Reviewer', 'change-b': 'Implementer' };
+
+test('A charged Codex batch stays priced across an interruption before synthesis', () => {
+  const run = {
+    phase: 'uncertain', reserved: 'Architect', analysis: { slots: [1, 2, 3] },
+    codexPricing: { model: 'gpt-6.3-astra', source: 'session', roles: ['Architect'] },
+    byRole: { Architect: { attempts: 1, costMicros: 60000 }, Implementer: { attempts: 0 }, Reviewer: { attempts: 0 } },
+    taskBudget: { charges: [{ role: 'Architect', costMicros: 60000 }] },
+  };
+  const limits = { initialCostMicros: 100000, costMicros: 500000 };
+  const usd = spending(limits, 60000, codexEstimate(run));
+  assert.equal(usd.codexEstimatedUsd, 0.06);
+  assert.equal(usd.spentUsd, 0.06);
+  run.byRole.Architect.attempts++;
+  assert.equal(codexEstimate(run).estimatedMicros, null);
+});
 
 // Freeze only the subprocess clock. Ten minutes between windows keeps the
 // regular persists clear of the two-minute grace period for late events.

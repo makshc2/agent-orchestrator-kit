@@ -2,6 +2,10 @@
 
 > Powered by [agent-orchestrator-kit](https://github.com/makshc2/agent-orchestrator-kit) v{{KIT_VERSION}} — **mvp profile**
 
+For new plain-language implementation tasks, follow `.agents/commands/factory-prompt.md` in chat. Skip questions, continuations, explicit commands and delegated roles.
+
+In ongoing or restored Standard/Strict chats, only the parent follows `.agents/commands/factory-prompt.md#ongoing-corrections` for direct user corrections (`npx agent-orchestrator-kit learning record-correction`) and returned suggestions. Skip Quick and delegated roles. Never restart intake or infer approval.
+
 Lightweight AI pipeline for **demos, spikes, and hypothesis testing**. Full spec review is optional.
 
 ## Pipeline

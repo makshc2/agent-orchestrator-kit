@@ -4,6 +4,10 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { budgetCheck, createBudget } from '../scripts/factory-task-budget.mjs';
+import { statusReport } from '../scripts/factory-status.mjs';
 import { runAgents } from '../scripts/factory-agents.mjs';
 import { readLive } from '../scripts/factory-live.mjs';
 
@@ -30,6 +34,7 @@ function fixture(t, { map = routes, limits = {}, replies = {} } = {}) {
   for (const dir of [bin, change, join(state, 'workflows')]) mkdirSync(dir, { recursive: true });
   writeFileSync(join(change, 'tasks.md'), 'PRIVATE tasks');
   writeFileSync(log, '');
+  writeFileSync(join(cwd, 'config.toml'), 'model = "gpt-6.2-sol"\n');
   put(intake, { identity: 'ticket:PRIVATE', tier: 'Standard', phase: 'proposal' });
   put(providers, map);
   put(config, { repairs: 1, tokens: 30, reviewerReserve: { tokens: 10 }, ...limits });
@@ -83,19 +88,23 @@ function fixture(t, { map = routes, limits = {}, replies = {} } = {}) {
   }
   function run(options = {}) {
     const path = process.env.PATH;
+    const home = process.env.CODEX_HOME;
     try {
       process.env.PATH = bin;
+      process.env.CODEX_HOME = cwd;
       const output = runAgents(['run', 'demo', providers, config], { providers: true, cwd, start, checkPlan, ...options });
       assert.doesNotMatch(JSON.stringify([output, journal()]), /PRIVATE|SESSION-|grok-4|direct\.mjs|Act as the factory/);
       return output;
     } finally {
       process.env.PATH = path;
+      if (home === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = home;
     }
   }
   function approve() {
     writeFileSync(join(change, 'review.md'), 'Verdict: APPROVE\n');
   }
-  return { run, calls, journal, checkpoint, start, approve, providers, adapter, install, bin, checks: () => checks };
+  return { cwd, intake, state, change, run, calls, journal, checkpoint, start, approve, providers, adapter, install, bin, checks: () => checks };
 }
 
 test('Claude planning waits for independent approval, then Cursor and Grok share OpenSpec and respect the reserve', t => {
@@ -140,6 +149,17 @@ test('invalid Reviewer configuration blocks before any role reserves a call', t 
   assert.match(output.next, /map.*checkpoint/);
   assert.equal(existsSync(f.checkpoint), false);
   assert.deepEqual(f.calls(), []);
+});
+
+test('an unpriced Codex role blocks a manual USD run before any provider can be charged', t => {
+  const f = fixture(t, { map: { ...routes, Reviewer: { provider: 'codex' } }, limits: { costMicros: 10000 } });
+  f.install('codex');
+  writeFileSync(join(f.bin, '../config.toml'), 'model = "gpt-5-unknown"\n');
+  const result = f.run();
+  assert.equal(result.phase, 'blocked');
+  assert.match(result.next, /Codex.*config\.toml/);
+  assert.deepEqual(f.calls(), []);
+  assert.ok(!existsSync(f.checkpoint));
 });
 
 for (const change of ['model', 'adapter']) {
@@ -333,5 +353,212 @@ for (const [provider, failure, category] of [
     assert.equal(f.run().phase, 'uncertain');
     assert.deepEqual(read(f.checkpoint), saved);
     assert.deepEqual(f.calls().map(call => call.cli), failure === 'missing' ? [] : [provider]);
+  });
+}
+
+const roles = ['Architect', 'Implementer', 'Reviewer'];
+const entry = fileURLToPath(new URL('../bin/agent-orchestrator.js', import.meta.url));
+
+function sealedRoute(t, providers, options = {}) {
+  const executors = Object.fromEntries(roles.map((role, i) => [role, providers[i]]));
+  const map = Object.fromEntries(roles.map(role => [role, { provider: executors[role] }]));
+  const f = fixture(t, { map, ...options });
+  f.install('codex');
+  const cap = { tokens: 200, timeMs: 60000, repairs: 1, verify: 2 };
+  const config = { profile: { executors, Standard: cap, Strict: cap }, global: cap };
+  const budget = name => createBudget(f.cwd, name, 'Standard', config, 2);
+  put(f.intake, { ...read(f.intake), budget: 2, attempts: 0, taskBudget: budget('demo') });
+  const cli = (command, ...flags) => {
+    const child = spawnSync(process.execPath, [entry, 'factory', command, 'demo', ...flags], {
+      cwd: f.cwd, encoding: 'utf8', timeout: 15000,
+      env: { HOME: join(f.cwd, 'home'), PATH: f.bin, DO_NOT_TRACK: '1' },
+    });
+    assert.equal(child.status, 0, child.stderr);
+    assert.doesNotMatch(child.stdout + child.stderr, /PRIVATE|SESSION-|fingerprint|freshInput|costSource|grok-4|claude-haiku/);
+    return JSON.parse(child.stdout);
+  };
+  return { ...f, cli, history: () => budget('next').calculation.history };
+}
+
+for (const [provider, patch, phase, kind] of [
+  ['codex', 'corrupt', 'uncertain', 'unlinked'],
+  ['claude', { result: 'bad', costMicros: null }, 'uncertain', 'linked'],
+  ['cursor', { result: 'bad', costMicros: null }, 'budget', 'linked'],
+  ['claude', { result: 'bad', costMicros: -1 }, 'uncertain', null],
+  ['cursor', { result: 'bad', costMicros: -1 }, 'uncertain', null],
+  ['claude', { result: '{"summary":"ok"}', usage: null, costMicros: null }, 'uncertain', null],
+  ['cursor', { result: '{"summary":"ok","verdict":"OK"}', usage: null, costMicros: null }, 'uncertain', null],
+]) {
+  test('v3 malformed review from ' + provider + ' keeps ' + (kind ?? 'no') + ' evidence without replay', t => {
+    const limits = phase === 'budget' ? { costMicros: 30 } : {};
+    const f = sealedRoute(t, ['claude', 'cursor', provider], { limits, replies: { Reviewer: patch } });
+    assert.equal(f.run().phase, 'review');
+    f.approve();
+    const result = f.run();
+    assert.equal(result.phase, phase);
+    const saved = read(f.checkpoint);
+    const { calls, charges } = saved.taskBudget;
+    assert.equal(calls.length, kind ? 3 : 2);
+    assert.equal(charges.length, calls.length);
+    assert.deepEqual(result.usage, kind ? { tokens: 21, costMicros: null } : { tokens: 14, costMicros: 18 });
+    if (kind) {
+      assert.equal(calls[2].kind, kind);
+      assert.equal(calls[2].fingerprint, kind === 'linked'
+        ? createHash('sha256').update('SESSION-Reviewer').digest('hex') : null);
+      assert.equal(calls[2].costSource, null);
+    }
+    assert.equal(f.journal().calls.at(-1).tokens.state, kind ? 'reported' : 'unknown');
+    assert.deepEqual(statusReport(f.cwd, 'demo').agents.usage, result.usage);
+    assert.equal(f.run().phase, phase);
+    assert.equal(f.calls().length, 3);
+    assert.deepEqual(read(f.checkpoint), saved);
+  });
+}
+
+// Exercise the actual collectors and compact ledger writer, independently of
+// the Factory checkpoint. All files, CLI doubles, HOME and clock are local.
+function collectRole(f, provider, role, index) {
+  const home = join(f.cwd, 'home');
+  const codex = join(home, '.codex');
+  const clock = join(home, 'clock.mjs');
+  const at = offset => new Date(Date.UTC(2026, 9, 1, 0, index * 10 + offset)).toISOString();
+  const timestamp = at(1);
+  const session = 'SESSION-' + role;
+  const jsonl = (file, rows) => appendFileSync(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+  mkdirSync(home, { recursive: true });
+  if (provider === 'claude') {
+    const dir = join(home, '.claude/projects', f.cwd.replace(/[/.]/g, '-'));
+    mkdirSync(dir, { recursive: true });
+    jsonl(join(dir, 'probe.jsonl'), [1, 2].map(i => ({
+      type: 'assistant', cwd: f.cwd, timestamp, sessionId: session,
+      message: { id: role + '-' + i, role: 'assistant', model: 'claude-haiku-4-5',
+        usage: { input_tokens: i, cache_read_input_tokens: 1, cache_creation_input_tokens: 0, output_tokens: 1 } },
+    })));
+  } else if (provider === 'cursor') {
+    const dir = join(f.cwd, '.agents/spend');
+    mkdirSync(dir, { recursive: true });
+    jsonl(join(dir, 'cursor-usage.jsonl'), [{ at: timestamp, conversationId: session, id: 'event-' + index,
+      inputTokens: 5, outputTokens: 2, cacheReadTokens: 1, model: 'grok-4.6' }]);
+  } else {
+    mkdirSync(join(codex, 'sessions'), { recursive: true });
+    jsonl(join(codex, 'sessions/rollout-' + index + '.jsonl'), [
+      { timestamp: at(0), type: 'session_meta', payload: { cwd: f.cwd, session_id: 'group-' + index, id: session } },
+      { timestamp, type: 'turn_context', payload: { model: 'gpt-5.4' } },
+      { timestamp, type: 'event_msg', payload: { type: 'token_count',
+        info: { total_token_usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } } } },
+    ]);
+  }
+  writeFileSync(clock, `
+    const Clock = Date;
+    globalThis.Date = class extends Clock {
+      static now() { return Clock.parse(process.env.TEST_END); }
+      constructor(...args) { super(...(args.length ? args : [process.env.TEST_END])); }
+    };
+  `);
+  const child = spawnSync(process.execPath, ['--import', pathToFileURL(clock).href, entry,
+    'handoff', 'demo', '--platform', provider, '--runtime', 'local', '--model', 'probe',
+    '--closed-role', role, '--done', 'Offline test', '--blocked', 'none', '--next-role', 'Implementer',
+    '--next-command', '/opsx:apply demo', '--started-at', at(0)], {
+    cwd: f.cwd, encoding: 'utf8', timeout: 15000,
+    env: { HOME: home, CODEX_HOME: codex, PATH: f.bin, TEST_END: at(2), DO_NOT_TRACK: '1',
+      ...(provider === 'cursor' && { CURSOR_CONVERSATION_ID: session }) },
+  });
+  assert.equal(child.status, 0, child.stderr);
+}
+
+for (const providers of [['claude', 'cursor', 'codex'], ...['claude', 'cursor', 'codex'].map(p => [p, p, p])]) {
+  test('sealed budget reconciles independent CLI sessions for ' + providers.join('/'), t => {
+    const f = sealedRoute(t, providers);
+    assert.equal(f.run().phase, 'review');
+    f.approve();
+    const output = f.run();
+    assert.equal(output.phase, 'verify');
+    const status = statusReport(f.cwd, 'demo');
+    assert.deepEqual(output.byRole, status.agents.byRole);
+    assert.deepEqual(output.usage, status.agents.usage);
+    const publicStatus = f.cli('status', '--json');
+    assert.deepEqual(publicStatus.agents.byRole, output.byRole);
+    assert.deepEqual(publicStatus.agents.usage, output.usage);
+    assert.deepEqual(output.usage, { tokens: 21, costMicros: providers.includes('codex') ? null : 27 });
+    const { calls } = read(f.checkpoint).taskBudget;
+    const visible = JSON.stringify([output, status, publicStatus, f.journal()]);
+    for (const [i, role] of roles.entries()) {
+      assert.deepEqual(output.byRole[role], { attempts: 1, tokens: 7, costMicros: providers[i] === 'codex' ? null : 9 });
+      const hash = createHash('sha256').update('SESSION-' + role).digest('hex');
+      assert.equal(calls[i].fingerprint, hash);
+      assert.equal(visible.includes(hash), false);
+    }
+    assert.doesNotMatch(visible, /SESSION-|PRIVATE|fingerprint|freshInput|costSource/);
+    const w = read(f.intake);
+    put(f.intake, { ...w, phase: 'human-pr', attempts: 1, success: 1 });
+    put(join(f.state, 'demo.json'), { ...w.run, attempts: 1, passed: true, planDrift: false,
+      checks: [{ scope: 'full', status: 'PASS' }] });
+    const check = () => budgetCheck(f.cwd, 'demo');
+    assert.deepEqual(check(), { status: 'missing', tokens: 21, difference: null });
+    assert.equal(f.history().missing, 1);
+    for (const [index, role] of roles.entries()) collectRole(f, providers[index], role, index);
+    const file = join(f.change, 'metrics.json');
+    const ledger = read(file);
+    assert.deepEqual(ledger.sessions.map(s => s.role), ['Architect', 'Implementer', 'Spec Reviewer']);
+    assert.deepEqual(ledger.sessions.map(s => s.totalTokens), [7, 7, 7]);
+    assert.deepEqual(check(), { status: 'confirmed', tokens: 21, difference: 0 });
+    assert.deepEqual(f.cli('budget-check'), check());
+    assert.deepEqual([f.history().accepted, f.history().missing], [1, 0]);
+    assert.deepEqual(read(file), ledger);
+    const rejected = { status: 'unreliable', tokens: null, difference: null };
+    const expanded = structuredClone(ledger);
+    for (const s of expanded.sessions) {
+      s.sources = s.sourceIds.map(id => ({
+        id, platform: s.platform, totalTokens: s.sourceTotals[id],
+        ...(s.platform === 'codex' ? { sessionId: s.sourceSessions[id] } : { fingerprint: s.sourceBindings[id].fingerprint }),
+      }));
+    }
+    put(file, expanded);
+    assert.deepEqual(check(), { status: 'confirmed', tokens: 21, difference: 0 });
+    expanded.sessions[0].sources[0].totalTokens++;
+    put(file, expanded);
+    assert.deepEqual(check(), rejected);
+    for (const edit of [
+      l => { l.pending = {}; },
+      l => { l.sessions[0].role = 'Implementer'; l.sessions[1].role = 'Architect'; },
+      l => { delete l.sessions[0].sourceBindings; delete l.sessions[0].sourceSessions; },
+      l => { l.sessions[0].sourceIds.push(l.sessions[0].sourceIds[0]); },
+      l => { l.sessions[0].endedAt = null; },
+      l => { l.sessions[0].spendSource = 'flag'; },
+      l => { l.spend.totalTokens++; },
+    ]) {
+      const changed = structuredClone(ledger);
+      edit(changed);
+      put(file, changed);
+      assert.deepEqual(check(), rejected);
+    }
+    if (providers[0] === providers[1] && providers[0] !== 'codex') {
+      const changed = structuredClone(ledger);
+      const [a, b] = changed.sessions;
+      for (const binding of Object.values(a.sourceBindings)) binding.fingerprint = calls[1].fingerprint;
+      for (const binding of Object.values(b.sourceBindings)) binding.fingerprint = calls[0].fingerprint;
+      put(file, changed);
+      assert.deepEqual(check(), rejected);
+    }
+    put(file, ledger);
+    const archive = join(f.cwd, 'openspec/changes/archive/2026-10-02-other');
+    mkdirSync(archive, { recursive: true });
+    if (providers[0] !== 'codex') {
+      // Different event IDs still dispute ownership of the same CLI session.
+      const platform = providers[0];
+      const fingerprint = calls[0].fingerprint;
+      const rawKey = platform === 'claude' ? 'sessionId' : 'conversationId';
+      for (const session of [
+        { sourceBindings: { other: { platform, fingerprint } } },
+        { sources: [{ id: 'other', platform, [rawKey]: ' SESSION-Architect ' }] },
+      ]) {
+        put(join(archive, 'metrics.json'), { version: 2, change: 'other', sessions: [session] });
+        assert.deepEqual(check(), rejected);
+      }
+    }
+    put(join(archive, 'metrics.json'), { ...ledger, change: 'other' });
+    assert.deepEqual(check(), rejected);
+    assert.equal(f.history().unreliable, 1);
+    assert.equal(f.history().accepted, 0);
   });
 }

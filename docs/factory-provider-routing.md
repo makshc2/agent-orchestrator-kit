@@ -31,11 +31,23 @@ Use the same files when continuing. The first run writes a plan and stops for in
 
 The direct Grok adapter uses the same protocol as `--adapter`. Read a single JSON request from stdin with `name`, `tier`, `identity`, `role`, `changeDir`, `previous` and `remaining`. Write one JSON object to stdout with a fresh session ID in `agent`, a short `summary`, and nonnegative integer totals or explicit `null` for `tokens` and `costMicros`. Include `verdict` for Reviewer, either `APPROVE` or `REQUEST CHANGES`. Send no logs to stdout. To use one trusted module for every role, keep the existing `--adapter FILE.mjs` command instead of supplying a map.
 
+## Codex token estimates
+
+With a USD limit, Factory resolves the model before the first Codex call. It uses `CODEX_THREAD_ID` (or `CODEX_SESSION_ID`) to find the corresponding rollout under `$CODEX_HOME/sessions` and checks the latest turn context. It never picks a session by recency. If there is no matching model, it reads the top-level `model` in the user's [config.toml](https://learn.chatgpt.com/docs/config-file/config-basic). The default Codex home is `~/.codex`. Factory needs a known model and a matching entry in its local pricing table to launch. An unknown active model cannot inherit a different model's rate.
+
+`factory prompt` shows the detected model, source and rates in `preview.codexPricing`. `preview.forecast.codexTokens` gives the estimated input and output totals for Codex roles when a forecast is available. A change before confirmation requires a fresh preview. After approval, the built-in route and bundled adapter pass the same model to `codex exec --model` for each Codex role, including retries and continuations. A conflicting model in the CLI telemetry invalidates the estimate. A new task checks the active model again.
+
+Factory uses [standard short-context API rates](https://developers.openai.com/api/docs/pricing/). The [CLI completion event](https://learn.chatgpt.com/docs/non-interactive-mode) includes cached tokens in the input total. Factory subtracts cached input before applying the regular input rate. It prices cached input and output separately, then rounds up once per call to a whole microdollar. Missing cache counts receive no discount. A missing input or output count cannot establish a price.
+
+Factory counts this estimate against the existing balance, including repeat calls. `codexEstimate` shows the model, rates and roles. `usd.codexEstimatedUsd` is already part of `usd.spentUsd`. These values can differ from your bill or subscription usage. Uncapped and token-only calls keep the CLI’s default model and unknown USD cost. A custom adapter with the same filename does not qualify for built-in pricing.
+
 ## Limits and recovery
 
 Use a limits JSON with a nonnegative `repairs` count. For example, `{"repairs":1,"tokens":500000,"reviewerReserve":{"tokens":50000}}` reserves 50,000 tokens for review. Factory checks usage between calls. A single call can exceed the balance.
 
-Claude Code and Cursor must accept stdin and emit one successful JSON result with a session ID and a JSON answer inside the result string. Factory reads only explicit `usage.total_tokens` and `costMicros`. The total in the local test fixture is synthetic. Cursor may return only input, output and cache fields. In that case the total is `null`. An unknown capped metric stops the run at `budget`. Inspect usage before continuing manually. A valid review response without an accepted verdict still counts toward usage.
+Claude Code and Cursor must accept stdin and emit one successful JSON result with a session ID and a JSON answer inside the result string. Factory checks `usage.total_tokens` or `usage.totalTokens` against the available components. Without an explicit total it needs a complete breakdown with known cache overlap. Claude reports fresh input, cache reads, cache writes and output separately. Cache lifetime counts subdivide writes. When Cursor reports only components with unknown overlap, the total stays `null`. Factory never adds reasoning tokens to output a second time.
+
+An explicit `costMicros` or Claude's `total_cost_usd` from the CLI envelope takes priority, including zero. Conflicting prices leave cost unknown. Without a reported price, Factory can estimate a call only with an exact local model rate and all required counters. It rounds up once to whole microdollars. Model-authored prices are ignored. An unknown capped metric stops the run at `budget`. Inspect usage before continuing manually. A valid review response without an accepted verdict still counts toward usage.
 
 ### When the Reviewer answer is unusable
 

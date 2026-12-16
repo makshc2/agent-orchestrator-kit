@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
 import { CANONICAL_ROLE_TOKENS, closed, readKnowledge, readProjectJson, safeText, slug, validKnowledgePath } from './project-knowledge.js';
+import { groupKey, normalizeRule, readLearningCache, validObservations } from './learning-store.js';
+
+export { normalizeRule };
 
 const BASE = ['source', 'ref', 'kind', 'topic', 'role', 'path', 'rule', 'example', 'reason', 'benefit'];
 const CHECK = [...BASE, 'fingerprint', 'check'];
@@ -40,12 +43,20 @@ export function validateLearning(data, roles) {
   return null;
 }
 
-function canonical(incident) {
-  return JSON.stringify((incident.kind === 'check' ? CHECK : BASE).map((key) => incident[key]));
+const values = (incident) => (incident.kind === 'check' ? CHECK : BASE).map((key) => incident[key]);
+const canonical = (incident) => JSON.stringify(values(incident));
+const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+const byReference = (a, b) => compare(a.source, b.source) || compare(a.ref, b.ref);
+const pairId = ({ source, ref }) => source + '\0' + ref;
+const sourceGroup = (item) => item.source + '\0' + groupKey(item);
+
+// The fingerprint includes even claims that do not form a draft or are shadowed by curated evidence.
+function evidenceDigest(project, curated, automatic) {
+  const ordered = (list) => [...list].sort(byReference).map(values);
+  return sha256(['factory-learning-evidence-v1', project, ordered(curated), ordered(automatic)]);
 }
 
-// { incidents, knowledge, error }: absent files yield empty lists; any invalid input yields error and empty lists.
-export function loadLearningInputs(root, roles) {
+export function loadLearningInputs(root, roles, { project, evidence } = {}) {
   const failed = (error) => ({ incidents: [], knowledge: [], error });
   const data = readProjectJson(root, 'learning.json');
   if (data === null) return failed('learning data is unreadable, oversized, not a regular file or not JSON');
@@ -53,18 +64,36 @@ export function loadLearningInputs(root, roles) {
   if (error) return failed(error);
   const knowledge = readKnowledge(root, roles);
   if (knowledge === null) return failed('project knowledge registry is invalid');
-  return { incidents: data === undefined ? [] : data.incidents, knowledge, error: null };
-}
-
-export function normalizeRule(text) {
-  return String(text).trim().replace(/\s+/g, ' ').toLowerCase();
+  const curated = data?.incidents ?? [];
+  let automatic;
+  try {
+    if (evidence === undefined) automatic = readLearningCache(root).observations;
+    else {
+      if (!closed(evidence, ['version', 'observations']) || evidence.version !== 1
+          || !validObservations(evidence.observations)
+          || Buffer.byteLength(JSON.stringify(evidence) + '\n') > 65536) return failed('invalid automatic evidence');
+      automatic = evidence.observations;
+    }
+  } catch { return failed('automatic evidence is unavailable'); }
+  const pairs = new Map(curated.map((item) => [pairId(item), canonical(item)]));
+  const represented = new Set(curated.map(sourceGroup));
+  const incidents = [...curated];
+  for (const item of automatic) {
+    const existing = pairs.get(pairId(item));
+    if (existing !== undefined && existing !== canonical(item)) return failed('inconsistent evidence reference');
+    if (!represented.has(sourceGroup(item))) incidents.push(item);
+  }
+  const result = { incidents, knowledge, error: null };
+  if (project) {
+    result.evidenceDigest = evidenceDigest(project, curated, automatic);
+    result.requiresEvidenceDigest = automatic.length > 0 || evidence !== undefined;
+  }
+  return result;
 }
 
 function sha256(value) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
-
-const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
 function reference(incident) {
   const ref = { source: incident.source, ref: incident.ref, kind: incident.kind };
@@ -72,55 +101,78 @@ function reference(incident) {
   return ref;
 }
 
-// Drafts for groups with at least two distinct source/ref pairs, sorted by key.
-export function buildDrafts(incidents) {
+// Version 1 counted distinct references. Only reconstructing old events uses that threshold.
+function assemble(incidents, legacy) {
   const groups = new Map();
   for (const incident of incidents) {
-    const rule = normalizeRule(incident.rule);
-    const id = JSON.stringify([incident.topic, incident.role, incident.path, rule]);
-    if (!groups.has(id)) groups.set(id, { topic: incident.topic, role: incident.role, path: incident.path, rule, pairs: new Map() });
-    const pairs = groups.get(id).pairs;
-    const pair = `${incident.source}\0${incident.ref}`;
+    const key = groupKey(incident);
+    if (!groups.has(key)) groups.set(key, new Map());
+    const pairs = groups.get(key);
+    const pair = pairId(incident);
     if (!pairs.has(pair)) pairs.set(pair, incident);
   }
   const drafts = [];
-  for (const group of groups.values()) {
-    if (group.pairs.size < 2) continue;
-    const sorted = [...group.pairs.values()].sort((a, b) => compare(a.source, b.source) || compare(a.ref, b.ref));
+  for (const [key, pairs] of groups) {
+    if (pairs.size < 2) continue;
+    const sorted = [...pairs.values()].sort(byReference);
     const [first] = sorted;
+    if (!legacy && first.source === sorted.at(-1).source) continue;
     const draft = {
-      key: sha256({ topic: group.topic, role: group.role, path: group.path, rule: group.rule }),
-      topic: group.topic,
-      role: group.role,
-      path: group.path,
+      key,
+      topic: first.topic,
+      role: first.role,
+      path: first.path,
       rule: first.rule.trim().replace(/\s+/g, ' '),
       example: first.example.trim(),
       reason: first.reason.trim(),
       benefit: first.benefit.trim(),
-      scope: { role: group.role, path: group.path },
+      scope: { role: first.role, path: first.path },
       references: sorted.map(reference),
     };
+    if (!legacy) {
+      draft.version = 2;
+      draft.examples = sorted.map(({ source, ref, example }) => ({ source, ref, example: example.trim() }));
+    }
     draft.digest = sha256(draft);
     drafts.push(draft);
   }
   return drafts.sort((a, b) => compare(a.key, b.key));
 }
 
+export function buildDrafts(incidents) {
+  return assemble(incidents, false);
+}
+
+function legacyDigest({ version, examples, digest, ...body }) {
+  return sha256(body);
+}
+
 // Rebuild from the snapshot alone. A matching hash cannot establish scope, key or reference validity.
 export function validDraft(draft, digest) {
-  if (!closed(draft, ['key', 'topic', 'role', 'path', ...TEXT, 'scope', 'references', 'digest'])) return false;
+  const legacy = draft?.version === undefined;
+  const keys = ['key', 'topic', 'role', 'path', ...TEXT, 'scope', 'references', 'digest'];
+  if (!legacy) keys.push('version', 'examples');
+  if (!closed(draft, keys)) return false;
   const { digest: stored, ...body } = draft;
   if (stored !== digest || sha256(body) !== digest) return false;
   const { topic, role, path, rule, example, reason, benefit, references } = body;
   if (!Array.isArray(references) || references.length < 2) return false;
+  if (!legacy && (draft.version !== 2 || !Array.isArray(draft.examples)
+      || draft.examples.length !== references.length)) return false;
   const incidents = [];
-  for (const ref of references) {
+  for (const [index, ref] of references.entries()) {
     if (!closed(ref, ref?.kind === 'check' ? ['source', 'ref', 'kind', 'fingerprint', 'check'] : ['source', 'ref', 'kind'])) return false;
-    const incident = { ...ref, topic, role, path, rule, example, reason, benefit };
-    if (incidentError(incident, incidents.length, CANONICAL_ROLE_TOKENS)) return false;
+    const linked = legacy ? null : draft.examples[index];
+    if (!legacy && (!closed(linked, ['source', 'ref', 'example'])
+        || linked.source !== ref.source || linked.ref !== ref.ref || !safeText(linked.example))) return false;
+    const incident = { ...ref, topic, role, path, rule, example: legacy ? example : linked.example, reason, benefit };
+    // Only automatic records can have a Factory change name longer than a curated slug.
+    if (!legacy && typeof ref.source === 'string' && ref.source.length > 64) {
+      if (!validObservations([incident])) return false;
+    } else if (incidentError(incident, index, CANONICAL_ROLE_TOKENS)) return false;
     incidents.push(incident);
   }
-  return buildDrafts(incidents)[0]?.digest === digest;
+  return assemble(incidents, legacy)[0]?.digest === digest;
 }
 
 function overlaps(a, b) {
@@ -152,7 +204,8 @@ export function compareDraft(draft, { peers = [], active = [], knowledge = [] } 
 // Pending drafts (excluding decided digests) each with its comparison against other pending drafts, active rules and knowledge.
 export function scanLearning(incidents, knowledge, { active = [], decided = [] } = {}) {
   const closedDigests = new Set(decided);
-  const pending = buildDrafts(incidents).filter((draft) => !closedDigests.has(draft.digest));
+  const pending = buildDrafts(incidents).filter((draft) =>
+    !closedDigests.has(draft.digest) && !closedDigests.has(legacyDigest(draft)));
   return pending.map((draft) => ({
     draft,
     comparison: compareDraft(draft, { peers: pending.filter((peer) => peer !== draft), active, knowledge }),

@@ -102,6 +102,7 @@ test('init installs orchestration and openspec skills', () => {
       'AGENTS.md',
       'CLAUDE.md',
       '.agents/orchestrator.yaml',
+      '.agents/commands/factory-prompt.md',
       '.agents/commands/opsx-review.md',
       '.agents/commands/opsx-design.md',
       '.agents/commands/opsx-quick.md',
@@ -1394,6 +1395,28 @@ test('figma-setup and figma-status never print token value', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('figma-setup configures Codex once, preserving other settings, custom servers and local secrets', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'aok-figma-codex-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = join(dir, '.codex/config.toml');
+  const setup = () => execSync('node "' + CLI + '" figma-setup', { cwd: dir, stdio: 'pipe', encoding: 'utf8' });
+  mkdirSync(join(dir, '.codex'));
+  writeFileSync(config, 'model = "example"\n');
+  setup();
+  const saved = readFileSync(config, 'utf8');
+  assert.match(saved, /model = "example"[\s\S]*\[mcp_servers\.figma\]\ncommand = "node"\nargs = \["scripts\/figma-mcp-launcher\.cjs"\]/);
+  const env = join(dir, '.agents/figma.local.env');
+  if (process.platform !== 'win32') assert.equal(statSync(env).mode & 0o777, 0o600);
+  writeFileSync(env, 'FIGMA_API_KEY=figd_private\n');
+  assert.doesNotMatch(setup(), /figd_private/);
+  assert.equal(readFileSync(config, 'utf8'), saved);
+  const custom = '[mcp_servers.figma]\nurl = "https://example.invalid/mcp"\n';
+  writeFileSync(config, custom);
+  setup();
+  assert.equal(readFileSync(config, 'utf8'), custom);
+  assert.equal(readFileSync(env, 'utf8'), 'FIGMA_API_KEY=figd_private\n');
 });
 
 test('init installs memory launcher and session-handoff assets', () => {

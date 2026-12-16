@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
-import { advisoryBudget, checkBudget, validateCharges } from './factory-task-budget.mjs';
+import { advisoryBudget, analysisReport, checkBudget, validateAnalysis, validateCharges } from './factory-task-budget.mjs';
+import { codexEstimate, spending } from './factory-usd.mjs';
 
 export const INSTALLED_PREFIX = 'npx agent-orchestrator-kit factory ';
 export const SCRIPT_PREFIX = 'node scripts/factory-workflow.mjs ';
@@ -80,6 +81,7 @@ export function operatorStatus({
   refused, obstacle = null, providers = false,
 } = {}) {
   const c = commands(name, prefix, record(workflow) ? workflow.tier : undefined, agents ? agents.providers === true : providers);
+  if (workflow?.prompt) c.run = INSTALLED_PREFIX + 'prompt --continue ' + name;
   const unknown = operatorAction => ({ running: 'unknown', phase: 'unknown', finished: null, operatorAction, required: true });
   // No command can get past such a path, so the manual step comes before anything else.
   if (typeof obstacle === 'string' && obstacle) {
@@ -141,6 +143,22 @@ export function operatorStatus({
         ? 'The Factory process' + pidText + ' ended without recording a result, but its ' + child + ' process may still be running. When none is left, ' + stale
         : 'No record proves whether a Factory ' + (useAgents ? 'run' : 'verify') + ' call for ' + name
           + ' is running. If one is running in another terminal, wait; if none is, ' + stale,
+    };
+  }
+  if (workflow?.prompt?.analysisDecision && workflow.phase === 'proposal'
+      && (!agents || key === 'uncertain' || key === 'planning-blocked' || (key === 'budget' && !recoverable))) {
+    return {
+      running: false, phase, required: true, finished: '3+1 planning stopped without an accepted plan',
+      operatorAction: 'Inspect the analysis and reconcile usage. Do not replay. A new launch needs a new task and fresh consent.'
+        + (hold ? ' Lift the hold with ' + c.cmd('resume') + '.' : ''),
+    };
+  }
+  if (key === 'quick' && workflow.quickCall && !hold) {
+    const returned = workflow.quickCall.phase === 'quick';
+    return {
+      running: false, phase, required: true,
+      finished: returned ? 'Quick session returned' : 'Quick stopped, check usage and outcome',
+      operatorAction: (returned ? 'Inspect checks with ' : 'Reconcile provider spend before continuing. Do not replay. Inspect with ') + c.report,
     };
   }
   const callResult = c.providers ? 'call (no accepted result)' : 'call (interrupted, result not recorded)';
@@ -398,6 +416,7 @@ function taskBudgetStatus({ workflow, agents, call }, running) {
   if (!snapshot || !Object.hasOwn(WORKFLOW_PHASES, workflow.phase)
       || (agents && !Object.hasOwn(AGENT_PHASES, agents.phase))) throw Error('Unknown budget state');
   const limits = snapshot.calculation.limits;
+  if (agents) validateAnalysis(agents, workflow);
   const effective = agents ? validateCharges(agents, snapshot) : limits;
   const outstanding = agents?.phase === 'uncertain' && agents.taskBudget.charges.length
     < AGENT_ROLES.reduce((sum, role) => sum + agents.byRole[role].attempts, 0);
@@ -413,6 +432,7 @@ function taskBudgetStatus({ workflow, agents, call }, running) {
       tokenLimit: agents ? effective.tokens ?? null : null,
       exceeded: Object.entries({ tokens, timeMs }).filter(([, meter]) => meter.used > meter.cap).map(([key]) => key),
     }),
+    ...(effective.initialCostMicros && { usd: spending(effective, state === 'unknown' ? null : agents.usage.costMicros, codexEstimate(agents)) }),
     tokens, timeMs,
     repairs: meter(effective.repairs, agents ? agents.repairs : 0),
     verify: meter(limits.verify, workflow.attempts),
@@ -433,10 +453,20 @@ export function statusReport(cwd, name, options = {}) {
     agents: pick(agents, ['phase', 'reserved', 'repairs', 'planningRepairs', 'usage', 'byRole']),
     hold, operator: operatorFor(cwd, name, options),
   };
+  if (workflow?.quickCall) report.quickCall = pick(workflow.quickCall, ['phase', 'usage', 'usd', 'codexEstimate']);
+  const design = workflow?.design;
+  if (['figma', 'image', 'project'].includes(design?.source) && validName(name)
+      && [design.assets, design.warnings].every(n => Number.isSafeInteger(n) && n >= 0)) {
+    report.design = { source: design.source, brief: 'openspec/changes/' + name + '/design-brief.md',
+      assets: design.assets, warnings: design.warnings };
+  }
+  const estimate = codexEstimate(agents);
+  if (estimate) report.agents.codexEstimate = estimate;
   if (workflow?.taskBudget !== undefined || agents?.taskBudget !== undefined) {
     try {
       const mark = found.call === 'alive' ? load(store(cwd, 'running', name)) : null;
       report.taskBudget = taskBudgetStatus(found, mark);
+      if (agents?.analysis) report.agents.analysis = analysisReport(agents);
       if (agents) report.agents.limits = agents.taskBudget.effectiveLimits;
     } catch {
       report.workflow = report.agents = null;

@@ -6,7 +6,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, s
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { CANONICAL_ROLE_TOKENS as roles } from '../bin/agent-orchestrator.js';
-import { buildDrafts } from '../bin/learning.js';
+import { buildDrafts, scanLearning } from '../bin/learning.js';
 import { LEDGER_ROOT, decide, listLedger, protectedState } from '../bin/learning-ledger.js';
 import { readProjection } from '../bin/rule-projection.js';
 
@@ -131,6 +131,12 @@ test('rehashing malformed snapshots cannot make them valid history', (t) => {
     body => { body.references.reverse(); },
     body => { body.references[0].fingerprint = 'invalid'; },
     body => { body.references[0].extra = true; },
+    body => { body.examples.reverse(); },
+    body => { body.examples[1].ref = 'different'; },
+    body => { body.examples.pop(); },
+    body => { body.examples[0].example = 'Not the first.'; },
+    body => { body.examples[1].extra = true; },
+    body => { body.version = 3; },
     body => { Object.assign(body, buildDrafts(pair({ role: 'Unknown' }))[0]); },
     body => { Object.assign(body, buildDrafts(pair({ path: '../bin' }))[0]); },
   ];
@@ -297,6 +303,89 @@ test('revision lifecycle: approve v1, reject v2, disable v1 after removing input
 const binding = (digest, extra = {}) => ({ digest, path: 'bin/hooks', check: 'trailing-space-v1', mode: 'enforce', files: 1, findings: 1, ...extra });
 const PEER = binding('e'.repeat(64), { path: 'lib', check: 'private-import-v1', mode: 'observe' });
 
+// Reproduce the old wire format independently, including its two-reference threshold.
+function legacy(incidents) {
+  const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const { topic, role, path, rule, example, reason, benefit } = incidents[0];
+  const key = hash({ topic, role, path, rule: rule.toLowerCase() });
+  const references = incidents.map(({ source, ref, kind }) => ({ source, ref, kind }));
+  const body = { key, topic, role, path, rule, example, reason, benefit, scope: { role, path }, references };
+  return { ...body, digest: hash(body) };
+}
+
+function historicalEvent(draft, seq = 1, action = 'approve', rationale = 'Ok.') {
+  return {
+    seq, action, digest: draft.digest, draft, uid: UID, time: '2026-01-01T00:00:00.000Z', rationale, acknowledgements: [],
+  };
+}
+
+test('original v1 approvals, rejections, replacements and disables stay closed across mixed histories', (t) => {
+  const f = fixture(t);
+  const first = pair();
+  const second = pair({ example: 'Replacement.' });
+  const declined = pair({ example: 'Rejected.' });
+  const sameSource = [base, { ...base, ref: 'r2' }];
+  const current = pair({ example: 'Current.' });
+  const events = [
+    historicalEvent(legacy(first)), historicalEvent(legacy(second), 2),
+    historicalEvent(legacy(declined), 3, 'reject'), historicalEvent(legacy(second), 4, 'disable'),
+    historicalEvent(legacy(sameSource), 5, 'reject'), historicalEvent(legacy(current), 6),
+  ];
+  for (const event of events) writeFileSync(join(f.dir, String(event.seq).padStart(6, '0') + '.json'), JSON.stringify(event));
+  const state = protectedState('demo', f.ledger);
+  assert.deepEqual(state.active, [legacy(current)]);
+  f.putRules([binding(legacy(current).digest)]);
+  assert.deepEqual(buildDrafts(sameSource), []);
+  for (const incidents of [first, second, declined, current, [current[0], { ...current[1], example: 'Only v2 saw this.' }]]) {
+    assert.deepEqual(scanLearning(incidents, [], state), []);
+    const [revision] = buildDrafts(incidents);
+    f.inputs(incidents);
+    for (const action of ['approve', 'reject']) assert.match(f.run(action, revision.digest).error, /current pending draft/);
+  }
+  assert.deepEqual(f.rules().projection.bindings, [binding(legacy(current).digest)]);
+  assert.deepEqual(listLedger('demo', f.ledger).history, events);
+  const successor = [...current, { ...base, source: 'add-c' }];
+  const [{ draft }] = scanLearning(successor, [], state);
+  f.inputs(successor);
+  assert.equal(f.run('approve', draft.digest).ok, true);
+  assert.deepEqual(f.rules().projection.bindings, []);
+  const listed = listLedger('demo', f.ledger);
+  assert.deepEqual(listed.active, [draft]);
+  assert.deepEqual(listed.history.slice(0, 6), events);
+  assert.deepEqual(scanLearning(current, [], listed), []);
+});
+
+test('complete pretty-printed event including newline must fit 256 KiB before a binding is retired', (t) => {
+  const f = fixture(t);
+  const limit = 256 * 1024;
+  const cases = Array.from({ length: 375 }, (_, i) => ({
+    ...base, source: 'change-' + i, ref: 'a'.repeat(64), kind: 'check', check: 'c'.repeat(64),
+    fingerprint: 'f'.repeat(64), example: 'x',
+  }));
+  const size = draft => Buffer.byteLength(JSON.stringify(historicalEvent(draft, 2, 'disable'), null, 2) + '\n');
+  let spare = limit - size(buildDrafts(cases)[0]);
+  // Keep the first example fixed because it also occurs at the top level.
+  for (const item of cases.slice(1)) {
+    const add = Math.min(239, spare);
+    item.example += 'x'.repeat(add);
+    spare -= add;
+  }
+  const [draft] = buildDrafts(cases);
+  assert.equal(size(draft), limit);
+  const prior = JSON.stringify(historicalEvent(draft));
+  assert.ok(Buffer.byteLength(prior) < limit);
+  writeFileSync(join(f.dir, '000001.json'), prior);
+  f.putRules([binding(draft.digest)]);
+  assert.match(f.run('disable', draft.digest, 'Ok..').error, /exceeds 256 KiB/);
+  assert.deepEqual(f.files(), ['000001.json']);
+  assert.deepEqual(f.rules().projection.bindings, [binding(draft.digest)]);
+  assert.equal(f.run('disable', draft.digest, 'Ok.').ok, true);
+  assert.equal(readFileSync(join(f.dir, '000002.json')).length, limit);
+  const listed = listLedger('demo', f.ledger);
+  assert.deepEqual(listed.active, []);
+  assert.equal(listed.history[1].draft.digest, draft.digest);
+});
+
 test('disable retires its rule binding first and preserves peers; absent projection is fine', (t) => {
   const f = fixture(t);
   f.inputs(pair());
@@ -368,4 +457,29 @@ test('a failed ledger write after retirement leaves prior advice active and unbo
   assert.deepEqual(f.files(), ['000001.json']);
   failLedger = false;
   assert.equal(f.run('disable', v1.digest).ok, true);
+});
+
+test('a partial event write cleans up its own temporary file and permits a retry without a second retirement', t => {
+  let partial = false;
+  const f = fixture(t, { hooks: {
+    writeFileSync(fd, data, ...args) {
+      if (partial && Buffer.isBuffer(data)) {
+        realFs.writeFileSync(fd, data.subarray(0, 32));
+        throw Error('PRIVATE write failure');
+      }
+      realFs.writeFileSync(fd, data, ...args);
+    },
+  } });
+  f.inputs(pair());
+  const [draft] = buildDrafts(pair());
+  assert.equal(f.run('approve', draft.digest).ok, true);
+  f.putRules([binding(draft.digest), PEER]);
+  partial = true;
+  assert.deepEqual(f.run('disable', draft.digest), { ok: false, error: 'learning ledger write failed' });
+  assert.deepEqual(f.files(), ['000001.json']);
+  assert.deepEqual(f.rules().projection.bindings, [PEER]);
+  assert.deepEqual(listLedger('demo', f.ledger).active, [draft]);
+  partial = false;
+  assert.equal(f.run('disable', draft.digest).ok, true);
+  assert.deepEqual(f.files(), ['000001.json', '000002.json']);
 });

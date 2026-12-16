@@ -1,10 +1,14 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { runAgents } from '../scripts/factory-agents.mjs';
+import { statusReport } from '../scripts/factory-status.mjs';
+import { readLive } from '../scripts/factory-live.mjs';
 import { workflow } from '../scripts/factory-workflow.mjs';
 
 function fixture(t, { quick = false, strict = false, limits = { repairs: 1 }, behavior = '' } = {}) {
@@ -113,6 +117,126 @@ test('Strict subprocess pilot hands feedback to repair, meters usage and never r
   assert.doesNotMatch(JSON.stringify(output), /PRIVATE|fix the issue/);
 });
 
+const finding = {
+  topic: 'report-scope', role: 'Reviewer', path: 'src/report.js', rule: 'Check the report scope.',
+  example: 'The report included unrelated rows.', reason: 'Rows belong to separate projects.', benefit: 'Reports stay isolated.',
+};
+const line = patch => 'LEARNING_V1 ' + JSON.stringify({ ...finding, ...patch });
+const requestChanges = patch => 'if (req.role === "Reviewer") Object.assign(reply, '
+  + JSON.stringify({ verdict: 'REQUEST CHANGES', summary: line(), ...patch }) + ');';
+
+function learningCache(cwd) {
+  execFileSync('git', ['init', '--quiet'], { cwd });
+  writeFileSync(join(cwd, '.gitignore'), '.agents/factory/\n');
+  const file = join(cwd, '.agents/factory/learning/cache.json');
+  return () => existsSync(file) ? JSON.parse(readFileSync(file)) : { observations: [], announced: [] };
+}
+
+test('Strict learns each accepted pattern once before repair and offers only one draft per outer run', t => {
+  const summary = [
+    'PRIVATE feedback', line(), 'LEARNING_V1 {', ' ' + line({ role: 'Explorer' }), line({ source: 'forged' }),
+    line({ role: 'Spec Reviewer', example: 'Later example.' }), line({ role: 'Implementer' }),
+  ].join('\r\n').padEnd(4096);
+  const f = reviewed(t, { strict: true, behavior: repair + 'if (req.remaining.repairs) { ' + requestChanges({ summary }) + ' }' });
+  const cache = learningCache(f.cwd);
+  mkdirSync(join(f.cwd, 'openspec'));
+  const incidents = ['Spec Reviewer', 'Implementer'].map((role, i) => ({
+    ...finding, source: 'earlier', ref: 'review-' + i, role, kind: 'review', example: 'A previous report mixed projects.',
+  }));
+  writeFileSync(join(f.cwd, 'openspec/learning.json'), JSON.stringify({ version: 1, incidents }));
+  const out = f.run();
+  assert.equal(out.phase, 'verify');
+  assert.equal(f.calls()[3].previous, summary);
+  assert.deepEqual(out.usage, { tokens: 15, costMicros: 25 });
+  const { observations, announced } = cache();
+  assert.deepEqual(observations.map(({ source, kind, role, example }) => [source, kind, role, example]), [
+    ['demo', 'review', 'Spec Reviewer', finding.example], ['demo', 'review', 'Implementer', finding.example],
+  ]);
+  assert.deepEqual(announced, [out.learningSuggestion.draft.digest]);
+  const next = f.run();
+  assert.deepEqual(cache().announced, [...announced, next.learningSuggestion.draft.digest]);
+  assert.equal(f.run().learningSuggestion, undefined);
+  assert.deepEqual(cache().observations, observations);
+  assert.doesNotMatch(JSON.stringify([out, next, cache()]), /PRIVATE|LEARNING_V1|forged|Later example/);
+  assert.equal(f.calls().length, 5);
+});
+
+test('legacy final repairs retain only independent, accepted and fully accounted review findings', t => {
+  for (const [patch, phase, accepted = false] of [
+    [{}, 'blocked', true], [{ tokens: null, costMicros: null }, 'blocked', true],
+    [{ agent: ' Implementer ' }, 'blocked'], [{ agent: ' ' }, 'uncertain'],
+    [{ verdict: 'APPROVE' }, 'verify'], [{ verdict: 'OK' }, 'uncertain'], [{ verdict: undefined }, 'uncertain'],
+    [{ summary: 'Plain review feedback' }, 'blocked'], [{ summary: line().padEnd(4097) }, 'uncertain'],
+    [{ usageOnly: true }, 'blocked'], [{ tokens: Number.MAX_SAFE_INTEGER }, 'uncertain'],
+  ]) {
+    const f = reviewed(t, { limits: { repairs: 0 }, behavior: requestChanges(patch) });
+    const cache = learningCache(f.cwd);
+    const output = f.run();
+    assert.equal(output.phase, phase);
+    assert.deepEqual(f.run(), output);
+    assert.equal(cache().observations.length, Number(accepted));
+    assert.equal(f.calls().length, 3);
+    assert.doesNotMatch(JSON.stringify(output), /PRIVATE|LEARNING_V1|report-scope/);
+  }
+});
+
+test('review accounting alone cannot authorize collection if the final checkpoint save fails', t => {
+  const f = reviewed(t, { limits: { repairs: 0 }, behavior: requestChanges() });
+  const cache = learningCache(f.cwd);
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (to === f.file && JSON.parse(readFileSync(from)).phase === 'blocked') throw Error('PRIVATE write error');
+    return rename(from, to);
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.equal(f.run().phase, 'uncertain');
+  } finally {
+    fs.renameSync = rename;
+    syncBuiltinESMExports();
+  }
+  const state = JSON.parse(readFileSync(f.file));
+  assert.equal(state.reserved, 'Reviewer');
+  assert.deepEqual(state.usage, { tokens: 9, costMicros: 15 });
+  assert.equal(f.run().phase, 'uncertain');
+  assert.equal(f.calls().length, 3);
+  assert.deepEqual(cache().observations, []);
+});
+
+test('unavailable review storage warns for that run only without changing the repair or checkpoint', t => {
+  const f = reviewed(t, { behavior: repair + 'if (req.remaining.repairs) { ' + requestChanges() + ' }' });
+  const output = f.run();
+  assert.equal(output.phase, 'verify');
+  assert.ok(output.learningWarning);
+  assert.doesNotMatch(JSON.stringify(output), /PRIVATE|LEARNING_V1|report-scope/);
+  assert.doesNotMatch(readFileSync(f.file, 'utf8'), /recordingFailed|learningWarning|invalidStart/);
+  assert.equal(f.run().learningWarning, undefined);
+  assert.equal(f.calls().length, 5);
+});
+
+test('Quick, missing workflows and refused starts skip even malformed learning inputs', t => {
+  const f = reviewed(t, { behavior: repair });
+  const quick = fixture(t, { quick: true });
+  for (const { cwd } of [f, quick]) {
+    mkdirSync(join(cwd, 'openspec'));
+    writeFileSync(join(cwd, 'openspec/learning.json'), 'PRIVATE');
+  }
+  f.state.blocked = true;
+  for (const output of [
+    quick.invoke({ providers: true }), f.run(), f.invoke({ providers: true }),
+    runAgents(['run', 'missing', f.adapter, f.config], { cwd: f.cwd, providers: true }),
+  ]) {
+    assert.equal(output.phase, 'blocked');
+    assert.equal(output.learningWarning, undefined);
+    assert.equal(output.learningSuggestion, undefined);
+  }
+  f.state.blocked = false;
+  const output = f.run();
+  assert.equal(output.phase, 'verify');
+  assert.ok(output.learningWarning);
+  assert.doesNotMatch(JSON.stringify(output), /PRIVATE/);
+});
+
 test('blocked gates and changed reviewed plan prevent dispatch', t => {
   const f = reviewed(t, { behavior: repair });
   f.state.blocked = true;
@@ -196,6 +320,318 @@ const report = (...errors) => ({
   stderr: 'PRIVATE log',
 });
 const green = () => report();
+
+function enhanced(t, behavior = '', overrides = {}) {
+  const cwd = mkdtempSync(join(tmpdir(), 'analysis fixture '));
+  const original = process.env.PATH;
+  t.after(() => {
+    process.env.PATH = original;
+    rmSync(cwd, { recursive: true, force: true });
+  });
+  process.env.PATH = cwd;
+  const store = join(cwd, '.agents/factory');
+  const file = join(store, 'agents/demo.json');
+  const state = join(store, 'workflows/demo.json');
+  const read = path => JSON.parse(readFileSync(path));
+  const put = (path, value) => writeFileSync(path, JSON.stringify(value));
+  const limits = { repairs: 1, tokens: 140, costMicros: 1000, initialCostMicros: 800, reviewerReserve: { tokens: 20, costMicros: 100 }, ...overrides };
+  const base = { tokens: 140, timeMs: 30000, repairs: 1, verify: 2 };
+  const executors = { Architect: 'claude', Implementer: 'claude', Reviewer: 'claude' };
+  const taskBudget = { mode: 'hard', profile: { Standard: base, Strict: base, executors }, global: { ...base, tokens: 400 } };
+  const decision = { offerDigest: 'a'.repeat(64), answer: 'yes' };
+  const input = join(cwd, 'ticket.json');
+  put(input, { description: 'Migration', files: 2, quick: false, local: false, knownCheck: true, highRisk: true, taskBudget });
+  workflow(['intake', 'demo', input], { cwd, prompt: { limits, analysisDecision: decision } });
+  const config = join(cwd, 'limits.json');
+  const providers = join(cwd, 'providers.json');
+  put(config, limits);
+  put(providers, Object.fromEntries(Object.keys(executors).map(role => [role, { provider: 'claude' }])));
+  writeFileSync(join(cwd, 'claude'), '#!' + process.execPath + '\n' + `
+    const fs = require('node:fs');
+    const request = JSON.parse(fs.readFileSync(0, 'utf8').trim().split('\\n').pop());
+    const {slot, role, proposals} = request;
+    const run = JSON.parse(fs.readFileSync('.agents/factory/agents/demo.json'));
+    fs.appendFileSync('calls', JSON.stringify(request) + '\\n');
+    if (slot) {
+      if (run.reserved !== 'Architect' || run.byRole.Architect.attempts !== 1 || run.analysis.slots.length !== 3) process.exit(3);
+      fs.writeFileSync('ready-' + slot, '');
+      const until = Date.now() + 4000;
+      while (![1,2,3].every(i => fs.existsSync('ready-' + i))) {
+        if (Date.now() > until) process.exit(4);
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      }
+    }
+    const reply = {type:'result', is_error:false, session_id: role ?? 'session-' + slot,
+      costMicros: slot ? slot * 10 : 15, usage: {total_tokens: slot ? slot * 10 : 15},
+      result: JSON.stringify({summary: slot ? 'PRIVATE-' + slot : proposals ? 'PRIVATE-SYNTHESIS' : 'ok',
+        verdict: role === 'Reviewer' ? 'APPROVE' : undefined})};
+    ${behavior}
+    console.log(JSON.stringify(reply));
+  `, { mode: 0o700 });
+  let clock = 0;
+  const invoke = (options = {}) => runAgents(['run', 'demo', providers, config], {
+    cwd, providers: true, checkPlan: green, confirmedAnalysis: decision, now: () => clock += 10, ...options,
+  });
+  const calls = () => existsSync(join(cwd, 'calls'))
+    ? readFileSync(join(cwd, 'calls'), 'utf8').trim().split('\n').map(JSON.parse) : [];
+  const start = () => {
+    put(state, { ...read(state), phase: 'apply', run: { digest: 'approved', startedAt: 1 } });
+    return { phase: 'apply' };
+  };
+  return { cwd, store, file, state, read, put, invoke, calls, start, status: () => statusReport(cwd, 'demo') };
+}
+
+test('routed reviews use the accounted session fingerprint and exclude usage-only replies', async t => {
+  const git = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+  for (const [label, session, malformed, expected] of [
+    ['independent', ' Reviewer ', false, 1], ['same session', ' Implementer ', false, 0],
+    ['usage only', ' Reviewer ', true, 0],
+  ]) await t.test(label, t => {
+    const result = JSON.stringify({ verdict: 'REQUEST CHANGES', summary: line(), ...(malformed && { extra: true }) });
+    const patch = JSON.stringify({ session_id: session, result });
+    const f = enhanced(t, 'if (role === "Reviewer") Object.assign(reply, ' + patch + ');', { repairs: 0 });
+    symlinkSync(git, join(f.cwd, 'git'));
+    const cache = learningCache(f.cwd);
+    assert.equal(f.invoke().phase, 'review');
+    const out = f.invoke({ start: f.start });
+    assert.equal(out.phase, malformed ? 'uncertain' : 'budget');
+    const saved = f.read(f.file);
+    const fingerprint = createHash('sha256').update(session.trim()).digest('hex');
+    assert.equal(saved.taskBudget.calls.at(-1).fingerprint, fingerprint);
+    assert.equal(saved.reserved, malformed ? 'Reviewer' : undefined);
+    assert.equal(cache().observations.length, expected);
+    assert.equal(f.calls().length, 6);
+    assert.ok(!JSON.stringify([out, cache()]).includes(fingerprint));
+  });
+});
+
+test('Strict analysis overlaps three isolated sessions, charges one interval, checks only the consolidated plan and repair', t => {
+  const f = enhanced(t);
+  let checks = 0;
+  const out = f.invoke({ checkPlan: () => ++checks === 1 ? report('Fix headings') : green() });
+  assert.equal(out.phase, 'review', JSON.stringify(out));
+  assert.equal(checks, 2);
+  const calls = f.calls();
+  assert.deepEqual(calls.slice(0, 3).map(c => c.slot).sort(), [1, 2, 3]);
+  for (const call of calls.slice(0, 3)) {
+    assert.equal(call.proposals, undefined);
+    assert.deepEqual(call.remaining, { repairs: 1, costMicros: 200, tokens: 30 });
+  }
+  assert.deepEqual(calls[3].proposals, ['PRIVATE-1', 'PRIVATE-2', 'PRIVATE-3']);
+  assert.equal(calls[4].previous, 'Fix headings');
+  assert.equal(calls[4].proposals, undefined);
+  assert.deepEqual(out.byRole.Architect, { attempts: 3, tokens: 90, costMicros: 90 });
+  assert.equal(f.read(f.file).timeMs, 30);
+  const evidence = f.read(f.file).taskBudget.calls;
+  assert.deepEqual(evidence.map(c => [c.role, c.attempt, c.slot, c.tokens]), [
+    ['Architect', 1, 1, 10], ['Architect', 1, 2, 20], ['Architect', 1, 3, 30],
+    ['Architect', 2, null, 15], ['Architect', 3, null, 15],
+  ]);
+  assert.deepEqual(out.analysis.slots, [1, 2, 3].map(slot =>
+    ({ slot, outcome: 'ok', tokens: 10 * slot, costMicros: 10 * slot })));
+  assert.equal(out.analysis.synthesis.tokens, 15);
+  const live = readLive(f.cwd, 'demo');
+  assert.deepEqual(live.journal.calls.map(c => c.tokens.total), [10, 20, 30, 15, 15]);
+  assert.deepEqual(f.status().agents.analysis, out.analysis);
+  for (const { fingerprint } of evidence) assert.ok(!JSON.stringify([live, out, f.status()]).includes(fingerprint));
+  assert.doesNotMatch(JSON.stringify([live, out, f.status(), f.read(f.file), calls[4]]), /PRIVATE-/);
+  assert.equal(f.invoke({ start: () => ({ failed: true }) }).phase, 'blocked');
+  assert.equal(f.calls().length, 5);
+  const end = f.invoke({ start: f.start });
+  assert.equal(end.phase, 'verify');
+  assert.equal(f.status().taskBudget.tokens.used, 120);
+  assert.deepEqual(f.calls().slice(5).map(c => c.role), ['Implementer', 'Reviewer']);
+});
+
+test('A missing launch decision or changed checkpoint cannot authorize analysis or a continuation', t => {
+  const f = enhanced(t);
+  assert.equal(f.invoke({ confirmedAnalysis: undefined }).phase, 'blocked');
+  assert.deepEqual(f.calls(), []);
+  assert.equal(f.invoke().phase, 'review');
+  const original = f.read(f.file);
+  const workflow = f.read(f.state);
+  for (const change of [
+    (a, w) => w.prompt.analysisDecision.answer = 'no',
+    (a, w) => w.prompt.analysisDecision.offerDigest = 'b'.repeat(64),
+    (a, w) => w.prompt.limits.costMicros++,
+    (a, w) => w.triage.recommended = 'Standard',
+    a => a.analysis.slots[0] = 2,
+    a => a.taskBudget.charges[0].items[2].slot = 1,
+    a => a.taskBudget.charges[0].items[0].costMicros++,
+    a => a.taskBudget.charges[0].items[0].tokens = null,
+    a => a.taskBudget.charges[0].items[0].outcome = 'invalid',
+    a => delete a.taskBudget.calls,
+    a => a.taskBudget.calls.pop(),
+    a => a.taskBudget.calls[0].slot = 2,
+    a => a.taskBudget.calls[3].attempt = 1,
+    a => a.taskBudget.calls[3].executor = 'codex',
+    a => a.taskBudget.calls[3].role = 'Reviewer',
+    a => a.taskBudget.calls[0].extra = true,
+    a => delete a.taskBudget.calls[0].cacheWrite,
+    a => a.taskBudget.calls[0].output = 11,
+    a => a.taskBudget.calls[0].costSource = null,
+    a => a.taskBudget.calls[0].fingerprint = 'A'.repeat(64),
+    (a, w) => w.taskBudget.version = 2,
+    (a, w) => w.taskBudget.version = 4,
+    a => a.planningRepairs++,
+  ]) {
+    const a = structuredClone(original);
+    const w = structuredClone(workflow);
+    change(a, w);
+    f.put(f.state, w);
+    f.put(f.file, a);
+    assert.equal(f.status().taskBudget.state, 'unavailable');
+    assert.equal(f.invoke({ start: f.start }).phase, 'blocked');
+    assert.deepEqual(f.read(f.file), a);
+    assert.deepEqual(f.read(f.state), w);
+  }
+  f.put(f.state, workflow);
+  for (const attempts of [1, 2]) {
+    const a = structuredClone(original);
+    a.phase = 'uncertain';
+    a.reserved = 'Architect';
+    a.previous = null;
+    a.byRole.Architect.attempts = attempts;
+    const [batch] = a.taskBudget.charges.splice(0, 2);
+    a.taskBudget.charges.push(batch);
+    a.taskBudget.calls.length = batch.items.length;
+    a.timeMs = batch.timeMs;
+    for (const key of ['tokens', 'costMicros']) a.usage[key] = a.byRole.Architect[key] = batch[key];
+    f.put(f.file, a);
+    assert.equal(f.invoke().phase, 'uncertain');
+    assert.equal(f.invoke({ raiseTokens: 200 }).phase, 'blocked');
+  }
+  assert.equal(f.calls().length, 4);
+});
+
+test('An empty analysis share cannot launch even one worker', t => {
+  const f = enhanced(t, '', { initialCostMicros: 3 });
+  assert.equal(f.invoke().phase, 'budget');
+  assert.equal(f.invoke().phase, 'budget');
+  assert.equal(f.status().agents.byRole.Architect.attempts, 0);
+  assert.deepEqual(f.calls(), []);
+  const stopped = f.read(f.file);
+  f.put(f.file, { ...stopped, budgetResume: 'review' });
+  assert.equal(f.status().taskBudget.state, 'unavailable');
+  assert.equal(f.invoke({ raiseTokens: 200 }).phase, 'blocked');
+});
+
+test('An approved enhanced plan survives an Implementer token increase without another batch', t => {
+  const f = enhanced(t, 'if(role==="Implementer") reply.usage.total_tokens=60');
+  assert.equal(f.invoke().phase, 'review');
+  const dir = join(f.cwd, 'openspec/changes/demo');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'tasks.md'), '- [ ] 1.1 Verify');
+  const start = args => workflow(args, { cwd: f.cwd, execute() {
+    const record = { digest: 'approved', startedAt: 1, attempts: 0 };
+    f.put(join(f.store, 'demo.json'), record);
+    return record;
+  } });
+  assert.equal(f.invoke({ start }).phase, 'budget');
+  assert.equal(f.invoke({ start, raiseTokens: 200 }).phase, 'Reviewer');
+  assert.equal(f.invoke({ start }).phase, 'verify');
+  assert.deepEqual(f.calls().slice(3).map(c => c.role), ['Architect', 'Implementer', 'Reviewer']);
+});
+
+test('Manual Strict verification after a lost code reply preserves the reservation and the approved run', async t => {
+  for (const role of ['Implementer', 'Reviewer']) await t.test(role, t => {
+    const f = enhanced(t, 'if(role === "' + role + '") process.exit(2)');
+    assert.equal(f.invoke().phase, 'review');
+    const dir = join(f.cwd, 'openspec/changes/demo');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'tasks.md'), '- [ ] 1.1 Verify');
+    const record = { digest: 'approved', startedAt: 1, attempts: 0 };
+    const commands = [];
+    const run = args => workflow(args, {
+      cwd: f.cwd,
+      execute([action]) {
+        commands.push(action);
+        if (action === 'verify') Object.assign(record, { passed: true, attempts: record.attempts + 1 });
+        f.put(join(f.store, 'demo.json'), record);
+        return record;
+      },
+      report: () => [{ scope: 'full', status: 'PASS' }],
+    });
+    assert.equal(f.invoke({ start: run }).phase, 'uncertain');
+    const stopped = f.read(f.file);
+    const dispatches = f.calls();
+    assert.equal(stopped.reserved, role);
+    assert.equal(stopped.taskBudget.calls.length, dispatches.length - 1);
+    assert.equal(f.status().taskBudget.usd.spentUsd, null);
+    const initial = commands.length;
+    assert.throws(() => run(['start', 'demo']), /completed 3\+1 plan/);
+    assert.throws(() => run(['verify', 'demo']), /completed 3\+1 plan/);
+    const verify = () => run(['verify', 'demo', '--reviewed']);
+    f.put(f.file, { ...stopped, plan: { ...stopped.plan, startedAt: 2 } });
+    assert.throws(verify, /completed 3\+1 plan/);
+    f.put(f.file, stopped);
+    assert.equal(verify().phase, 'verified');
+    assert.deepEqual(commands.slice(initial), ['verify']);
+    assert.deepEqual(f.read(f.file), stopped);
+    assert.equal(f.invoke({ start: run }).phase, 'uncertain');
+    assert.deepEqual(f.calls(), dispatches);
+    assert.equal(f.status().taskBudget.usd.spentUsd, null);
+  });
+});
+
+test('Enhanced token increases resume only after the separately charged synthesis', t => {
+  const f = enhanced(t, 'if(proposals) reply.usage.total_tokens=70');
+  assert.equal(f.invoke().phase, 'budget');
+  assert.equal(f.invoke({ raiseTokens: 200 }).phase, 'review');
+  assert.deepEqual(f.read(f.file).taskBudget.tokenRaises, [{ after: 2, tokens: 200 }]);
+  assert.equal(f.invoke({ start: f.start }).phase, 'verify');
+  assert.equal(f.status().taskBudget.tokens.used, 160);
+  assert.equal(f.calls().length, 6);
+});
+
+test('Replacing the planning executable during analysis blocks synthesis without losing usage', t => {
+  const f = enhanced(t, 'if(slot===1) fs.appendFileSync("claude", " ")');
+  const result = f.invoke();
+  assert.equal(result.phase, 'planning-blocked');
+  assert.equal(result.usage.costMicros, 60);
+  assert.equal(f.status().taskBudget.usd.spentUsd, 0.00006);
+  assert.equal(f.invoke().phase, 'blocked');
+  assert.equal(f.calls().length, 3);
+});
+
+test('Analysis does not replay interrupted, over-budget, incomplete or duplicated sessions', async t => {
+  for (const [label, behavior, phase, spent, count] of [
+    ['worker failed', 'if(slot===2)process.exit(2)', 'budget', null, 3],
+    ['price unknown', 'if(slot===2)delete reply.costMicros', 'budget', null, 3],
+    ['invalid reply', 'if(slot===2)reply.result="bad"', 'planning-blocked', 60, 3],
+    ['over share', 'if(slot===2)reply.costMicros=201', 'budget', 241, 3],
+    ['duplicate', 'if(slot===2)reply.session_id="session-1"', 'planning-blocked', 60, 3],
+    ['reused synthesis', 'if(proposals)reply.session_id="session-3"', 'planning-blocked', 75, 4],
+    ['hold', `if(slot===1){fs.mkdirSync('.agents/factory/holds');fs.writeFileSync('.agents/factory/holds/demo.json','{"kind":"pause","at":1}')}`, 'planning-blocked', 60, 3],
+  ]) await t.test(label, t => {
+    const f = enhanced(t, behavior);
+    const out = f.invoke();
+    assert.equal(out.phase, phase);
+    assert.equal(out.usage.costMicros, spent);
+    assert.equal(out.analysis.slots[0].tokens, 10);
+    assert.equal(out.analysis.slots[2].tokens, 30);
+    if (label === 'worker failed') {
+      assert.deepEqual(f.read(f.file).taskBudget.calls[1], {
+        role: 'Architect', attempt: 1, slot: 2, executor: 'claude', kind: 'unknown',
+        fingerprint: null, freshInput: null, output: null, cacheRead: null, cacheWrite: null,
+        tokens: null, costMicros: null, costSource: null,
+      });
+    }
+    assert.equal(f.status().taskBudget.state, 'recorded');
+    rmSync(join(f.store, 'holds/demo.json'), { force: true });
+    assert.match(f.status().operator.operatorAction, /fresh consent/);
+    const plan = join(f.cwd, 'openspec/changes/demo');
+    mkdirSync(plan, { recursive: true });
+    writeFileSync(join(plan, 'tasks.md'), '- [ ] 1.1 Plan already present');
+    writeFileSync(join(plan, 'review.md'), 'Verdict: APPROVE');
+    assert.throws(() => workflow(['start', 'demo'], { cwd: f.cwd,
+      execute: () => ({ digest: 'approved', startedAt: 1 }) }), /completed 3\+1 plan/);
+    assert.equal(f.read(f.state).phase, 'proposal');
+    assert.equal(f.invoke({ raiseTokens: 200 }).phase, 'blocked');
+    assert.equal(f.invoke().phase, phase);
+    assert.equal(f.calls().length, count);
+  });
+});
 
 test('real offline Tier 1 returns both missing headings and checks the corrected plan', t => {
   const f = fixture(t, { behavior: `

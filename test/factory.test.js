@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -118,6 +119,72 @@ test('only current full evidence passes and attempts include cached calls', t =>
     ...['FAIL', 'SKIPPED', 'STALE', 'TIMEOUT'].map(status => [full, { status }])]) {
     assert.equal(verify(checks, 0).passed, false);
   }
+});
+
+test('only a completed test and one current matching full FAIL can reach the reserving workflow', t => {
+  const { cwd, start, put } = fixture(t);
+  start();
+  const sha = text => createHash('sha256').update(text).digest('hex');
+  const command = 'node PRIVATE.cjs';
+  const config = join(cwd, '.agents/orchestrator.yaml');
+  writeFileSync(config, 'verifier:\n  test_command: ' + command + '\n');
+  writeFileSync(join(cwd, 'red.cjs'), 'test\n');
+  const cases = [{ check: sha('case'), path: 'red.cjs', line: 1 }];
+  const key = 'a'.repeat(16);
+  const inputDigest = sha('current');
+  const baseDigest = sha(command);
+  const failure = { key, status: 'FAIL', scope: 'full', outcome: 'failed', accepted: false };
+  const report = { change: 'demo', inputDigest, checks: [failure], reportFingerprint: sha('report') };
+  const foreign = sha('foreign');
+  function run({ proof, hook, snapshot, raw, drift } = {}) {
+    let received;
+    const result = factory(['verify', 'demo'], cwd, (_, step, ...args) => {
+      if (step === 'verify') {
+        const sessionDigest = sha(args[args.indexOf('--session') + 1]);
+        const payload = {
+          change: 'demo', key, sessionDigest, mode: 'full', baseDigest, actualDigest: baseDigest,
+          inputDigest, postDigest: inputDigest, status: 'failed', spawned: true, closed: true, error: false,
+          exitCode: 1, signal: null, timedOut: false, reused: false, unstable: false, cases, ...proof,
+        };
+        if (drift) put('review', 'Verdict: REQUEST CHANGES');
+        return { status: 0, output: [null, '', '', raw ?? JSON.stringify(payload)], ...hook };
+      }
+      return { status: 0, stdout: JSON.stringify({ ...report, ...snapshot }) };
+    }, evidence => { received = evidence; });
+    assert.equal(result.passed, false);
+    const saved = readFileSync(join(cwd, '.agents/factory/demo.json'), 'utf8');
+    assert.deepEqual(JSON.parse(saved), result);
+    for (const privateField of ['PRIVATE', 'sessionDigest', 'red.cjs', cases[0].check, report.reportFingerprint]) {
+      assert.ok(!saved.includes(privateField));
+    }
+    return received;
+  }
+  assert.deepEqual(run(), { cases, reportFingerprint: report.reportFingerprint });
+  for (const proof of [
+    { change: 'other' }, { sessionDigest: foreign }, { key: 'b'.repeat(16) }, { mode: 'narrowed' },
+    { baseDigest: foreign }, { actualDigest: foreign }, { inputDigest: foreign }, { postDigest: foreign },
+    { status: 'timeout' }, { spawned: false }, { closed: false }, { error: true },
+    { exitCode: 0 }, { exitCode: null }, { exitCode: 143 }, { signal: 'SIGTERM' }, { timedOut: true }, { reused: true },
+    { unstable: true }, { spawned: false, closed: false, error: true, exitCode: 1 },
+    { cases: [] }, { cases: Array(17).fill(cases[0]) }, { cases: [{ ...cases[0], line: 0 }] },
+    { cases: [{ ...cases[0], path: 'missing.cjs' }] }, { cases: [{ ...cases[0], title: 'PRIVATE' }] },
+  ]) assert.equal(run({ proof }), undefined, JSON.stringify(proof));
+  for (const check of [
+    { status: 'STALE' }, { status: 'SKIPPED' }, { status: 'UNAVAILABLE' }, { status: 'TIMEOUT' },
+    { scope: 'narrowed' }, { outcome: 'accepted-preexisting-failure' }, { accepted: true }, { accepted: undefined },
+  ]) assert.equal(run({ snapshot: { checks: [{ ...failure, ...check }] } }), undefined);
+  for (const snapshot of [
+    { change: 'other' }, { checks: [] }, { checks: [failure, failure] },
+    { inputDigest: foreign }, { reportFingerprint: undefined },
+  ]) assert.equal(run({ snapshot }), undefined);
+  for (const hook of [{ status: 1 }, { error: 'spawn' }, { signal: 'SIGKILL' }, { output: [] }]) {
+    assert.equal(run({ hook }), undefined);
+  }
+  for (const raw of ['', '{', 'a'.repeat(8193)]) assert.equal(run({ raw }), undefined);
+  writeFileSync(config, 'verifier:\n  test_command: different\n');
+  assert.equal(run(), undefined);
+  writeFileSync(config, 'verifier:\n  test_command: ' + command + '\n');
+  assert.equal(run({ drift: true }), undefined);
 });
 
 function verifyPassing(cwd, onStep = () => {}) {

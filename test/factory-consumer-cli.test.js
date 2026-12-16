@@ -31,7 +31,12 @@ test('offline packed Factory operates in a separate consumer without kit sources
   const cli = (args, status) => run(process.execPath, [entry, ...args], status);
   run('git', ['init', '-q']);
   const help = cli(['factory', '--help']);
-  for (const op of ['intake', 'start', 'verify', 'resume', 'report', 'status', 'watch', 'run', 'pause', 'stop']) assert.ok(help.includes(op), help);
+  for (const op of ['prompt', 'ceiling', 'intake', 'start', 'verify', 'resume', 'report', 'status', 'watch', 'run', 'pause', 'stop']) assert.ok(help.includes(op), help);
+  const first = spawnSync(process.execPath, [entry, 'factory', 'prompt', '--json'], {
+    cwd, env, input: JSON.stringify({ description: 'Fix typo' }), encoding: 'utf8', timeout: 10000,
+  });
+  assert.equal(first.status, 0, first.stderr);
+  assert.deepEqual(JSON.parse(first.stdout).choices, ['auto', 'guided']);
   const footer = 'For new task budgets, calculated token and time targets are advisory by default. Explicit caps still apply.';
   assert.ok(!help.includes(footer));
   const runHelp = cli(['factory', 'run', '--help']);
@@ -49,6 +54,13 @@ test('offline packed Factory operates in a separate consumer without kit sources
   }
   assert.deepEqual(readdirSync(cwd, { recursive: true }).sort(), files);
   const kit = join(dir, 'node_modules/agent-orchestrator-kit');
+  const readme = readFileSync(join(kit, 'README.md'), 'utf8');
+  assert.ok(Buffer.byteLength(readme) <= 64 * 1024, 'Keep the npm README within the registry preview');
+  assert.match(readme, /agent-orchestrator-kit factory prompt/);
+  for (const [, link] of readme.matchAll(/\]\((docs\/[^)#]+|LICENSE|CHANGELOG\.md)(?:#[^)]*)?\)/g)) {
+    assert.ok(existsSync(join(kit, link)), 'Missing packaged README target ' + link);
+  }
+  assert.ok(existsSync(join(kit, 'templates/.agents/commands/factory-prompt.md')));
   const snapshot = () => readdirSync(kit, { recursive: true, withFileTypes: true })
     .filter(file => file.isFile()).map(file => {
       const path = join(file.parentPath ?? file.path, file.name);
@@ -235,6 +247,159 @@ test('offline packed Factory operates in a separate consumer without kit sources
   const recovered = result(['status', 'capped', '--json']);
   assert.deepEqual(recovered.taskBudget.tokens, { cap: 100, used: 55, remaining: 45 });
   assert.deepEqual(JSON.parse(readFileSync(join(dir, 'budget-calls'))), { tokens: 50, repairs: 1 });
+
+  // Exercise the chat entrypoint and real plan/review gates from the installed tarball.
+  env.XDG_CONFIG_HOME = join(dir, 'config');
+  env.CODEX_HOME = join(dir, 'offline-codex');
+  env.PATH = join(cwd, 'bin') + ':' + env.PATH;
+  writeFileSync(join(cwd, 'bin/claude'), `#!/usr/bin/env node
+    const fs = require('node:fs');
+    const req = JSON.parse(fs.readFileSync(0, 'utf8').trim().split('\\n').pop());
+    fs.appendFileSync('../chat-calls', JSON.stringify([req.name,req.role ?? req.slot,req.proposals])+'\\n');
+    if (req.role === 'Architect') {
+      fs.cpSync('openspec/changes/demo', req.changeDir, { recursive: true });
+      fs.rmSync(req.changeDir + '/review.md');
+    }
+    const verdict = req.role === 'Reviewer' ? 'APPROVE' : undefined;
+    console.log(JSON.stringify({ type: 'result', is_error: false, session_id: req.role ?? 'worker-' + req.slot,
+      total_cost_usd: 0.25, result: JSON.stringify({summary:'done', verdict}) }));
+  `, { mode: 0o700 });
+  function chat(data, preload = []) {
+    const child = spawnSync(process.execPath, [...preload, entry, 'factory', 'prompt', '--json'], {
+      cwd, env, input: JSON.stringify(data), encoding: 'utf8', timeout: 30000,
+    });
+    assert.equal(child.status, 0, child.stderr + child.stdout);
+    return JSON.parse(child.stdout);
+  }
+  const prompt = chat({ name: 'chat-demo', description: 'Add a greeting', answers: { mode: 'auto' } });
+  assert.equal(prompt.preview.executors.Architect, 'claude');
+  assert.equal(chat({ ...prompt.request, confirm: prompt.confirmation }).phase, 'review');
+  const again = ['prompt', '--continue', 'chat-demo', '--json'];
+  assert.equal(result(again, 1).phase, 'blocked');
+  put('openspec/changes/chat-demo/review.md', 'Verdict: APPROVE\n## Previous findings\nnone\n');
+  const continuation = result(again);
+  assert.equal(continuation.phase, 'verify');
+  assert.equal(continuation.usd.spentUsd, 0.75);
+  for (const answer of ['yes', 'no']) {
+    const name = 'strict-' + answer;
+    const calls = () => readFileSync(join(dir, 'chat-calls'), 'utf8').trim().split('\n')
+      .map(JSON.parse).filter(row => row[0] === name);
+    const quote = chat({ name, description: 'Database migration', answers: { mode: 'auto' } });
+    assert.equal(quote.phase, 'analysis-decision');
+    assert.equal(quote.confirmation, undefined);
+    const plan = chat({ ...quote.request, analysisDecision: { offerDigest: quote.offer.offerDigest, answer } });
+    assert.equal(plan.phase, 'preview');
+    assert.deepEqual(calls(), []);
+    const paused = chat({ ...plan.request, confirm: plan.confirmation });
+    assert.equal(paused.phase, 'review');
+    assert.equal(paused.usd.spentUsd, answer === 'yes' ? 1 : 0.25);
+    assert.deepEqual(calls().map(row => row[1]).sort(), answer === 'yes' ? [1, 2, 3, 'Architect'] : ['Architect']);
+    assert.deepEqual(calls().at(-1)[2], answer === 'yes' ? ['done', 'done', 'done'] : null);
+    const status = result(['status', name, '--json']);
+    assert.deepEqual(status.agents.analysis, paused.analysis);
+    assert.equal(status.taskBudget.usd.spentUsd, paused.usd.spentUsd);
+    if (answer === 'yes') {
+      assert.equal(paused.analysis.slots.length, 3);
+      put('openspec/changes/' + name + '/review.md', 'Verdict: APPROVE\n## Previous findings\nnone\n');
+      const complete = result(['prompt', '--continue', name, '--json']);
+      assert.equal(complete.phase, 'verify');
+      assert.equal(complete.usd.spentUsd, 1.5);
+      rmSync(join(dir, 'fail'));
+      assert.equal(result(['verify', name, '--reviewed']).phase, 'verified');
+      assert.equal(calls().length, 6);
+    }
+  }
+  // The packed CLI, including its Figma client, must run offline without any host MCP integration.
+  put('figma-offline.cjs', `
+    const fs = require('node:fs');
+    global.fetch = async (address, options) => {
+      const url = new URL(address);
+      fs.appendFileSync('figma-requests', url.pathname + '\\n');
+      if (url.hostname === 's3-alpha.figma.com' && !options.headers) {
+        return new Response(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64'));
+      }
+      if (options.headers?.['X-Figma-Token'] !== 'figd_offline' || url.searchParams.get('ids') !== '1:2') throw Error();
+      return new Response(JSON.stringify(url.pathname.endsWith('/nodes')
+        ? { nodes: { '1:2': { document: { type: 'FRAME', id: '1:2', name: 'Demo' } } } }
+        : { images: { '1:2': 'https://s3-alpha.figma.com/demo.png' } }));
+    };
+  `);
+  const designChat = data => chat(data, ['--require', './figma-offline.cjs']);
+  put('.agents/figma.local.env', 'FIGMA_ACCESS_TOKEN=figd_offline\n');
+  const ui = designChat({ name: 'ui-demo', description: 'Match https://www.figma.com/design/Demo/Screen?node-id=1-2', answers: { mode: 'auto' } });
+  assert.equal(ui.preview.design.source, 'figma');
+  assert.ok(!existsSync(join(cwd, 'figma-requests')));
+  const uiPlanned = designChat({ ...ui.request, confirm: ui.confirmation });
+  assert.equal(uiPlanned.phase, 'review');
+  assert.ok(existsSync(join(cwd, uiPlanned.design.brief)));
+  assert.equal(readFileSync(join(cwd, 'figma-requests'), 'utf8'), '/v1/files/Demo/nodes\n/v1/images/Demo\n/demo.png\n');
+  rmSync(join(cwd, '.agents/figma.local.env'));
+  put('openspec/changes/ui-demo/review.md', 'Verdict: APPROVE\n## Previous findings\nnone\n');
+  assert.equal(result(['prompt', '--continue', 'ui-demo', '--json']).phase, 'verify');
+  // Detect the caller's current model from the installed package, without a paid probe.
+  env.CODEX_THREAD_ID = 'offline-fixture';
+  mkdirSync(join(env.CODEX_HOME, 'sessions'), { recursive: true });
+  writeFileSync(join(env.CODEX_HOME, 'sessions/rollout-offline-fixture.jsonl'), [
+    { type: 'session_meta', payload: { id: 'offline-fixture' } },
+    { type: 'turn_context', payload: { model: 'gpt-6.3-astra' } },
+  ].map(row => JSON.stringify(row)).join('\n'));
+  writeFileSync(join(cwd, 'bin/codex'), '#!/bin/sh\ntouch decoy\nexit 1\n', { mode: 0o700 });
+  const codexPlan = chat({ name: 'codex-preview', description: 'Add a greeting', answers: { mode: 'auto' } });
+  assert.equal(codexPlan.preview.executors.Architect, 'codex');
+  assert.equal(codexPlan.preview.codexPricing.model, 'gpt-6.3-astra');
+  // Run two complete learning cycles through the installed CLI. The local adapter
+  // asks for one repair, and the real verifier fails at the same test declaration.
+  delete env.NODE_TEST_CONTEXT;
+  const learning = {
+    topic: 'greeting', role: 'Implementer', path: 'hello.js', rule: 'Check the greeting language.',
+    example: 'A translation was missing.', reason: 'Some greetings were untranslated.', benefit: 'Consistent greetings.',
+  };
+  put('../learning.mjs', `
+    import fs from 'node:fs';
+    const { role, remaining } = JSON.parse(fs.readFileSync(0));
+    fs.appendFileSync('../learning-calls', role + '\\n');
+    const repair = role === 'Reviewer' && remaining.repairs;
+    const summary = repair ? 'LEARNING_V1 ' + JSON.stringify(${JSON.stringify(learning)}) : 'PRIVATE';
+    console.log(JSON.stringify({ agent: 'PRIVATE-' + role, summary, tokens: 3, costMicros: 5,
+      verdict: role === 'Reviewer' ? (repair ? 'REQUEST CHANGES' : 'APPROVE') : undefined }));
+  `);
+  put('.agents/orchestrator.yaml', 'verifier:\n  test_command: node --test --test-reporter=tap red.cjs\n');
+  put('red.cjs', "require('node:test')('PRIVATE case', () => require('node:assert/strict').equal(0, 1))");
+  const announcements = [];
+  for (const name of ['learn-a', 'learn-b']) {
+    const second = name === 'learn-b';
+    ticket({ highRisk: second });
+    cpSync(join(cwd, change), join(cwd, 'openspec/changes', name), { recursive: true });
+    const runRoles = ['run', name, '--adapter', '../learning.mjs', '--limits', '../limits.json'];
+    assert.equal(result(['intake', name, 'request.json']).tier, second ? 'Strict' : 'Standard');
+    assert.equal(result(runRoles).phase, 'review');
+    const reviewed = result(runRoles);
+    assert.equal(reviewed.phase, 'verify');
+    assert.deepEqual(reviewed.usage, { tokens: 15, costMicros: 25 });
+    const input = JSON.stringify({ ...learning, topic: 'spacing', rule: 'Leave a space before the name.',
+      example: second ? 'A surname touched the greeting.' : 'A first name touched the greeting.' });
+    const correct = spawnSync(process.execPath, [entry, 'learning', 'record-correction', name, '--json'], {
+      cwd, env, encoding: 'utf8', input, timeout: 10000,
+    });
+    assert.equal(correct.status, 0, correct.stderr);
+    const failed = result(['verify', name, ...(second ? ['--reviewed'] : [])], 1);
+    assert.equal(failed.phase, 'failed');
+    for (const outcome of [reviewed, JSON.parse(correct.stdout), failed]) {
+      assert.equal(Boolean(outcome.learningSuggestion), second, JSON.stringify(outcome));
+      if (second) announcements.push(outcome.learningSuggestion);
+    }
+    assert.equal(result(['resume', name]).learningSuggestion, undefined);
+  }
+  assert.deepEqual(announcements.map(x => x.draft.references.map(r => r.kind)),
+    [['review', 'review'], ['correction', 'correction'], ['check', 'check']]);
+  assert.equal(readFileSync(join(dir, 'learning-calls'), 'utf8').trim().split('\n').length, 10);
+  const scan = JSON.parse(cli(['learning', 'scan', '--json']));
+  assert.deepEqual(scan.drafts.map(x => x.draft.digest).sort(), announcements.map(x => x.draft.digest).sort());
+  const exported = cli(['learning', 'export', '--json']);
+  assert.equal(JSON.parse(exported).observations.length, 6);
+  assert.doesNotMatch(exported, /PRIVATE|assert\.equal|LEARNING_V1|announced|usd|ledger/);
+  assert.equal(existsSync(join(cwd, 'openspec/knowledge.json')), false);
+  assert.equal(existsSync(join(cwd, 'openspec/learning.json')), false);
   assert.ok(!existsSync(join(cwd, 'decoy')));
   assert.deepEqual(snapshot(), before);
 });

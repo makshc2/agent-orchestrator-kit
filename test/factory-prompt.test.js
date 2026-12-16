@@ -1,0 +1,734 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync, execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { continuePrompt, promptStep } from '../scripts/factory-prompt.mjs';
+import { quoteAnalysis } from '../scripts/factory-prompt-plan.mjs';
+import { statusReport } from '../scripts/factory-status.mjs';
+import { codexCostMicros, codexPricingFor, RATES } from '../bin/openai-cost-estimate.js';
+
+const cli = fileURLToPath(new URL('../bin/agent-orchestrator.js', import.meta.url));
+const request = (description, answers = {}, name = 'demo') => ({ name, description, answers: { mode: 'auto', ...answers } });
+const decide = (step, answer) => ({ ...step.request, analysisDecision: { offerDigest: step.offer.offerDigest, answer } });
+const approve = plan => ({ ...plan.request, confirm: plan.confirmation });
+const read = path => JSON.parse(readFileSync(path, 'utf8'));
+
+function installCodex(p, usage, reportedModel) {
+  writeFileSync(join(p.bin, 'codex'), '#!' + process.execPath + '\n' + `
+    const fs = require('node:fs');
+    const flag = name => process.argv[process.argv.indexOf(name) + 1];
+    const { kind, slot, proposals, role, remaining } = JSON.parse(fs.readFileSync(0, 'utf8').split('\\n').pop());
+    const session = kind === 'analysis' ? 'analysis-' + slot : role;
+    if (kind === 'analysis' && (role || proposals || flag('--sandbox') !== 'read-only')) process.exit(2);
+    if (proposals && (proposals.join() !== 'proposal-1,proposal-2,proposal-3' || flag('--sandbox') !== 'workspace-write')) process.exit(3);
+    fs.appendFileSync('calls', JSON.stringify([session, remaining.costMicros, flag('--model')]) + '\\n');
+    const answer = { summary: slot ? 'proposal-' + slot : 'ok', ...(role === 'Reviewer' && { verdict: 'APPROVE' }) };
+    fs.writeFileSync(flag('--output-last-message'), JSON.stringify(answer));
+    console.log(JSON.stringify({ type: 'thread.started', thread_id: session }));
+    console.log(JSON.stringify({ type: 'turn.completed', model: ${JSON.stringify(reportedModel)}, usage: ${JSON.stringify(usage)} }));
+  `, { mode: 0o700 });
+}
+
+function setSession(p, ...models) {
+  const dir = join(p.codexHome, 'sessions/2026/12/15');
+  mkdirSync(dir, { recursive: true });
+  const id = process.env.CODEX_THREAD_ID;
+  const rows = [{ type: 'session_meta', payload: { id, cwd: p.cwd } },
+    ...models.map(model => ({ type: 'turn_context', payload: { model, private: 'PRIVATE' } }))];
+  writeFileSync(join(dir, 'rollout-demo-' + id + '.jsonl'), rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+}
+
+function project(t) {
+  const cwd = mkdtempSync(join(tmpdir(), 'factory prompt '));
+  const bin = join(cwd, 'bin');
+  const config = join(cwd, 'config');
+  const store = join(cwd, '.agents/factory');
+  const calls = join(cwd, 'calls');
+  const verifier = join(cwd, '.agents/orchestrator.yaml');
+  const prices = join(cwd, 'prices');
+  const codexHome = join(cwd, 'codex-home');
+  const old = Object.fromEntries(['PATH', 'XDG_CONFIG_HOME', 'CODEX_HOME', 'CODEX_THREAD_ID'].map(key => [key, process.env[key]]));
+  t.after(() => {
+    for (const [k, v] of Object.entries(old)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    rmSync(cwd, { recursive: true, force: true });
+  });
+  mkdirSync(bin);
+  mkdirSync(join(cwd, '.agents'));
+  writeFileSync(verifier, 'verifier:\n  test_command: npm test\n');
+  execFileSync('git', ['init', '-q'], { cwd });
+  symlinkSync(execFileSync('which', ['git'], { encoding: 'utf8' }).trim(), join(bin, 'git'));
+  process.env.PATH = bin;
+  process.env.XDG_CONFIG_HOME = config;
+  process.env.CODEX_HOME = codexHome;
+  process.env.CODEX_THREAD_ID = 'fixture-thread';
+  mkdirSync(codexHome);
+  writeFileSync(join(codexHome, 'config.toml'), 'model = "gpt-6.2-sol"\n');
+  const fake = '#!' + process.execPath + '\n' + [
+    "const fs = require('node:fs');",
+    "const req = JSON.parse(fs.readFileSync(0, 'utf8').trim().split('\\n').pop());",
+    "const session = req.kind === 'analysis' ? 'analysis-' + req.slot : req.role;",
+    "fs.appendFileSync('calls', JSON.stringify([session, req.remaining.costMicros])+'\\n');",
+    "const price = req.kind === 'analysis' ? 0.02 : JSON.parse(fs.readFileSync('prices'))[req.role];",
+    "const answer = {summary: 'ok', ...(req.role === 'Reviewer' && {verdict:'APPROVE'})};",
+    "console.log(JSON.stringify({type:'result', is_error:false, session_id:session, usage:{total_tokens:12},",
+    "total_cost_usd:price, result:JSON.stringify(answer)}));",
+  ].join('\n');
+  writeFileSync(join(bin, 'claude'), fake, { mode: 0o700 });
+  writeFileSync(prices, JSON.stringify({ Quick: 0.22, Architect: 0.84, Implementer: 0.42, Reviewer: 0.21 }));
+  const options = {
+    cwd, prepareStore: () => writeFileSync(join(cwd, '.gitignore'), '.agents/factory/\n'),
+    checkPlan: () => ({ status: 0, stdout: '{"pass":true,"errors":[]}' }),
+    execute: () => {
+      if (!existsSync(join(cwd, 'approved'))) throw Error('Review required');
+      const record = { digest: 'approved', startedAt: 1, attempts: 0 };
+      writeFileSync(join(store, 'demo.json'), JSON.stringify(record));
+      return record;
+    },
+  };
+  const step = input => promptStep(input, options);
+  function run(args, input, code = 0) {
+    const child = spawnSync(process.execPath, [cli, 'factory', ...args], { cwd, input, encoding: 'utf8', timeout: 10000 });
+    assert.equal(child.status, code, child.stderr + child.stdout);
+    return child.stdout.trim();
+  }
+  return { cwd, bin, prices, verifier, store, step, run, options, codexHome,
+    log: () => existsSync(calls) ? readFileSync(calls, 'utf8').trim().split('\n').map(JSON.parse) : [] };
+}
+
+test('Codex pricing accepts only supported IDs, keeps the original rate snapshot and rounds once per call', () => {
+  for (const model of Object.keys(RATES)) assert.ok(codexPricingFor({ model }), model);
+  const usage = { tokens: 10, inputTokens: 8, cacheReadTokens: 5, outputTokens: 2 };
+  const sol = codexPricingFor({ model: 'gpt-6-sol' });
+  assert.equal(codexCostMicros(usage, sol), 27);
+  const newer = codexPricingFor({ model: 'gpt-6.2-sol' });
+  assert.equal(codexCostMicros({ ...usage, cacheReadTokens: 4 }, newer), 29);
+  const stored = codexPricingFor({ ...newer, usdPerMillion: sol.usdPerMillion });
+  assert.equal(codexCostMicros({ tokens: 10, inputTokens: 10, cacheReadTokens: 10, outputTokens: 0 }, stored), 2);
+  const snapshot = codexPricingFor({ model: 'gpt-5.3-codex-2026-02-05' });
+  assert.equal(snapshot.model, 'gpt-5.3-codex-2026-02-05');
+  assert.equal(codexCostMicros({ tokens: 40, inputTokens: 40, cacheReadTokens: 40, outputTokens: 0 }, snapshot), 7);
+  assert.equal(codexCostMicros({ ...usage, inputTokens: 4 }, sol), null);
+  assert.equal(codexCostMicros({ ...usage, cacheReadTokens: 10 }, sol), null);
+  assert.equal(codexCostMicros({ tokens: Number.MAX_SAFE_INTEGER, inputTokens: 0, outputTokens: Number.MAX_SAFE_INTEGER }, sol), null);
+  for (const model of ['gpt-6.2-sol-custom', 'gpt-5-future', 'constructor', '__proto__']) {
+    assert.equal(codexPricingFor({ model }), null);
+  }
+});
+
+test('Strict analysis adds exactly three rounded Architect lines and their token splits, leaving the ordinary quote intact', () => {
+  const baseline = { usd: 5, breakdown: { Architect: 1, Implementer: 3, Reviewer: 1 },
+    tokens: 480, codexTokens: { input: 100, output: 20 }, basis: 'mixed-rates' };
+  const context = {
+    name: 'demo', ticket: { description: 'Migration', tier: 'Strict' }, assessment: { recommended: 'Strict' },
+    settings: { ceilingUsd: 7, executors: { Architect: 'codex', Implementer: 'cursor', Reviewer: 'claude' } },
+    baseline, architectUsage: { tokens: 120, inputTokens: 100, outputTokens: 20 },
+    codexPricing: codexPricingFor({ model: 'gpt-6.2-sol', source: 'session' }),
+  };
+  const { offer, combined } = quoteAnalysis(context);
+  assert.deepEqual([offer.baselineUsd, offer.extraUsd, offer.combinedUsd, offer.ceilingUsd], [5, 3, 8, 7]);
+  assert.deepEqual(offer.codexTokens.extra, { input: 300, output: 60 });
+  assert.deepEqual(combined, { ...baseline, usd: 8, breakdown: { Architect: 4, Implementer: 3, Reviewer: 1 },
+    tokens: 840, codexTokens: { input: 400, output: 80 } });
+  assert.equal(baseline.breakdown.Architect, 1);
+  assert.deepEqual(baseline.codexTokens, { input: 100, output: 20 });
+  const unsafe = quoteAnalysis({ ...context, settings: { executors: { Architect: 'grok' } } });
+  assert.match(unsafe.reason, /лише для читання.*звичайний Strict/);
+  assert.equal(unsafe.offer, undefined);
+  const unpriced = quoteAnalysis({ ...context, baseline: { ...baseline, breakdown: { Architect: null } } });
+  assert.match(unpriced.reason, /оцінити додаткові виклики.*звичайний Strict/);
+  assert.equal(unpriced.offer, undefined);
+});
+
+test('chat asks one question, edits invalidate consent, over-budget and cancellation have no side effects', t => {
+  const p = project(t);
+  const first = p.step({ description: 'Додай пошук' });
+  assert.equal(first.field, 'mode');
+  const plan = p.step({ ...first.request, answers: { mode: 'auto' } });
+  assert.equal(plan.preview.ceilingUsd, 10);
+  assert.equal(plan.preview.tier, 'Standard');
+  const changed = p.step({ ...approve(plan), answers: { mode: 'auto', ceilingUsd: 20 } });
+  assert.equal(changed.phase, 'preview');
+  assert.notEqual(changed.confirmation, plan.confirmation);
+  const quote = p.step({ ...approve(plan), description: 'Міграція даних', answers: { mode: 'auto', files: 100 } });
+  assert.equal(quote.phase, 'analysis-decision');
+  const broad = p.step(decide(quote, 'no'));
+  assert.equal(broad.phase, 'over-budget');
+  assert.equal(broad.preview.tier, 'Strict');
+  assert.ok(broad.preview.overUsd > 0);
+  assert.equal(broad.confirmation, undefined);
+  assert.match(broad.message, /100.*\n.*ризик/);
+  assert.equal(p.step({ ...approve(plan), description: 'Виправ одрук у README.md' }).preview.tier, 'Quick');
+  const response = p.run(['prompt', 'Виправ одрук'], 'auto\nusd\n0,01\ncancel\n');
+  assert.match(response, /перевищує.*\n.*Скасовано/s);
+  assert.deepEqual(p.log(), []);
+  assert.ok(!existsSync(p.store) && !existsSync(join(p.cwd, '.gitignore')));
+});
+
+test('guided answers narrow later choices and cannot lower the risk floor', t => {
+  const p = project(t);
+  symlinkSync('claude', join(p.bin, 'cursor-agent'));
+  let step = p.step(request('Зміна тексту', { mode: 'guided' }));
+  for (const [field, value] of Object.entries({
+    files: 2, risk: 'high', Architect: 'claude', Implementer: 'cursor', Reviewer: 'claude', repairs: 3, verify: 1, ceilingUsd: '17,50',
+  })) {
+    assert.equal(step.field, field);
+    step = p.step({ ...step.request, answers: { ...step.request.answers, [field]: value } });
+  }
+  assert.equal(step.phase, 'analysis-decision');
+  assert.equal(step.offer.ceilingUsd, 17.5);
+  step = p.step(decide(step, 'no'));
+  assert.equal(step.preview.tier, 'Strict');
+  assert.equal(step.preview.ceilingUsd, 17.5);
+  assert.equal(step.preview.executors.Implementer, 'cursor');
+  assert.equal(step.preview.verify, 1);
+  assert.equal(step.preview.repairs, 3);
+  assert.throws(() => p.step(request('Міграція БД', { tier: 'Quick' })));
+  assert.throws(() => p.step(request('Перевір scripts/test.js', { tier: 'Quick' })));
+  rmSync(p.verifier);
+  assert.equal(p.step(request('Fix typo in README.md')).preview.tier, 'Standard');
+  assert.deepEqual(p.log(), []);
+});
+
+test('JSON quotes each eligible task, ignores generic approval and requires a closed, explicit decision', t => {
+  const p = project(t);
+  const json = value => JSON.parse(p.run(['prompt', '--json'], JSON.stringify(value)));
+  const task = request('Міграція даних. Так, yes, запускай 3+1');
+  const step = json({ ...task, confirm: 'yes' });
+  assert.equal(step.phase, 'analysis-decision');
+  assert.deepEqual(step.request, task);
+  assert.equal(step.suggested, undefined);
+  assert.equal(step.confirmation, undefined);
+  const { offer } = step;
+  assert.match(offer.offerDigest, /^[a-f0-9]{64}$/);
+  assert.equal(offer.name, task.name);
+  assert.equal(offer.description, task.description);
+  assert.deepEqual(offer.scope, { files: 4, highRisk: true, risks: ['migration'] });
+  assert.match(step.message, /Високий ризик \(міграція\) вимагає Strict/);
+  assert.deepEqual([offer.baselineUsd, offer.extraUsd, offer.combinedUsd, offer.ceilingUsd], [1.2, 0.66, 1.86, 10]);
+  assert.deepEqual(offer.rates.claude, { input: 3, output: 15 });
+  assert.match(step.message, /demo.*Міграція.*\$1\.20.*\$0\.66.*\$1\.86.*\$10\.00.*3\+1.*так\/ні/s);
+  const approved = json(decide(step, 'yes'));
+  assert.equal(approved.phase, 'preview');
+  assert.deepEqual(approved.request, decide(step, 'yes'));
+  assert.equal(approved.preview.initialUsd, 1.86);
+  assert.notEqual(approved.confirmation, offer.offerDigest);
+  for (const analysisDecision of [undefined, '', '  ', { offerDigest: offer.offerDigest, answer: ' ' }]) {
+    assert.deepEqual(p.step({ ...approve(approved), analysisDecision }), step);
+  }
+  for (const analysisDecision of ['yes', {}, { answer: 'yes' }, { offerDigest: 12, answer: 'yes' },
+    { offerDigest: offer.offerDigest, answer: 'так' }, { ...approved.request.analysisDecision, extra: true }]) {
+    assert.throws(() => p.step({ ...task, analysisDecision }), /offerDigest/);
+  }
+  assert.throws(() => p.step(request(task.description, { analysisDecision: approved.request.analysisDecision })));
+  const no = p.step({ ...decide(step, 'no'), confirm: approved.confirmation });
+  assert.equal(no.phase, 'preview');
+  assert.equal(no.request.analysisDecision.answer, 'no');
+  assert.equal(no.preview.initialUsd, 1.2);
+  assert.notEqual(no.confirmation, approved.confirmation);
+  assert.equal(p.step({ ...decide(step, 'yes'), confirm: no.confirmation }).phase, 'preview');
+  assert.deepEqual(p.log(), []);
+  assert.ok(!existsSync(p.store));
+});
+
+test('Quick, Standard and manual Strict upgrades skip analysis and reject forced opt-ins', t => {
+  const p = project(t);
+  const { analysisDecision } = decide(p.step(request('Migration')), 'yes');
+  for (const task of [request('Fix typo'), request('Add search'), request('Fix typo', { tier: 'Strict' }),
+    request('Add search', { tier: 'Strict' })]) {
+    const plan = p.step(task);
+    assert.equal(plan.phase, 'preview');
+    assert.equal(plan.offer, undefined);
+    assert.throws(() => p.step({ ...approve(plan), analysisDecision }), /3\+1 недоступний/);
+  }
+  assert.deepEqual(p.log(), []);
+  assert.ok(!existsSync(p.store));
+});
+
+test('wide sensitive scope shows all matching paths before consent and can be narrowed from the quote', t => {
+  const p = project(t);
+  const paths = ['app', 'docs', 'profiles', 'scripts', 'templates', 'web'].map(dir => {
+    mkdirSync(join(p.cwd, dir));
+    const path = dir + '/README.md';
+    writeFileSync(join(p.cwd, path), '');
+    return path;
+  });
+  execFileSync('git', ['add', ...paths], { cwd: p.cwd });
+  const description = 'Виправ одрук у README.md';
+  const step = p.step(request(description));
+  assert.equal(step.phase, 'analysis-decision');
+  assert.equal(step.offer.scope.files, 6);
+  assert.deepEqual(step.offer.scope.paths, paths);
+  assert.match(step.offer.reasons.join(' '), /Широка зміна.*чутливі шляхи.*Strict/);
+  const result = p.run(['prompt', description], 'auto\nscope\nВиправ одрук у app/README.md\ncancel\n');
+  assert.match(result, /файлів — 6.*scripts\/README\.md.*чутливі шляхи.*Додати аналіз.*Уточніть опис.*Quick.*Скасовано/s);
+  assert.equal(result.match(/Додати аналіз 3\+1/g).length, 1);
+  assert.deepEqual(p.log(), []);
+  assert.ok(!existsSync(p.store));
+});
+
+test('when only the extra forecast overflows, keep the priced ordinary Strict preview and provider', t => {
+  const p = project(t);
+  installCodex(p, {});
+  const rates = RATES['gpt-6.2-sol'];
+  try {
+    RATES['gpt-6.2-sol'] = { input: 1e11, cacheRead: 1e11, output: 1e11 };
+    const plan = p.step(request('Migration', { Architect: 'codex', ceilingUsd: 8e9 }));
+    assert.equal(plan.phase, 'preview');
+    assert.equal(plan.offer, undefined);
+    assert.match(plan.message, /3\+1 недоступний.*оцінити додаткові виклики.*звичайний Strict/);
+    assert.equal(plan.preview.executors.Architect, 'codex');
+    assert.equal(plan.preview.forecast.breakdown.Architect, 4.5e9);
+    assert.equal(plan.preview.forecast.tokens, 180000);
+    assert.deepEqual(p.log(), []);
+  } finally { RATES['gpt-6.2-sol'] = rates; }
+});
+
+test('mixed Codex quotes add the planning forecast once and only for a Codex Architect', t => {
+  const p = project(t);
+  installCodex(p, {});
+  const step = p.step(request('Migration', { Architect: 'codex' }));
+  const { offer } = step;
+  assert.equal(offer.basis, 'mixed-rates');
+  assert.deepEqual(offer.codexPricing, codexPricingFor({ model: 'gpt-6.2-sol', source: 'config' }));
+  assert.deepEqual(offer.codexTokens, {
+    baseline: { input: 38250, output: 6750 }, extra: { input: 114750, output: 20250 },
+    combined: { input: 153000, output: 27000 },
+  });
+  assert.match(step.message, /gpt-6\.2-sol.*config\.toml.*\$2.*\$0\.1.*\$10.*114750.*20250.*153000.*27000/s);
+  const ordinary = p.step(decide(step, 'no')).preview;
+  assert.deepEqual(ordinary.forecast.breakdown, { Architect: 0.15, Implementer: 0.72, Reviewer: 0.26 });
+  assert.equal(ordinary.forecast.usd, 1.13);
+  assert.equal(ordinary.forecast.tokens, 180000);
+  assert.deepEqual(ordinary.forecast.codexTokens, offer.codexTokens.baseline);
+  const selected = p.step(decide(step, 'yes'));
+  const enhanced = selected.preview;
+  assert.deepEqual(enhanced.forecast.breakdown, { ...ordinary.forecast.breakdown, Architect: 0.6 });
+  assert.equal(enhanced.forecast.usd, 1.58);
+  assert.equal(enhanced.forecast.tokens, 315000);
+  assert.deepEqual(enhanced.forecast.codexTokens, offer.codexTokens.combined);
+  assert.deepEqual(p.step(selected.request), selected);
+  const other = p.step(request('Migration', { Reviewer: 'codex' }));
+  assert.deepEqual(other.offer.codexTokens.extra, { input: 0, output: 0 });
+  assert.deepEqual(other.offer.codexTokens.combined, other.offer.codexTokens.baseline);
+  assert.deepEqual(p.log(), []);
+});
+
+test('two approvals launch three priced Codex analyses and synthesis, then independent Claude roles after review', t => {
+  const p = project(t);
+  installCodex(p, { input_tokens: 10000, cached_input_tokens: 8000, output_tokens: 1000 }, 'gpt-6.2-sol');
+  const strict = name => p.step(request('Migration', { Architect: 'codex' }, name));
+  const ordinary = p.step(decide(strict('ordinary'), 'no'));
+  const single = p.step(approve(ordinary));
+  assert.equal(single.phase, 'review');
+  assert.equal(single.usd.codexEstimatedUsd, 0.0148);
+  assert.deepEqual(p.log().map(row => row[0]), ['Architect']);
+  const step = strict('demo');
+  const plan = p.step(decide(step, 'yes'));
+  assert.equal(plan.phase, 'preview');
+  assert.equal(p.log().length, 1);
+  assert.ok(!existsSync(join(p.store, 'workflows/demo.json')));
+  const first = p.step(approve(plan));
+  assert.equal(first.phase, 'review', JSON.stringify(first));
+  assert.deepEqual(p.log().slice(1, 4).map(row => row[0]).sort(), ['analysis-1', 'analysis-2', 'analysis-3']);
+  assert.equal(p.log()[4][0], 'Architect');
+  assert.deepEqual(p.log().map(row => row[2]), Array(5).fill('gpt-6.2-sol'));
+  assert.deepEqual(first.analysis.slots.map(row => row.costMicros), [14800, 14800, 14800]);
+  assert.equal(first.analysis.synthesis.costMicros, 14800);
+  assert.deepEqual(first.usage, { tokens: 44000, costMicros: 59200 });
+  assert.equal(first.usd.spentUsd, 0.0592);
+  assert.equal(first.usd.codexEstimatedUsd, 4 * single.usd.codexEstimatedUsd);
+  const limits = read(join(p.store, 'prompts/demo/limits.json'));
+  assert.deepEqual(limits, { repairs: 2, costMicros: 10000000, initialCostMicros: 1580000 });
+  assert.deepEqual(read(join(p.store, 'workflows/demo.json')).prompt, { limits, analysisDecision: plan.request.analysisDecision });
+  const ticket = name => read(join(p.store, 'prompts', name, 'ticket.json'));
+  assert.deepEqual(ticket('demo').taskBudget, ticket('ordinary').taskBudget);
+  assert.deepEqual(statusReport(p.cwd, 'demo').taskBudget.usd, first.usd);
+  assert.equal(continuePrompt('demo', p.options).phase, 'blocked');
+  assert.throws(() => p.step(approve(plan)), /вже існує/);
+  assert.equal(p.log().length, 5);
+  mkdirSync(join(p.cwd, 'openspec/changes/demo'), { recursive: true });
+  writeFileSync(join(p.cwd, 'openspec/changes/demo/tasks.md'), '- [ ] 1.1 Task');
+  writeFileSync(join(p.cwd, 'approved'), '');
+  const done = continuePrompt('demo', p.options);
+  assert.equal(done.phase, 'verify');
+  assert.equal(done.usd.spentUsd, 0.6892);
+  assert.equal(done.usd.codexEstimatedUsd, 0.0592);
+  assert.deepEqual(p.log().slice(5).map(row => row[0]), ['Implementer', 'Reviewer']);
+  assert.deepEqual(statusReport(p.cwd, 'demo').taskBudget.usd, done.usd);
+});
+
+test('scope, workspace, route, model, price, binary, verifier and limits bind both approvals', t => {
+  const p = project(t);
+  installCodex(p, {});
+  const step = p.step(request('Migration', { Architect: 'codex', ceilingUsd: 10 }));
+  const approved = approve(p.step(decide(step, 'yes')));
+  const { answers } = approved;
+  const stale = (input, options = p.options) => {
+    const next = promptStep(input, options);
+    assert.equal(next.phase, 'analysis-decision');
+    assert.notEqual(next.offer.offerDigest, step.offer.offerDigest);
+    assert.equal(next.confirmation, undefined);
+    assert.equal(next.request.analysisDecision, undefined);
+    assert.equal(next.request.confirm, undefined);
+  };
+  for (const patch of [{ name: 'other' }, { description: 'Migration to v2' },
+    ...[{ files: 8 }, { repairs: 0 }, { verify: 1 }, { ceilingUsd: 15 }, { Architect: 'claude' },
+      { Reviewer: 'codex' }].map(change => ({ answers: { ...answers, ...change } }))]) {
+    stale({ ...approved, ...patch });
+  }
+  const equivalent = p.step({ ...step.request, answers: { ceilingUsd: '10,00', Architect: 'codex', mode: 'auto' } });
+  assert.equal(equivalent.offer.offerDigest, step.offer.offerDigest);
+  const second = join(p.cwd, 'other');
+  mkdirSync(join(second, '.agents'), { recursive: true });
+  writeFileSync(join(second, '.agents/orchestrator.yaml'), readFileSync(p.verifier));
+  stale(approved, { ...p.options, cwd: second });
+  const rates = RATES['gpt-6.2-sol'];
+  const originalCacheRate = rates.cacheRead;
+  try {
+    rates.cacheRead = 0.2;
+    stale(approved);
+  } finally { rates.cacheRead = originalCacheRate; }
+  setSession(p, 'gpt-6.3-astra');
+  stale(approved);
+  rmSync(join(p.codexHome, 'sessions'), { recursive: true });
+  writeFileSync(p.verifier, 'verifier:\n  test_command: node --test\n');
+  stale(approved);
+  writeFileSync(p.verifier, 'verifier:\n  test_command: npm test\n');
+  installCodex(p, { input_tokens: 3 });
+  stale(approved);
+  assert.deepEqual(p.log(), []);
+  assert.ok(!existsSync(p.store));
+});
+
+test('an over-budget 3+1 estimate can be declined at the same cap and only the ordinary approval launches', t => {
+  const p = project(t);
+  const step = p.step(request('Migration', { ceilingUsd: 1.5 }));
+  const over = p.step(decide(step, 'yes'));
+  assert.equal(over.phase, 'over-budget');
+  assert.equal(over.preview.overUsd, 0.36);
+  assert.equal(over.preview.initialUsd, 1.5);
+  assert.equal(over.confirmation, undefined);
+  assert.equal(p.step({ ...over.request, confirm: step.offer.offerDigest }).phase, 'over-budget');
+  const ordinary = p.step(decide(step, 'no'));
+  assert.equal(ordinary.preview.ceilingUsd, 1.5);
+  assert.equal(ordinary.preview.overUsd, 0);
+  assert.equal(ordinary.preview.initialUsd, 1.2);
+  assert.deepEqual(p.log(), []);
+  assert.equal(p.step(approve(ordinary)).phase, 'review');
+  assert.deepEqual(p.log().map(row => row[0]), ['Architect']);
+  assert.deepEqual(read(join(p.store, 'workflows/demo.json')).prompt, {
+    repairs: 2, costMicros: 1500000, initialCostMicros: 1200000,
+  });
+});
+
+test('interactive auto and guided quote without defaults, repeat blanks, cancel on EOF, reset edits and allow decline', t => {
+  const p = project(t);
+  const run = lines => p.run(['prompt', 'Міграція даних'], lines.join('\n') + '\n');
+  const repeated = run(['auto', '', '1']);
+  assert.equal(repeated.match(/Додати аналіз 3\+1/g).length, 3);
+  assert.match(repeated, /Міграція даних.*\$1\.20.*\$0\.66.*\$1\.86.*\$10\.00.*Скасовано/s);
+  assert.doesNotMatch(repeated, /Запустити|\[так\]|\[ні\]/);
+  assert.match(run(['auto', 'скасувати']), /Скасовано/);
+  assert.match(run(['auto', 'yes']), /Обрано 3\+1.*Запустити.*Скасовано/s);
+  const guided = run(['guided', '', '', '', '1.50', 'так', 'ні', 'cancel']);
+  assert.match(guided, /Скільки файлів.*\$1\.50.*Додати аналіз.*перевищує.*\$0\.36.*Звичайний Strict.*Запустити.*Скасовано/s);
+  const changed = run(['auto', 'yes', 'usd', '10', 'no', 'scope', 'Migration', 'yes', 'edit', '', '', '', '', 'cancel']);
+  assert.equal(changed.match(/Додати аналіз 3\+1/g).length, 4);
+  assert.deepEqual(p.log(), []);
+  assert.ok(!existsSync(p.store));
+});
+
+test('interactive 3+1 needs two explicit approvals and stops after synthesis with an unknown price', t => {
+  const p = project(t);
+  writeFileSync(p.prices, '{}');
+  const result = p.run(['prompt', 'Migration'], 'auto\nтак\nyes\n', 1);
+  assert.match(result, /Додати аналіз 3\+1.*Обрано 3\+1.*Запустити.*Вартість виклику невідома/s);
+  const calls = p.log().map(row => row[0]);
+  assert.deepEqual(calls.slice(0, 3).sort(), ['analysis-1', 'analysis-2', 'analysis-3']);
+  assert.deepEqual(calls.slice(3), ['Architect']);
+});
+
+test('CLI saves one user default and isolates a single Quick override, never replays confirmation', t => {
+  const p = project(t);
+  assert.equal(p.run(['ceiling']), '$10.00');
+  assert.equal(p.run(['ceiling', '19.50']), '$19.50');
+  for (const bad of ['0', '2.345', 'NaN', '1e2', '9007199255']) p.run(['ceiling', bad], undefined, 1);
+  const json = (value, code) => JSON.parse(p.run(['prompt', '--json'], JSON.stringify(value), code));
+  const plan = json(request('Fix README.md', { ceilingUsd: 1 }));
+  assert.equal(plan.preview.ceilingUsd, 1);
+  assert.equal(json(request('Other task')).preview.ceilingUsd, 19.5);
+  const result = json(approve(plan));
+  assert.equal(result.phase, 'quick');
+  assert.equal(result.usd.spentUsd, 0.22);
+  assert.equal(result.usd.ceilingUsd, 1);
+  assert.equal(p.run(['ceiling']), '$19.50');
+  p.run(['prompt', '--json'], JSON.stringify(approve(plan)), 1);
+  assert.equal(p.log().length, 1);
+  assert.equal(statSync(join(p.store, 'prompts/demo/ticket.json')).mode & 0o777, 0o600);
+  assert.equal(read(join(p.store, 'workflows/demo.json')).tier, 'Quick');
+  const status = JSON.parse(p.run(['status', 'demo', '--json']));
+  assert.equal(status.quickCall.usd.spentUsd, 0.22);
+  assert.doesNotMatch(status.operator.operatorAction, /opsx:quick/);
+});
+
+test('confirmation dispatches, pauses for review, grows the allocation and sums every role once', t => {
+  const p = project(t);
+  const plan = p.step(request('Додай пошук', { ceilingUsd: 2 }));
+  const output = p.step(approve(plan));
+  assert.equal(output.phase, 'review', JSON.stringify(output));
+  assert.match(output.operator.operatorAction, /prompt --continue demo/);
+  assert.equal(output.usd.spentUsd, 0.84);
+  assert.ok(output.usd.allocatedUsd > output.usd.initialUsd);
+  assert.equal(continuePrompt('demo', p.options).phase, 'blocked');
+  assert.equal(p.log().length, 1);
+  mkdirSync(join(p.cwd, 'openspec/changes/demo'), { recursive: true });
+  writeFileSync(join(p.cwd, 'openspec/changes/demo/tasks.md'), '- [ ] 1.1 Task');
+  writeFileSync(join(p.cwd, 'approved'), '');
+  const done = continuePrompt('demo', p.options);
+  assert.equal(done.phase, 'verify', JSON.stringify(done));
+  assert.equal(done.usd.spentUsd, 1.47);
+  assert.equal(done.usd.remainingUsd, 0.53);
+  assert.deepEqual(p.log().map(([role]) => role), ['Architect', 'Implementer', 'Reviewer']);
+  assert.deepEqual(statusReport(p.cwd, 'demo').taskBudget.usd, done.usd);
+  assert.equal(continuePrompt('demo', p.options).phase, 'verify');
+  assert.equal(p.log().length, 3);
+});
+
+test('unknown cost and overspend stop before another role, with no replay', t => {
+  const p = project(t);
+  for (const [name, price] of [['unknown', null], ['over', 14], ['exact', 10]]) {
+    writeFileSync(p.prices, JSON.stringify({ Architect: price }));
+    const result = p.step(approve(p.step(request('Додай пошук', {}, name))));
+    assert.equal(result.phase, 'budget', JSON.stringify(result));
+    assert.equal(result.usd.spentUsd, price);
+    assert.equal(continuePrompt(name, p.options).phase, 'budget');
+  }
+  assert.equal(p.log().length, 3);
+});
+
+test('active Codex model changes require fresh consent, then stay pinned across independent review', t => {
+  const p = project(t);
+  installCodex(p, { input_tokens: 100000, cached_input_tokens: 80000, output_tokens: 10000, reasoning_output_tokens: 5000 });
+  setSession(p, 'gpt-6.2-sol');
+  const old = p.step(request('Додай пошук'));
+  assert.equal(old.preview.codexPricing.model, 'gpt-6.2-sol');
+  setSession(p, 'gpt-6.2-sol', 'gpt-6.3-astra');
+  const plan = p.step(approve(old));
+  assert.equal(plan.phase, 'preview');
+  assert.notEqual(plan.confirmation, old.confirmation);
+  assert.deepEqual(p.log(), []);
+  assert.ok(!existsSync(p.store));
+  assert.deepEqual(plan.preview.codexPricing, {
+    model: 'gpt-6.3-astra', source: 'session', usdPerMillion: { input: 8, cacheRead: 0.4, output: 40 },
+  });
+  assert.doesNotMatch(JSON.stringify(plan), /PRIVATE|fixture-thread|codex-home/);
+  assert.match(plan.message, /gpt-6\.3-astra.*\$8.*\$0\.4.*\$40/);
+  assert.deepEqual(Object.values(plan.preview.executors), ['codex', 'codex', 'codex']);
+  assert.equal(plan.preview.forecast.basis, 'model-rates');
+  assert.deepEqual(plan.preview.forecast.codexTokens, { input: 100937, output: 17813 });
+  assert.match(plan.message, /вхідних.*вихідних токенів без знижки за кеш/);
+  assert.ok(plan.preview.forecast.usd > old.preview.forecast.usd);
+  assert.equal(p.step(request('Додай пошук', { ceilingUsd: 1 })).phase, 'over-budget');
+  const first = p.step(approve(plan));
+  assert.equal(first.phase, 'review');
+  assert.equal(first.usd.codexEstimatedUsd, 0.592);
+  const file = join(p.store, 'agents/demo.json');
+  const saved = readFileSync(file, 'utf8');
+  const altered = JSON.parse(saved);
+  altered.codexPricing.usdPerMillion.input = 2;
+  writeFileSync(file, JSON.stringify(altered));
+  assert.equal(continuePrompt('demo', p.options).phase, 'blocked');
+  assert.equal(p.log().length, 1);
+  writeFileSync(file, saved);
+  setSession(p, 'gpt-6.1-terra');
+  const later = p.step(request('Fix typo', {}, 'later'));
+  assert.equal(later.preview.codexPricing.model, 'gpt-6.1-terra');
+  assert.equal(later.preview.forecast.usd, 0.04);
+  mkdirSync(join(p.cwd, 'openspec/changes/demo'), { recursive: true });
+  writeFileSync(join(p.cwd, 'openspec/changes/demo/tasks.md'), '- [ ] 1.1 Task');
+  writeFileSync(join(p.cwd, 'approved'), '');
+  const done = continuePrompt('demo', p.options);
+  assert.equal(done.phase, 'verify');
+  assert.equal(done.usd.spentUsd, 1.776);
+  assert.equal(done.usd.remainingUsd, 8.224);
+  assert.equal(done.codexEstimate.estimatedMicros, 1776000);
+  assert.equal(done.codexEstimate.model, 'gpt-6.3-astra');
+  assert.deepEqual(statusReport(p.cwd, 'demo').agents.codexEstimate, done.codexEstimate);
+  assert.match(p.run(['status', 'demo', '--live']), /gpt-6\.3-astra.*\$1\.776/);
+  assert.deepEqual(statusReport(p.cwd, 'demo').taskBudget.usd, done.usd);
+  assert.deepEqual(continuePrompt('demo', p.options).usage, done.usage);
+  assert.deepEqual(p.log().map(row => row[2]), Array(3).fill('gpt-6.3-astra'));
+  assert.equal(p.step(approve(later)).usd.spentUsd, 0.074);
+  assert.equal(p.log().at(-1)[2], 'gpt-6.1-terra');
+});
+
+test('unknown model or missing model cannot silently use fallback rates, a different session or Claude', t => {
+  const p = project(t);
+  installCodex(p, { input_tokens: 2, output_tokens: 3 });
+  setSession(p, 'gpt-5-unknown');
+  const unknown = p.step(request('Fix typo'));
+  assert.equal(unknown.phase, 'unavailable');
+  assert.match(unknown.message, /gpt-5-unknown/);
+  assert.equal(unknown.confirmation, undefined);
+  const explicit = p.step(request('Fix typo', { Quick: 'claude' }));
+  assert.equal(explicit.preview.executors.Quick, 'claude');
+  assert.equal(explicit.preview.codexPricing, undefined);
+  process.env.CODEX_THREAD_ID = 'different';
+  rmSync(join(p.codexHome, 'config.toml'));
+  const missing = p.step(request('Fix typo', { Quick: 'codex' }));
+  assert.equal(missing.phase, 'unavailable');
+  assert.match(missing.message, /config\.toml/);
+  assert.deepEqual(p.log(), []);
+  assert.ok(!existsSync(p.store));
+});
+
+test('Quick rounds sub-microdollar Codex estimates up and never treats missing usage as free', t => {
+  const p = project(t);
+  rmSync(join(p.bin, 'claude'));
+  for (const [name, usage, expected] of [
+    ['tiny', { input_tokens: 1, cached_input_tokens: 1, output_tokens: 0 }, 1],
+    ['uncached', { input_tokens: 2, output_tokens: 3 }, 34],
+    ['missing', null, null],
+    ['over', { input_tokens: 0, output_tokens: 1100000 }, 11000000],
+  ]) {
+    installCodex(p, usage);
+    const plan = p.step(request('Fix typo', {}, name));
+    assert.equal(plan.preview.codexPricing.source, 'config');
+    const result = p.step(approve(plan));
+    assert.equal(result.codexEstimate.model, 'gpt-6.2-sol');
+    assert.equal(result.phase, expected === null || expected > 10000000 ? 'budget' : 'quick');
+    assert.equal(result.usage.costMicros, expected);
+    assert.deepEqual(statusReport(p.cwd, name).quickCall.usd, result.usd);
+  }
+});
+
+test('a Quick model conflict keeps the approved model visible with unknown cost and no replay', t => {
+  const p = project(t);
+  setSession(p, 'gpt-6.3-astra');
+  installCodex(p, { input_tokens: 20000, output_tokens: 1000 }, 'gpt-6.2-sol');
+  const result = p.step(approve(p.step(request('Fix typo'))));
+  assert.equal(result.phase, 'uncertain');
+  assert.equal(result.usd.spentUsd, null);
+  assert.equal(result.usd.codexEstimatedUsd, null);
+  assert.equal(result.codexEstimate.model, 'gpt-6.3-astra');
+  assert.deepEqual(statusReport(p.cwd, 'demo').quickCall.codexEstimate, result.codexEstimate);
+  assert.doesNotMatch(JSON.parse(p.run(['resume', 'demo'])).next, /opsx:quick/);
+  assert.equal(p.log().length, 1);
+});
+
+test('mixed billing keeps estimates separate and blocks the next role at the exact USD cap', t => {
+  const p = project(t);
+  installCodex(p, { input_tokens: 10000, cached_input_tokens: 0, output_tokens: 14000 });
+  const plan = p.step(request('Додай пошук', { Implementer: 'codex', ceilingUsd: 1 }));
+  assert.deepEqual(plan.preview.forecast.codexTokens, { input: 58437, output: 10313 });
+  assert.equal(p.step(approve(plan)).phase, 'review');
+  mkdirSync(join(p.cwd, 'openspec/changes/demo'), { recursive: true });
+  writeFileSync(join(p.cwd, 'openspec/changes/demo/tasks.md'), '- [ ] 1.1 Task');
+  writeFileSync(join(p.cwd, 'approved'), '');
+  const stop = continuePrompt('demo', p.options);
+  assert.equal(stop.phase, 'budget');
+  assert.equal(stop.usd.spentUsd, 1);
+  assert.equal(stop.usd.codexEstimatedUsd, 0.16);
+  assert.equal(stop.usd.remainingUsd, 0);
+  assert.deepEqual(statusReport(p.cwd, 'demo').taskBudget.usd, stop.usd);
+  assert.deepEqual(p.log().map(row => row[0]), ['Architect', 'Implementer']);
+});
+
+test('scope comes from tracked paths and the description, missing providers never trigger a launch', t => {
+  const p = project(t);
+  mkdirSync(join(p.cwd, 'scripts'));
+  writeFileSync(join(p.cwd, 'scripts/demo.js'), '');
+  execFileSync('git', ['add', 'scripts/demo.js'], { cwd: p.cwd });
+  assert.equal(p.step(request('Fix typo in demo.js')).preview.tier, 'Standard');
+  assert.equal(p.step(request('Зміни 100 файлів')).phase, 'over-budget');
+  const unclear = p.step(request('Виправ це'));
+  assert.equal(unclear.preview.forecast, null);
+  assert.equal(unclear.preview.overUsd, null);
+  assert.match(unclear.message, /Уточніть опис/);
+  rmSync(join(p.bin, 'claude'));
+  assert.equal(p.step(request('Fix typo')).phase, 'unavailable');
+  assert.ok(!existsSync(p.store));
+});
+
+test('a Quick call with no price remains unknown after resume and status', t => {
+  const p = project(t);
+  writeFileSync(p.prices, '{}');
+  const result = p.step(approve(p.step(request('Fix typo'))));
+  assert.equal(result.phase, 'budget');
+  assert.equal(result.usd.spentUsd, null);
+  assert.doesNotMatch(JSON.parse(p.run(['resume', 'demo'])).next, /opsx:quick/);
+  assert.equal(statusReport(p.cwd, 'demo').quickCall.usd.remainingUsd, null);
+  assert.equal(p.log().length, 1);
+});
+
+test('confirmed plan rejects unsafe storage and changed limits without invoking a provider', t => {
+  const p = project(t);
+  const plan = p.step(request('Додай пошук'));
+  mkdirSync(p.store);
+  symlinkSync(p.bin, join(p.store, 'prompts'));
+  assert.throws(() => p.step(approve(plan)));
+  rmSync(join(p.store, 'prompts'));
+  assert.equal(p.step(approve(plan)).phase, 'review');
+  const limits = join(p.store, 'prompts/demo/limits.json');
+  writeFileSync(limits, JSON.stringify({ ...read(limits), costMicros: 50000000 }));
+  assert.equal(continuePrompt('demo', p.options).phase, 'blocked');
+  assert.equal(p.log().length, 1);
+});
+
+test('only confirmed Standard launch and continuation consume learning drafts, with unchanged calls and USD', t => {
+  const p = project(t);
+  const dir = join(p.cwd, 'openspec');
+  const incidents = ['first', 'second'].flatMap(topic => ['one', 'two'].map(source => ({
+    topic, source, role: 'Implementer', path: 'test', rule: 'Check ' + topic + '.', ref: topic, kind: 'review',
+    example: 'Missed ' + source + '.', reason: 'Repeated oversight.', benefit: 'Cover both.',
+  })));
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'learning.json'), JSON.stringify({ version: 1, incidents }));
+  const cache = join(p.store, 'learning/cache.json');
+  const plan = p.step(request('Додай пошук', { ceilingUsd: 2 }));
+  assert.equal(plan.preview.tier, 'Standard');
+  assert.equal(plan.learningSuggestion, undefined);
+  assert.equal(p.step(request('Migration')).phase, 'analysis-decision');
+  assert.equal(existsSync(cache), false);
+  const start = p.step(approve(plan));
+  assert.equal(start.phase, 'review');
+  assert.equal(start.learningSuggestion.mode, 'draft-only');
+  const first = start.learningSuggestion.draft.digest;
+  assert.deepEqual(read(cache).announced, [first]);
+  assert.equal(statusReport(p.cwd, 'demo').learningSuggestion, undefined);
+  assert.deepEqual(read(cache).announced, [first]);
+  mkdirSync(join(dir, 'changes/demo'), { recursive: true });
+  writeFileSync(join(dir, 'changes/demo/tasks.md'), '- [ ] 1.1 Task');
+  writeFileSync(join(p.cwd, 'approved'), '');
+  const continued = continuePrompt('demo', p.options);
+  assert.equal(continued.phase, 'verify');
+  assert.equal(continued.usd.spentUsd, 1.47);
+  const second = continued.learningSuggestion.draft.digest;
+  assert.notEqual(first, second);
+  assert.deepEqual(read(cache).announced, [first, second]);
+  assert.equal(continuePrompt('demo', p.options).learningSuggestion, undefined);
+  assert.deepEqual(p.log().map(([role]) => role), ['Architect', 'Implementer', 'Reviewer']);
+});
+
+test('Quick prompt skips malformed learning inputs and chat instructions keep corrections separate from confirmation', t => {
+  const p = project(t);
+  mkdirSync(join(p.cwd, 'openspec'));
+  writeFileSync(join(p.cwd, 'openspec/learning.json'), '{PRIVATE');
+  const quick = p.step(approve(p.step(request('Fix README.md'))));
+  assert.equal(quick.phase, 'quick');
+  assert.equal(quick.learningWarning, undefined);
+  assert.equal(quick.learningSuggestion, undefined);
+  assert.equal(existsSync(join(p.store, 'learning')), false);
+  const text = readFileSync(new URL('../templates/.agents/commands/factory-prompt.md', import.meta.url), 'utf8');
+  const [intake, corrections] = text.split('## Ongoing corrections\n');
+  assert.match(intake, /explicit approval of the selected preview/);
+  assert.match(corrections, /after chat restore/);
+  assert.match(corrections, /outer run, verify, resume, confirmed launch, continuation or correction/);
+  assert.doesNotMatch(corrections, /factory prompt --|learning decide/);
+});

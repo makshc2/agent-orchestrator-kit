@@ -1,10 +1,11 @@
-import { factory, runKit } from './factory.mjs';
+import { checkDesign, designDigest, factory, readPlan, runKit } from './factory.mjs';
+import { collectCheckFailures, withLearning, printLearning } from '../bin/factory-learning.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { createBudget, checkBudget } from './factory-task-budget.mjs';
+import { analysisConsent, createBudget, checkBudget, checkedAgents, normalizeLimits } from './factory-task-budget.mjs';
 import { triage, tiers } from './factory-triage.mjs';
 import {
   SCRIPT_PREFIX, clearHold, closeStale, factoryStatus, guardLive, markRunning, operatorFor, readHold,
@@ -81,6 +82,17 @@ function save(file, state) {
   renameSync(tmp, file);
 }
 
+// Called under the Factory run lock. An interrupted Quick session must not be dispatched again.
+export function recordQuickCall(file, call) {
+  const state = load(file);
+  if (state.tier !== 'Quick' || !state.prompt || state.phase !== 'quick'
+      || (call.phase === 'pending' ? state.quickCall !== undefined : state.quickCall?.phase !== 'pending')) {
+    throw Error('Invalid Quick session');
+  }
+  state.quickCall = call;
+  save(file, state);
+}
+
 function currentChecks(cwd, name) {
   const result = runKit(cwd, 'hooks', 'report', '--change', name, '--json');
   if (result.status !== 0) return [];
@@ -113,9 +125,35 @@ function sameRun(state, record) {
     && state.run.startedAt === record.startedAt);
 }
 
+function reservedFailure(cwd, name, file, factoryFile, state, result) {
+  try {
+    return result.passed === false && result.planDrift === false && sameRun(state, result)
+      && positive(result.startedAt) && positive(result.attempts) && result.attempts === state.reservation + 1
+      && isDeepStrictEqual(load(file), state) && isDeepStrictEqual(load(factoryFile), result)
+      && readPlan(join(cwd, 'openspec/changes', name)).digest === result.digest;
+  } catch { return false; }
+}
+
+function checkSynthesis(state, agents, reviewed) {
+  if (!state.prompt?.analysisDecision) return;
+  if (!agents) throw Error('Missing analysis checkpoint');
+  // During a token increase the conductor rechecks the approved plan before
+  // replacing the durable budget checkpoint with its resumed code phase.
+  const resumingCode = agents.phase === 'budget' && sameRun(state, agents.plan)
+    && ['Implementer', 'Reviewer', 'verify'].includes(agents.budgetResume);
+  // A manual review can finish an already started run after a lost code reply.
+  // It must never authorize another start or resolve the outstanding charge.
+  const manualVerify = reviewed && agents.phase === 'uncertain' && sameRun(state, agents.plan)
+    && ['Implementer', 'Reviewer'].includes(agents.reserved);
+  if (agents.taskBudget.charges[1]?.outcome !== 'ok'
+      || (!resumingCode && !manualVerify && !['review', 'Implementer', 'Reviewer', 'verify'].includes(agents.phase))) {
+    throw Error('A completed 3+1 plan is required before reviewed start');
+  }
+}
+
 export function workflow([action, name, ...args], {
-  cwd = root, execute = args => factory(args, cwd), report = id => currentChecks(cwd, id),
-  prepareStore, commandPrefix = '',
+  cwd = root, execute = (args, onFailure) => factory(args, cwd, undefined, onFailure), report = id => currentChecks(cwd, id),
+  prepareStore, commandPrefix = '', prompt, design,
 } = {}) {
   if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name ?? '') || name.length > 100 || name === 'archive') throw Error('Invalid name');
   const reviewed = action === 'verify' && args.length === 1 && args[0] === '--reviewed';
@@ -142,6 +180,8 @@ export function workflow([action, name, ...args], {
   const state = action === 'intake' ? intake(found, prior) : prior;
   if (!state) throw Error('Run intake first');
   guardLive(cwd, name, shown);
+  // Reject a damaged budget before even closing a stale call or lifting a hold.
+  const agents = checkedAgents(cwd, name, prior);
   prepareStore?.(cwd);
   const hold = readHold(cwd, name);
   if (hold && action !== 'intake' && action !== 'resume') {
@@ -150,6 +190,8 @@ export function workflow([action, name, ...args], {
   if (action === 'resume') closeStale(cwd, name);
   const quick = state.tier === 'Quick';
   const strict = state.tier === 'Strict';
+  const learning = (strict || state.tier === 'Standard') && (action === 'verify' || action === 'resume');
+  let failure;
   const launch = commandPrefix + 'verify ' + name + (strict ? ' --reviewed' : '');
 
   // Closes the call record of this verify once; a no-op for every other command.
@@ -158,6 +200,7 @@ export function workflow([action, name, ...args], {
   function finish(phase, next, failed = false, why) {
     state.phase = phase;
     save(file, state);
+    const recordingFailed = Boolean(failure) && !collectCheckFailures(cwd, name, failure.cases, failure.reportFingerprint);
     settle();
     const { tier, reason, attempts, budget } = state;
     const result = { tier, reason, attempts, budget, phase, next, failed };
@@ -171,7 +214,7 @@ export function workflow([action, name, ...args], {
     }
     if (hold && action === 'resume') clearHold(cwd, name);
     result.operator = factoryStatus(cwd, name, { prefix: shown, reason: why });
-    return result;
+    return learning ? withLearning(cwd, result, recordingFailed) : result;
   }
 
   function fresh() {
@@ -188,15 +231,30 @@ export function workflow([action, name, ...args], {
   }
 
   if (state !== prior) {
+    if (prior?.design) state.design = prior.design;
+    if (prompt && !prior) {
+      state.prompt = prompt;
+      if (design) {
+        const digest = designDigest(join(cwd, 'openspec/changes', name));
+        if (!digest) throw Error('Missing captured design');
+        state.design = { source: design.source, assets: design.assets, warnings: design.warnings.length, digest };
+      }
+      if (Object.hasOwn(prompt, 'analysisDecision')) analysisConsent(state, normalizeLimits(prompt.limits));
+    }
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     return quick ? finish('quick', '/opsx:quick ' + name) : finish('proposal', '/opsx:propose ' + name);
   }
   if (quick) {
     if (action === 'start' || action === 'verify') throw Error('Quick owns start and verification');
     if (taskStatus(cwd, name) === 'done' && fresh()) return completion();
+    if (state.quickCall) return finish('quick', 'Inspect Quick evidence without replay: ' + shown + 'report ' + name);
     return finish('quick', '/opsx:quick ' + name);
   }
 
+  if (action === 'start' || action === 'verify') {
+    checkDesign(join(cwd, 'openspec/changes', name), state.design);
+    checkSynthesis(state, agents, reviewed);
+  }
   if (action === 'start') {
     const started = execute(['start', name]);
     if (!sameRun(state, started)) {
@@ -207,6 +265,7 @@ export function workflow([action, name, ...args], {
   }
   if (!state.run) {
     if (action === 'verify') throw Error('Reviewed start required');
+    if (state.prompt?.analysisDecision) return finish('proposal', shown + 'status ' + name);
     return finish('proposal', '/opsx:propose ' + name);
   }
   const record = existsSync(factoryFile) ? load(factoryFile) : null;
@@ -249,7 +308,9 @@ export function workflow([action, name, ...args], {
     state.reservation = record.attempts;
     state.phase = 'verifying';
     save(file, state);
-    const result = execute(['verify', name]);
+    const reserved = learning && Number.isSafeInteger(state.reservation) && state.reservation >= 0;
+    const result = execute(['verify', name], reserved ? proof => { failure = proof; } : undefined);
+    if (failure && !reservedFailure(cwd, name, file, factoryFile, state, result)) failure = null;
     const expectedAttempt = state.reservation + 1;
     delete state.reservation;
     if (!sameRun(state, result) || result.attempts !== expectedAttempt || !result.passed || !fresh()) {
@@ -268,6 +329,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     if ((args[0] === 'intake' || args[0] === 'triage') && args[2]) args[2] = resolve(args[2]);
     const result = workflow(args);
     console.log(JSON.stringify(result));
+    printLearning(result);
     console.error(result.operator.line);
     if (result.failed) process.exitCode = 1;
   } catch (error) {

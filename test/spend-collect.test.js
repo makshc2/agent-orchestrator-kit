@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, utimesSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -720,6 +721,91 @@ test('cursor spend hook script records usage and stays silent without token fiel
   assert.equal(all[2].id, all[1].id);
   rmSync(root, { recursive: true, force: true });
 });
+
+const fingerprint = key => createHash('sha256').update(key).digest('hex');
+
+test('Claude binds a new message once from JSONL and ignores later increases even with a different key', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'aok-claude-keys-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const home = join(cwd, 'home');
+  const row = (id, sessionId, input_tokens = 5) => ({
+    type: 'assistant', timestamp: '2026-10-02T10:00:01Z', cwd, sessionId,
+    message: { id, role: 'assistant', model: 'claude-haiku-4-5', usage: { input_tokens, output_tokens: 2 } },
+  });
+  writeClaudeJsonl(home, cwd, [
+    row('a', ' private-α '), row('b', null), row('c', 'one'), row('c', 'two'), row('d', 123),
+  ]);
+  const session = { platform: 'claude', endedAt: '2026-10-02T10:00:00Z', totalTokens: 50, spendSource: 'flag' };
+  const metrics = { version: 2, sessions: [session] };
+  const collect = () => attachLeftoverSources(metrics, session, '2026-10-02T10:01:00Z', { cwd, homedir: home, env: {} });
+  assert.equal(collect(), 4);
+  assert.deepEqual(session.sourceBindings, { a: { platform: 'claude', fingerprint: fingerprint('private-α') } });
+  assert.deepEqual(session.sourceTotals, { a: 7, b: 7, c: 7, d: 7 });
+  assert.equal(session.sources, undefined);
+  assert.equal(session.totalTokens, 50);
+  assert.equal(session.spendSource, 'flag');
+  const before = structuredClone(metrics);
+  writeClaudeJsonl(home, cwd, [row('a', 'other', 70), row('b', 'late', 80)]);
+  assert.equal(collect(), 0);
+  assert.deepEqual(metrics, before);
+});
+
+for (const target of ['cli', 'hook', 'template']) {
+  test('Cursor ' + target + ' separates equal conversations, credits growth once and rejects a disputed key', t => {
+    const cwd = mkdtempSync(join(tmpdir(), 'aok-cursor-keys-'));
+    t.after(() => rmSync(cwd, { recursive: true, force: true }));
+    const dir = join(cwd, 'openspec/changes/demo');
+    const file = join(dir, 'metrics.json');
+    const spend = join(cwd, '.agents/spend');
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(spend, { recursive: true });
+    const endedAt = '2026-10-02T10:00:00Z';
+    const first = { endedAt, platform: 'cursor', sourceIds: ['earlier'], sourceTotals: { earlier: 2 },
+      totalTokens: 2, spendSource: 'flag' };
+    const session = { endedAt, platform: 'cursor', totalTokens: 99, spendSource: 'flag' };
+    const metrics = { version: 2, change: 'demo', sessions: [first, session] };
+    writeFileSync(file, JSON.stringify(metrics));
+    const row = (id, conversationId, inputTokens = 5) => ({
+      id, conversationId, model: 'grok-4.6', at: '2026-10-02T10:00:10Z', inputTokens, outputTokens: 2,
+    });
+    const rows = [{ ...row('a', ' α '), event: 'afterAgentResponse' }, row('b', 'β'), row('earlier', 'old', 15),
+      row('c', null, 2), row('d', 'one', 3), row('d', 'two', 4)];
+    const collect = () => {
+      writeFileSync(join(spend, 'cursor-usage.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+      if (target === 'cli') {
+        attachLeftoverSources(metrics, session, '2026-10-02T10:01:00Z', { cwd, env: {} });
+        return structuredClone(session);
+      }
+      const script = new URL((target === 'hook' ? '../' : '../templates/') + 'scripts/cursor-spend-collect.cjs', import.meta.url);
+      execFileSync(process.execPath, [script.pathname], { cwd, input: '{}\n' });
+      return JSON.parse(readFileSync(file)).sessions.at(-1);
+    };
+    const before = collect();
+    assert.deepEqual(before.sourceBindings, {
+      a: { platform: 'cursor', fingerprint: fingerprint('α') },
+      b: { platform: 'cursor', fingerprint: fingerprint('β') },
+    });
+    assert.deepEqual(before.sourceTotals, { a: 7, b: 7, c: 4, d: 6 });
+    rows.push({ ...row('another-id', 'α'), event: 'stop' });
+    assert.deepEqual(collect(), before);
+    rows.push(row('a', 'α', 9));
+    rows.push({ ...row('paired-growth', 'α', 9), event: 'stop' });
+    const grown = collect();
+    assert.deepEqual(grown.sourceBindings, before.sourceBindings);
+    assert.deepEqual(grown.sourceTotals, { a: 11, b: 7, c: 4, d: 6 });
+    assert.equal(grown.byModel[0].totalTokens, 28);
+    assert.equal(grown.sourceIds.length, 4);
+    assert.equal(grown.totalTokens, 99);
+    assert.equal(grown.spendSource, 'flag');
+    assert.equal(grown.sources, undefined);
+    assert.deepEqual(collect(), grown);
+    rows.push(row('a', 'different', 9));
+    const disputed = collect();
+    assert.deepEqual(disputed.sourceBindings, { b: before.sourceBindings.b });
+    assert.deepEqual(disputed.sourceTotals, grown.sourceTotals);
+    assert.doesNotMatch(JSON.stringify(disputed), /α|β|different/);
+  });
+}
 
 test('cursor spend hook leftover attaches after stop without a separate collect', () => {
   const root = mkdtempSync(join(tmpdir(), 'aok-hook-leftover-'));

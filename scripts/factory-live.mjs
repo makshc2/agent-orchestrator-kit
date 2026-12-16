@@ -20,7 +20,9 @@ const caps = value => closed(value, METERS) && Object.keys(value).length > 0
   && Object.values(value).every(amount => count(amount) && amount > 0);
 
 function validLimits(limits) {
-  if (!closed(limits, ['repairs', ...METERS, 'roles', 'reviewerReserve']) || !count(limits.repairs)) return false;
+  if (!closed(limits, ['repairs', ...METERS, 'roles', 'reviewerReserve', 'initialCostMicros']) || !count(limits.repairs)) return false;
+  if (limits.initialCostMicros !== undefined && !(count(limits.initialCostMicros) && limits.initialCostMicros > 0
+      && limits.initialCostMicros <= limits.costMicros)) return false;
   if (METERS.some(key => limits[key] !== undefined && !(count(limits[key]) && limits[key] > 0))) return false;
   if (limits.roles !== undefined
       && !(closed(limits.roles, ROLES) && Object.values(limits.roles).every(caps))) return false;
@@ -160,12 +162,15 @@ export function openJournal(cwd, name, runId) {
   const guard = action => (...args) => {
     try {
       if (!NAME.test(name) || name.length > 100) return;
-      action(...args);
+      return action(...args);
     } catch {
       return;
     }
   };
-  const last = () => (state?.calls.at(-1)?.endedAt === null ? state.calls.at(-1) : null);
+  const pending = id => {
+    const call = id === undefined ? state?.calls.at(-1) : state?.calls.find(item => item.seq === id);
+    return call?.endedAt === null ? call : null;
+  };
 
   return {
     start: guard((limits, label) => {
@@ -186,9 +191,10 @@ export function openJournal(cwd, name, runId) {
       });
       state.calls = state.calls.slice(-MAX_CALLS);
       flush();
+      return seq;
     }),
-    callClosed: guard(({ total, in: input, out, cached } = {}) => {
-      const call = last();
+    callClosed: guard(({ total, in: input, out, cached } = {}, id) => {
+      const call = pending(id);
       if (!call) return;
       const at = Date.now();
       const reported = count(total);
@@ -201,8 +207,8 @@ export function openJournal(cwd, name, runId) {
         : { in: null, out: null, total: null, state: 'absent' };
       flush();
     }),
-    callUnknown: guard(() => {
-      const call = last();
+    callUnknown: guard(id => {
+      const call = pending(id);
       if (!call) return;
       call.action = 'result-unknown';
       call.endedAt = call.lastEventAt = Date.now();
@@ -314,6 +320,10 @@ export function liveView({ live, run = null, call, now, name, taskBudget }) {
   if (taskBudget.mode === 'advisory') {
     parts.push('token/time target: advisory');
     if (taskBudget.exceeded.length) parts.push('target exceeded: ' + taskBudget.exceeded.join(', '));
+  }
+  if (taskBudget.usd?.codexEstimatedUsd != null) {
+    const model = run?.codexEstimate?.model;
+    parts.push('Codex token estimate' + (model ? ' (' + model + ')' : '') + ' $' + taskBudget.usd.codexEstimatedUsd);
   }
   view.lines.push(head + state + ' | ' + parts.join(' | '));
   return view;

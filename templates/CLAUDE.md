@@ -2,6 +2,10 @@
 
 > agent-orchestrator-kit v{{KIT_VERSION}} | OpenSpec pipeline
 
+For new plain-language implementation tasks, follow `.agents/commands/factory-prompt.md` in chat. Skip questions, continuations, explicit commands and delegated roles.
+
+In ongoing or restored Standard/Strict chats, only the parent follows `.agents/commands/factory-prompt.md#ongoing-corrections` for direct user corrections (`npx agent-orchestrator-kit learning record-correction`) and returned suggestions. Skip Quick and delegated roles. Never restart intake or infer approval.
+
 See `AGENTS.md` and `.agents/rules/` for routing, HARD STOP, and CLI (`npx` only). Config: `.agents/orchestrator.yaml`.
 
 ```

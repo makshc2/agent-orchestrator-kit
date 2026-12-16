@@ -63,9 +63,10 @@ function evidenceKey(base, actual, scope) {
   return sha256(JSON.stringify({ base, actual, scope })).slice(0, 16);
 }
 
-function runProcess(command, cwd, timeoutMs) {
+function runProcess(command, cwd, timeoutMs, proof) {
   return new Promise((resolvePromise) => {
     const lines = [];
+    let spawned = false;
     let timedOut = false;
     let settled = false;
     const child = spawn(command, {
@@ -84,6 +85,8 @@ function runProcess(command, cwd, timeoutMs) {
     };
     child.stdout.on('data', push);
     child.stderr.on('data', push);
+    if (proof) child.stdout.on('data', proof.push);
+    child.once('spawn', () => { spawned = true; });
     const killGroup = (signal) => {
       try {
         process.kill(-child.pid, signal);
@@ -104,8 +107,8 @@ function runProcess(command, cwd, timeoutMs) {
       if (killTimer) clearTimeout(killTimer);
       resolvePromise(result);
     };
-    child.on('error', () => finish({ exitCode: 1, signal: null, timedOut, lines }));
-    child.on('close', (code, signal) => finish({ exitCode: code, signal, timedOut, lines }));
+    child.on('error', () => finish({ exitCode: 1, signal: null, timedOut, lines, spawned, error: true, closed: false }));
+    child.on('close', (code, signal) => finish({ exitCode: code, signal, timedOut, lines, spawned, error: false, closed: true }));
   });
 }
 
@@ -145,6 +148,7 @@ export async function runVerification({
   agentId = null,
   taskId = null,
   ownerToken = null,
+  proof = null,
 } = {}) {
   const store = changeStore(projectDir, ids, changeId);
   if (!store) return { ok: false, reason: 'change-required', record: null, reportLines: [] };
@@ -215,7 +219,7 @@ export async function runVerification({
       return { ok: true, reused: true, record: existing, reportLines: [], head: headBefore };
     }
     const started = Date.now();
-    const ran = await runProcess(actual, projectDir, options.timeoutMs);
+    const ran = await runProcess(actual, projectDir, options.timeoutMs, proof);
     const post = await fingerprint(projectDir, changeId, options);
     const drifted = pre.digest !== post.digest || post.unstable;
     const outcome = buildTestOutcome({
@@ -246,7 +250,7 @@ export async function runVerification({
       durationMs: Date.now() - started,
       counts: null,
     };
-    await persist(projectDir, ids, changeId, key, record);
+    const persisted = await persist(projectDir, ids, changeId, key, record);
     await recordOutcome({
       projectDir,
       ids,
@@ -262,6 +266,7 @@ export async function runVerification({
         evidence: { digest: record.inputDigest, freshness: drifted ? 'unstable' : 'current', scope },
       },
     });
+    if (persisted) proof?.send(changeId, key, record, ran);
     return { ok: true, reused: false, record, reportLines: ran.lines, head: headBefore };
   });
 }

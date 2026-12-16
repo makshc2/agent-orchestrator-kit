@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as realFs from 'node:fs';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { learningDecide, learningList, learningScan } from '../bin/agent-orchestrator.js';
 import { buildDrafts } from '../bin/learning.js';
+import { makeObservation, readLearningCache, updateLearningCache } from '../bin/learning-store.js';
+import { workflow } from '../scripts/factory-workflow.mjs';
 
 const CLI = fileURLToPath(new URL('../bin/agent-orchestrator.js', import.meta.url));
 const UID = 4242;
@@ -26,9 +28,9 @@ function project(t) {
   return { root, incidents };
 }
 
-function cli(root, args, nodeArgs = []) {
+function cli(root, args, nodeArgs = [], input) {
   const { status, stdout, stderr } = spawnSync(process.execPath, [...nodeArgs, CLI, ...args], {
-    cwd: root, encoding: 'utf8', env: { ...process.env, HOME: root, NO_COLOR: '1' },
+    cwd: root, input, encoding: 'utf8', env: { ...process.env, HOME: root, NO_COLOR: '1' },
   });
   return { status, stdout, stderr };
 }
@@ -112,6 +114,14 @@ test('authorized handlers list, decide and compare through an injected ledger fi
   assert.equal(empty.status, 0, empty.stderr);
   assert.match(empty.stdout, /History:\n {2}none\nActive advice:\n {2}none/);
 
+  const pending = JSON.parse((await learningScan({ project: 'demo', json: true }, { cwd: root, ledger })).stdout);
+  assert.match(pending.evidenceDigest, /^[0-9a-f]{64}$/);
+  assert.ok((await learningScan({ project: 'demo' }, { cwd: root, ledger })).stdout.includes(pending.evidenceDigest));
+  const stale = await learningDecide('approve', draft.digest, {
+    project: 'demo', reason: 'Reviewed.', evidenceDigest: '0'.repeat(64),
+  }, { cwd: root, ledger, now });
+  assert.match(stale.stderr, /digest is missing or changed/);
+  // A curated-only approval still works with the original command syntax.
   const approved = await learningDecide('approve', draft.digest, { project: 'demo', reason: 'Looks right.', ack: [] }, { cwd: root, ledger, now });
   assert.deepEqual(approved, { status: 0, stdout: `Recorded approve of ${draft.digest} as event 1 for demo.`, stderr: '' });
   assert.deepEqual(readdirSync(dir), ['000001.json']);
@@ -127,7 +137,7 @@ test('authorized handlers list, decide and compare through an injected ledger fi
   assert.equal(data.history[0].rationale, 'Looks right.');
 
   const scanned = JSON.parse((await learningScan({ project: 'demo', json: true }, { cwd: root, ledger })).stdout);
-  assert.deepEqual(scanned, { mode: 'protected', drafts: [] });
+  assert.deepEqual(scanned, { mode: 'protected', drafts: [], evidenceDigest: pending.evidenceDigest });
 
   const disabled = await learningDecide('disable', draft.digest, { project: 'demo', reason: 'Retired.' }, { cwd: root, ledger, now });
   assert.equal(disabled.status, 0, disabled.stderr);
@@ -197,4 +207,171 @@ registerHooks({ load(url, context, next) { appendFileSync(${JSON.stringify(log)}
   rmSync(log, { force: true });
   cli(root, ['learning', 'list', '--project', 'demo'], ['--import', pathToFileURL(hook).href]);
   assert.ok(loaded().includes(learning[1]));
+});
+
+const { source: ignoredSource, ref: ignoredRef, kind: ignoredKind, ...finding } = base;
+
+function localProject(t) {
+  const p = project(t);
+  assert.equal(spawnSync('git', ['init', '-q'], { cwd: p.root }).status, 0);
+  writeFileSync(join(p.root, '.gitignore'), '.agents/factory/\n');
+  const intake = (name, extra) => {
+    const input = { ticket: 'PRIVATE', files: 4, quick: false, local: false, knownCheck: true, highRisk: false, ...extra };
+    writeFileSync(join(p.root, 'request.json'), JSON.stringify(input));
+    return workflow(['intake', name, 'request.json'], { cwd: p.root });
+  };
+  const correct = (name, input, args = []) => cli(p.root, ['learning', 'record-correction', name, '--json', ...args], [], input);
+  return { ...p, intake, correct };
+}
+
+test('record-correction accepts only a literal bounded observation with a real Standard or Strict workflow', t => {
+  const { root, intake, correct } = localProject(t);
+  assert.equal(intake('add-a').tier, 'Standard');
+  assert.equal(intake('add-b', { highRisk: true }).tier, 'Strict');
+  assert.equal(intake('quick', { quick: true, local: true, files: 1 }).tier, 'Quick');
+  const input = { ...finding, role: 'Reviewer', example: 'Use $(touch SENTINEL) only as text.' };
+  const json = JSON.stringify(input);
+  const workflows = join(root, '.agents/factory/workflows');
+  const good = join(workflows, 'add-a.json');
+  const original = readFileSync(good, 'utf8');
+  const invalid = (name, data, args) => {
+    const r = correct(name, data, args);
+    assert.equal(r.status, 1);
+    assert.equal(r.stdout, '');
+    assert.doesNotMatch(r.stderr, /PRIVATE|SENTINEL/);
+  };
+  for (const name of ['archive', '../add-a', 'quick', 'missing']) invalid(name, json);
+  const fake = join(workflows, 'fake.json');
+  symlinkSync(good, fake);
+  invalid('fake', json);
+  rmSync(fake);
+  const run = { digest: 'f'.repeat(64), startedAt: 1 };
+  for (const patch of [
+    { taskBudget: {} }, { phase: ['proposal'] }, { identity: 'dummy' }, { budget: 0 }, { attempts: 9 }, { tier: 'Strict' },
+    { phase: 'apply', run: 'bogus' }, { phase: 'verifying', run, attempts: 0, reservation: -1 },
+    { phase: 'verified', run, attempts: 1 }, { phase: 'apply', run, attempts: 1, success: 1 },
+  ]) {
+    writeFileSync(fake, JSON.stringify({ ...JSON.parse(original), ...patch }));
+    invalid('fake', json);
+  }
+  for (const payload of [
+    json.padEnd(4096) + '\n', json + '\n\n', json + '\n' + json, 'LEARNING_V1 ' + json,
+    JSON.stringify(input, null, 2), JSON.stringify({ ...input, source: 'trusted' }),
+    JSON.stringify({ ...input, path: '../SENTINEL' }), JSON.stringify({ ...input, approved: true }),
+    Buffer.concat([Buffer.from(json.slice(0, -2)), Buffer.from([0xff]), Buffer.from('"}')]),
+  ]) invalid('add-a', payload);
+  invalid('add-a', json, ['--project', 'demo']);
+  assert.equal(existsSync(join(root, '.agents/factory/learning')), false);
+  assert.deepEqual(JSON.parse(correct('add-a', json.padEnd(4095) + '\n').stdout), { change: 'add-a', recorded: true, duplicate: false });
+  assert.deepEqual(JSON.parse(correct('add-a', json).stdout), { change: 'add-a', recorded: false, duplicate: true });
+  const second = JSON.parse(correct('add-b', JSON.stringify({ ...input, example: 'Fix the second check.' })).stdout);
+  assert.equal(second.learningSuggestion.draft.role, 'Spec Reviewer');
+  assert.deepEqual(second.learningSuggestion.draft.examples.map(item => item.example), [input.example, 'Fix the second check.']);
+  assert.equal(second.learningSuggestion.decisionStatus, 'unchecked');
+  assert.equal(existsSync(join(root, 'SENTINEL')), false);
+  assert.equal(readFileSync(good, 'utf8'), original);
+  const snapshot = JSON.parse(cli(root, ['learning', 'export', '--json']).stdout);
+  const { observations, announced } = readLearningCache(root);
+  assert.deepEqual(snapshot, { version: 1, observations });
+  assert.deepEqual(announced, [second.learningSuggestion.draft.digest]);
+  assert.deepEqual(observations.map(item => [item.kind, item.source]), [['correction', 'add-a'], ['correction', 'add-b']]);
+  assert.deepEqual(readdirSync(join(root, 'openspec')), []);
+});
+
+test('an isolated maintainer rechecks the whole reviewed snapshot, hidden peers and registry under lock', async t => {
+  const local = localProject(t);
+  const trusted = project(t);
+  const { ledger, dir } = ledgerFixture(t);
+  const observations = ['add-a', 'add-b'].flatMap(source => [
+    makeObservation(source, 'review', finding),
+    makeObservation(source, 'correction', { ...finding, rule: 'Write in hooks.' }),
+  ]);
+  updateLearningCache(local.root, cache => cache.observations.push(...observations));
+  const exported = cli(local.root, ['learning', 'export', '--json']);
+  assert.equal(exported.status, 0, exported.stderr);
+  const stdin = exported.stdout;
+  const options = { project: 'demo', evidenceStdin: true };
+  const context = { cwd: trusted.root, ledger, stdin };
+  const scan = async (params = context) => JSON.parse((await learningScan({ ...options, json: true }, params)).stdout);
+  const { drafts, evidenceDigest } = await scan();
+  assert.match(evidenceDigest, /^[0-9a-f]{64}$/);
+  assert.ok((await learningScan(options, context)).stdout.includes(evidenceDigest));
+  assert.equal(drafts.length, 2);
+  const localDrafts = JSON.parse(cli(local.root, ['learning', 'scan', '--json']).stdout);
+  assert.deepEqual(localDrafts, { mode: 'draft-only', drafts });
+  const [a, b] = drafts.map(item => item.draft);
+  const decide = (action, digest, opts = {}, params = context) =>
+    learningDecide(action, digest, { ...options, evidenceDigest, reason: 'Reviewed.', ...opts }, params);
+  const subset = { ...context, stdin: JSON.stringify({ version: 1, observations: observations.filter(item => item.rule === a.rule) }) };
+  const reduced = await scan(subset);
+  assert.deepEqual(reduced.drafts.map(item => item.draft), [a]);
+  assert.notEqual(reduced.evidenceDigest, evidenceDigest);
+  for (const action of ['approve', 'reject']) {
+    assert.match((await decide(action, a.digest, {}, subset)).stderr, /digest is missing or changed/);
+    assert.match((await decide(action, a.digest, { evidenceDigest: undefined })).stderr, /digest is missing or changed/);
+    assert.match((await decide(action, a.digest, { evidenceDigest: '0'.repeat(64) })).stderr, /digest is missing or changed/);
+  }
+  assert.match((await decide('approve', a.digest)).stderr, /duplicates or conflicts/);
+  assert.match((await decide('reject', b.digest, { ack: ['read-only'] })).stderr, /not required/);
+  assert.deepEqual(readdirSync(dir), []);
+  assert.equal((await decide('reject', b.digest)).status, 0);
+  assert.match((await decide('approve', b.digest)).stderr, /already decided/);
+  const next = await scan();
+  assert.equal(next.evidenceDigest, evidenceDigest);
+  assert.deepEqual(next.drafts.map(item => item.draft), [a]);
+  trusted.incidents([base]);
+  assert.match((await decide('approve', a.digest)).stderr, /digest is missing or changed/);
+  trusted.incidents([]);
+  writeFileSync(join(trusted.root, 'openspec/knowledge.json'), JSON.stringify(KNOWLEDGE));
+  assert.match((await decide('approve', a.digest)).stderr, /requires acknowledgement/);
+  assert.match((await decide('approve', a.digest, { ack: ['unknown'] })).stderr, /not required/);
+  assert.equal((await decide('approve', a.digest, { ack: ['read-only'] })).status, 0);
+  assert.deepEqual((await scan()).drafts, []);
+  assert.equal((await decide('disable', a.digest)).status, 1);
+  rmSync(join(trusted.root, 'openspec'), { recursive: true });
+  assert.equal((await learningDecide('disable', a.digest, { project: 'demo', reason: 'Retired.' }, context)).status, 0);
+  assert.equal(existsSync(join(trusted.root, '.agents')), false);
+});
+
+test('local automatic claims require a reviewed digest and explicit transfers replace the local cache', async t => {
+  const { root } = localProject(t);
+  const { ledger } = ledgerFixture(t);
+  const observations = ['a'.repeat(100), 'b'.repeat(100)].map(source => makeObservation(source, 'review', finding));
+  updateLearningCache(root, cache => cache.observations.push(...observations));
+  const params = { cwd: root, ledger };
+  const opts = { project: 'demo', json: true };
+  const { drafts, evidenceDigest } = JSON.parse((await learningScan(opts, params)).stdout);
+  const digest = drafts[0].draft.digest;
+  const empty = JSON.stringify({ version: 1, observations: [] }).padEnd(65535) + '\n';
+  const transfer = JSON.parse((await learningScan({ ...opts, evidenceStdin: true }, { ...params, stdin: empty })).stdout);
+  assert.deepEqual(transfer.drafts, []);
+  assert.match(transfer.evidenceDigest, /^[0-9a-f]{64}$/);
+  for (const action of ['approve', 'reject']) {
+    const missing = await learningDecide(action, digest, { ...opts, reason: 'Ok.' }, params);
+    assert.match(missing.stderr, /digest is missing or changed/);
+  }
+  assert.equal((await learningDecide('approve', digest, { ...opts, reason: 'Ok.', evidenceDigest }, params)).status, 0);
+  assert.deepEqual(JSON.parse((await learningScan(opts, params)).stdout).drafts, []);
+});
+
+test('transfer CLI refuses malformed data and authority claims without exposing stdin', t => {
+  const { root } = project(t);
+  const one = makeObservation('change-a', 'correction', { ...finding, example: 'SENTINEL' });
+  const snapshot = { version: 1, observations: [one] };
+  const raw = JSON.stringify(snapshot);
+  const transfer = ['learning', 'scan', '--evidence-stdin', '--json'];
+  assert.match(cli(root, transfer, [], raw).stderr, /requires a protected scan/);
+  for (const input of [
+    raw + raw, raw.padEnd(65537), Buffer.from([0xff]), JSON.stringify({ ...snapshot, project: 'demo' }),
+    JSON.stringify({ ...snapshot, announced: [] }), JSON.stringify({ ...snapshot, evidenceDigest: 'a'.repeat(64) }),
+    JSON.stringify({ ...snapshot, observations: [one, one] }),
+    JSON.stringify({ ...snapshot, observations: [{ ...one, ref: 'b'.repeat(64) }] }),
+    JSON.stringify({ ...snapshot, observations: [{ ...one, decision: 'approve' }] }),
+  ]) {
+    const r = cli(root, [...transfer, '--project', 'demo'], [], input);
+    assert.equal(r.status, 1);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, /Invalid learning input|Learning command failed/);
+    assert.doesNotMatch(r.stderr, /SENTINEL|ledger unavailable/);
+  }
 });

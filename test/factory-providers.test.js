@@ -1,17 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { dispatchProvider, loadProviders } from '../scripts/factory-providers.mjs';
+import { dispatchAnalysis, dispatchProvider, loadProviders, supportsAnalysis } from '../scripts/factory-providers.mjs';
 
 const claude = { provider: 'claude' };
 const cursor = { provider: 'cursor' };
 const grokCursor = { provider: 'grok-cursor', model: 'grok-4.7-medium' };
 const routes = { Architect: { provider: 'codex' }, Implementer: cursor, Reviewer: claude };
 const ok = { agent: 'id', tokens: 7, costMicros: 9, summary: 'ok' };
+const evidence = { fingerprint: createHash('sha256').update('id').digest('hex'), freshInput: null,
+  output: null, cacheRead: null, cacheWrite: null, costSource: 'reported' };
 const answer = verdict => JSON.stringify({ summary: 'ok', verdict });
 const result = {
   type: 'result', is_error: false, session_id: 'id', result: answer(), usage: { total_tokens: 7 }, costMicros: 9,
@@ -50,6 +52,86 @@ test('maps require exactly three roles with closed routes and valid model or ada
       { provider: 'grok' }, { provider: 'grok', adapter: map }, { provider: 'grok', adapter: './missing.mjs' },
     ].map(Reviewer => ({ ...routes, Reviewer })),
   ]) assert.throws(() => load(invalid), /Invalid provider configuration/);
+});
+
+function analysisFixture(t) {
+  const f = fixture(t);
+  const { name, identity, changeDir } = f.request;
+  const analysis = { name, identity, changeDir, tier: 'Strict', kind: 'analysis', slot: 1,
+    remaining: { repairs: 0, tokens: 50, costMicros: 1000 } };
+  for (const name of ['claude', 'cursor-agent', 'codex']) f.fake(name, `
+    const fs = require('node:fs');
+    const input = fs.readFileSync(0, 'utf8');
+    fs.writeFileSync('call', JSON.stringify({ pid: process.pid, args: process.argv.slice(2), input }));
+    console.log(process.env.REPLY);
+  `);
+  const options = patch => ({ cwd: f.cwd, env: { PATH: f.bin, REPLY: JSON.stringify({ ...result, ...patch }) } });
+  const analyze = (route, patch, request = analysis) => dispatchAnalysis(route, request, options(patch));
+  return { ...f, analysis, analyze, options, call: join(f.cwd, 'call') };
+}
+
+test('analysis validates supported routes and closed Strict input before launching anything', t => {
+  const { bin, analysis, analyze, call, options } = analysisFixture(t);
+  for (const route of [routes.Architect, claude, cursor]) assert.equal(supportsAnalysis(route), true);
+  const direct = { provider: 'grok', adapter: join(bin, 'direct.mjs') };
+  writeFileSync(direct.adapter, "import fs from 'node:fs'; fs.writeFileSync('call', 'launched');");
+  for (const route of [null, {}, { provider: 'other' }, { ...claude, args: [] }, direct, grokCursor]) {
+    assert.equal(supportsAnalysis(route), false);
+    assert.throws(() => analyze(route));
+  }
+  for (const route of [routes.Architect, claude, cursor]) {
+    for (const patch of [
+      { kind: 'role' }, { role: 'Architect' }, { tier: 'Standard' }, { tier: 'Quick' }, { previous: null },
+      { proposals: ['A', 'B', 'C'] }, { slot: 0 }, { slot: 4 }, { slot: '2' }, { slot: 1.5 }, { name: '../bad' },
+      { changeDir: bin }, { identity: ' ' }, { remaining: { repairs: 0, tokens: 0 } }, { codexModel: '--help' },
+    ]) assert.throws(() => analyze(route, {}, { ...analysis, ...patch }));
+    assert.throws(() => dispatchProvider(route, analysis, options()));
+  }
+  assert.throws(() => dispatchProvider(direct, analysis, options()));
+  assert.ok(!existsSync(call));
+});
+
+test('Claude and Cursor restrict fresh analysis sessions and receive the three proposals only on synthesis', t => {
+  const { analysis, analyze, call, options, request } = analysisFixture(t);
+  const base = ['-p', '--output-format', 'json'];
+  const safe = [...base, '--no-session-persistence', '--safe-mode', '--permission-prompts', 'none'];
+  const pids = new Set();
+  for (const [route, args, readOnly] of [[claude, safe, ['--tools', 'Read,Grep,Glob']], [cursor, base, ['--mode', 'ask']]]) {
+    for (const slot of [1, 2, 3]) {
+      assert.deepEqual(analyze(route, {}, { ...analysis, slot }), { ...ok, ...evidence });
+      const record = JSON.parse(readFileSync(call));
+      assert.ok(!pids.has(record.pid));
+      pids.add(record.pid);
+      assert.deepEqual(record.args, [...args, ...readOnly]);
+      assert.match(record.input, /independently.*solution.*risks.*tests.*4096/);
+      assert.doesNotMatch(record.input, /"verdict"|Create only|PRIVATE plan/);
+      assert.deepEqual(JSON.parse(record.input.split('\n').at(-1)),
+        { ...analysis, slot, changeDir: 'openspec/changes/demo', knowledge: '' });
+    }
+    const proposals = ['PRIVATE A', 'PRIVATE B', 'PRIVATE C'];
+    const writer = { ...request, tier: 'Strict', role: 'Architect', previous: null, proposals };
+    assert.deepEqual(dispatchProvider(route, writer, options()), { ...ok, ...evidence });
+    const record = JSON.parse(readFileSync(call));
+    assert.deepEqual(record.args, args);
+    assert.match(record.input, /Compare all three.*resolve disagreements.*one consolidated OpenSpec plan/);
+    assert.deepEqual(JSON.parse(record.input.split('\n').at(-1)).proposals, proposals);
+  }
+});
+
+test('analysis accounts for malformed proposals only from successful validated CLI envelopes', t => {
+  const { analyze } = analysisFixture(t);
+  for (const route of [claude, cursor]) {
+    for (const body of ['PRIVATE', answer('APPROVE'), '{"summary":"PRIVATE","tokens":123}', JSON.stringify({ summary: 'x'.repeat(4097) })]) {
+      assert.deepEqual(analyze(route, { result: body }), { ...evidence, usageOnly: true, tokens: 7, costMicros: 9 });
+    }
+    for (const patch of [
+      { is_error: true }, { permission_denials: ['PRIVATE'] }, { session_id: ' ' }, { subtype: 'error' }, { result: {} },
+      { usage: { total_tokens: -1 } }, { costMicros: 0.1 }, { usage: undefined, costMicros: undefined },
+    ]) assert.throws(() => analyze(route, { result: '{"tokens":0,"costMicros":0}', ...patch }),
+      { message: 'Invalid provider response' }, JSON.stringify(patch));
+  }
+  assert.deepEqual(analyze(claude, { result: 'PRIVATE', usage: undefined, costMicros: undefined, total_cost_usd: 0.000009 }),
+    { ...evidence, usageOnly: true, tokens: null, costMicros: 9 });
 });
 
 test('direct Grok resolves beside its map, binds file bytes and receives the original JSON request', t => {
@@ -104,11 +186,11 @@ test('reply-usage: only a Codex Reviewer retains tokens from a broken answer fil
 test('reply-usage: a broken review returns only the trusted CLI counters', t => {
   const { fake, run } = fixture(t);
   for (const name of ['claude', 'cursor-agent']) fake(name, 'console.log(process.env.REPLY)');
-  assert.deepEqual(run(cursor, 'Reviewer', { result: 'APPROVE' }), { usageOnly: true, tokens: 7, costMicros: 9 });
+  assert.deepEqual(run(cursor, 'Reviewer', { result: 'APPROVE' }), { ...evidence, usageOnly: true, tokens: 7, costMicros: 9 });
   for (const route of [claude, grokCursor]) {
     for (const fields of [{}, { summary: ' ' }, { summary: 'PRIVATE', tokens: 99 }]) {
       const patch = { result: JSON.stringify({ verdict: 'APPROVE', ...fields }), usage: undefined, costMicros: 0 };
-      assert.deepEqual(run(route, 'Reviewer', patch), { usageOnly: true, tokens: null, costMicros: 0 });
+      assert.deepEqual(run(route, 'Reviewer', patch), { ...evidence, usageOnly: true, tokens: null, costMicros: 0 });
     }
   }
 });
@@ -121,7 +203,7 @@ test('reply-usage: a provider cannot supply the internal marker or invent counte
   assert.throws(() => run(cursor, 'Reviewer', {
     result: JSON.stringify(forged), usage: undefined, costMicros: undefined,
   }), invalid);
-  assert.deepEqual(run(cursor, 'Reviewer', { usageOnly: true, result: answer('APPROVE') }), { ...ok, verdict: 'APPROVE' });
+  assert.deepEqual(run(cursor, 'Reviewer', { usageOnly: true, result: answer('APPROVE') }), { ...ok, ...evidence, verdict: 'APPROVE' });
   assert.throws(() => run(cursor, 'Implementer', { result: 'APPROVE' }), invalid);
   fake('direct.mjs', 'console.log(process.env.REPLY)');
   const direct = { provider: 'grok', adapter: join(bin, 'direct.mjs') };
@@ -143,7 +225,8 @@ test('each CLI gets a fresh process, exact allowed flags and private role contex
   const absent = { usage: undefined, costMicros: undefined };
   const pids = new Set();
   function check(route, args, patch, expected, role = 'Implementer') {
-    assert.deepEqual(run(route, role, patch), expected);
+    assert.deepEqual(run(route, role, patch), { ...evidence, ...expected,
+      ...(expected.costMicros === null && { costSource: null }), ...(patch.usage?.inputTokens && { output: 4, cacheRead: 1 }) });
     const call = JSON.parse(readFileSync(join(cwd, 'call')));
     assert.equal(call.name, route === claude ? 'claude' : 'cursor-agent');
     assert.deepEqual(call.args, args);
@@ -151,6 +234,7 @@ test('each CLI gets a fresh process, exact allowed flags and private role contex
     pids.add(call.pid);
     assert.match(call.input, /"summary"/);
     assert.equal(call.input.includes('"verdict"'), role === 'Reviewer');
+    assert.equal(call.input.includes('LEARNING_V1 '), role === 'Reviewer');
     const data = JSON.parse(call.input.split('\n').at(-1));
     assert.deepEqual([data.role, data.identity, data.previous], [role, 'ticket:PRIVATE', 'PRIVATE plan']);
   }
@@ -161,6 +245,8 @@ test('each CLI gets a fresh process, exact allowed flags and private role contex
   check(cursor, base, { usage: { inputTokens: 3, outputTokens: 4, cacheReadTokens: 1 }, costMicros: undefined }, unknown);
   check(claude, [...safe, '--tools', 'Read,Grep,Glob'], { result: answer('REQUEST CHANGES') },
     { ...ok, verdict: 'REQUEST CHANGES' }, 'Reviewer');
+  check(cursor, [...base, '--mode', 'ask'], { session_id: ' id ', result: answer('REQUEST CHANGES') },
+    { ...ok, agent: ' id ', verdict: 'REQUEST CHANGES' }, 'Reviewer');
   check(grokCursor, [...base, '--mode', 'ask', '--model', grokCursor.model], { result: answer('APPROVE') },
     { ...ok, verdict: 'APPROVE' }, 'Reviewer');
   for (const verdict of [undefined, 'OK']) check(cursor, [...base, '--mode', 'ask'], { result: answer(verdict) }, ok, 'Reviewer');
@@ -184,4 +270,91 @@ test('failed launches and untrusted CLI replies are distinguished without echoin
     { result: JSON.stringify({ summary: 'x'.repeat(4097) }) }, { result: answer('APPROVE') },
     { usage: { total_tokens: -1 } }, { costMicros: Number.MAX_SAFE_INTEGER + 1 },
   ]) assert.throws(() => run(claude, 'Architect', patch), { message: 'Invalid provider response' });
+});
+
+// Only the CLI metadata is real. The local wrapper supplies an anonymous
+// session and a valid role answer, never the original prompt or answer.
+test('versioned CLI samples retain cache categories without fabricating a total or a price', t => {
+  const { fake, run } = fixture(t);
+  const sample = provider => JSON.parse(readFileSync(new URL('./fixtures/factory-providers/' + provider + '.json', import.meta.url)));
+  for (const name of ['claude', 'cursor-agent']) fake(name, 'console.log(process.env.REPLY)');
+  const [a, b] = [sample('claude'), sample('cursor')];
+  for (const data of [a, b]) {
+    assert.ok(data.version);
+    assert.doesNotMatch(JSON.stringify(data), /session_id|conversationId|prompt|uuid|account|email/);
+  }
+  assert.deepEqual(run(claude, 'Implementer', { costMicros: undefined, ...a.result }), {
+    ...ok, ...evidence, tokens: 22201, freshInput: 10, output: 252, cacheRead: 0, cacheWrite: 21939, costMicros: 153749,
+  });
+  assert.deepEqual(run(cursor, 'Implementer', { costMicros: undefined, ...b.result }), {
+    ...ok, ...evidence, tokens: null, output: 58, cacheRead: 1152, cacheWrite: 0, costMicros: null, costSource: null,
+  });
+});
+
+test('synthetic CLI totals constrain partial data and count only non-overlapping components', t => {
+  const { fake, run } = fixture(t);
+  for (const name of ['claude', 'cursor-agent']) fake(name, 'console.log(process.env.REPLY)');
+  const usage = { inputTokens: 12, cacheReadTokens: 4, cacheWriteTokens: 3, outputTokens: 5 };
+  for (const [total, fresh] of [[20, 8], [24, 12], [17, 5], [21, 9], [23, null], [undefined, null]]) {
+    const reply = run(cursor, 'Implementer', { usage: { ...usage, totalTokens: total } });
+    assert.deepEqual([reply.tokens, reply.freshInput, reply.costMicros], [fresh === null ? null : total, fresh, 9]);
+  }
+  const withReasoning = { inputTokens: 12, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 5, reasoningTokens: 3 };
+  for (const [totalTokens, expected] of [[17, 17], [20, null], [undefined, null]]) {
+    const got = run(cursor, 'Implementer', { usage: { ...withReasoning, totalTokens } });
+    assert.deepEqual([got.tokens, got.costMicros], [expected, 9]);
+  }
+  const counts = { input_tokens: 12, cache_read_input_tokens: 4, cache_creation_input_tokens: 3, output_tokens: 5 };
+  for (const [patch, expected] of [
+    [counts, 24], [{ ...counts, total_tokens: 24 }, 24], [{ ...counts, total_tokens: 20 }, null],
+    [{ ...counts, input_tokens: Number.MAX_SAFE_INTEGER }, null], [{ ...counts, input_tokens: null }, null],
+    [{ ...counts, cache_creation: { ephemeral_5m_input_tokens: 4 } }, null],
+    [{ cache_creation: { ephemeral_5m_input_tokens: 4 }, total_tokens: 2 }, null],
+    [{ output_tokens: 3, total_tokens: 7 }, 7], [{ output_tokens: 8, total_tokens: 7 }, null],
+    [{ total_tokens: 0 }, 0], [{ total_tokens: 1, totalTokens: 0 }, null],
+  ]) {
+    const got = run(claude, 'Implementer', { usage: patch });
+    assert.deepEqual([got.tokens, got.costMicros], [expected, 9]);
+  }
+  for (const route of [claude, cursor]) {
+    const independent = run(route, 'Implementer', { usage: { total_tokens: 7, cumulative: true } });
+    assert.deepEqual([independent.tokens, independent.costMicros, independent.costSource], [null, 9, 'reported']);
+    const unknown = run(route, 'Implementer', { cumulative: true });
+    assert.deepEqual([unknown.tokens, unknown.costMicros, unknown.costSource], [null, null, null]);
+    for (const verdict of ['wrong', undefined]) {
+      assert.throws(() => run(route, 'Reviewer', { result: answer(verdict), usage: null, costMicros: null }),
+        /Invalid provider response/);
+    }
+    for (const bad of [-1, 0.5, '12', Number.MAX_SAFE_INTEGER + 1]) {
+      const usage = { total_tokens: 7, [route === claude ? 'input_tokens' : 'inputTokens']: bad };
+      assert.throws(() => run(route, 'Reviewer', { usage, result: 'bad' }), /Invalid provider response/);
+    }
+    for (const bad of [-1, '0.01', false]) {
+      assert.throws(() => run(route, 'Reviewer', { total_cost_usd: bad, result: 'bad' }), /Invalid provider response/);
+    }
+  }
+});
+
+test('reported cost takes precedence, estimates use only exact tariffs and round once', t => {
+  const { fake, run } = fixture(t);
+  for (const name of ['claude', 'cursor-agent']) fake(name, 'console.log(process.env.REPLY)');
+  const usage = { input_tokens: 0, cache_read_input_tokens: 1, cache_creation_input_tokens: 1, output_tokens: 1 };
+  const model = 'claude-haiku-4-5';
+  for (const [patch, amount, source] of [
+    [{}, 7, 'estimated'], [{ model: model + '-unknown' }, null, null], [{ costMicros: 0 }, 0, 'reported'],
+    [{ total_cost_usd: 0.000123 }, 123, 'reported'], [{ total_cost_usd: 1e-8 }, 1, 'reported'],
+    [{ total_cost_usd: 1e18 }, null, null], [{ costMicros: 1, total_cost_usd: 0 }, null, null],
+    [{ costMicros: 9, total_cost_usd: 0.000009 }, 9, 'reported'],
+  ]) {
+    const got = run(claude, 'Implementer', { usage, model, costMicros: null, ...patch });
+    assert.deepEqual([got.tokens, got.costMicros, got.costSource], [3, amount, source]);
+  }
+  const counters = { inputTokens: 2, cacheReadTokens: 1, cacheWriteTokens: 0, outputTokens: 1, totalTokens: 3 };
+  const oneHour = run(claude, 'Implementer', { costMicros: null, model,
+    usage: { ...usage, cache_creation: { ephemeral_1h_input_tokens: 1 } } });
+  assert.deepEqual([oneHour.tokens, oneHour.costMicros, oneHour.costSource], [3, null, null]);
+  for (const [model, expected] of [['grok-4.6', 9], ['grok-4.6-fast', 17], ['unknown-grok-4.6', null]]) {
+    const got = run(cursor, 'Implementer', { usage: counters, model, costMicros: null });
+    assert.deepEqual([got.costMicros, got.costSource], [expected, expected === null ? null : 'estimated']);
+  }
 });

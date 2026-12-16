@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 import { Command, program } from 'commander';
 import pc from 'picocolors';
-import { readFileSync, lstatSync, existsSync, mkdirSync, copyFileSync, readdirSync, statSync, writeFileSync, rmSync, renameSync, chmodSync, realpathSync } from 'fs';
+import { readFileSync, readSync, lstatSync, existsSync, mkdirSync, copyFileSync, readdirSync, statSync, writeFileSync, rmSync, renameSync, chmodSync, realpathSync } from 'fs';
+import { isatty } from 'node:tty';
 import { join, dirname, basename, resolve, isAbsolute } from 'path';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'url';
 import { execSync, execFileSync } from 'child_process';
+import { parseEnvFile, parseFigmaUrl, readFigmaToken } from './figma.js';
 import { reviewVerdicts } from './review-verdict.js';
 import {
   INSTALLED_PREFIX as FACTORY_PREFIX, callInfo, holdFactory, intakeDone, operatorFor, statusReport, usageLine, validName,
@@ -320,33 +322,6 @@ function mergeGitignore(projectDir, lines, { silent = false } = {}) {
   if (!silent) log.ok('.gitignore updated');
 }
 
-function parseEnvFile(filePath) {
-  if (!existsSync(filePath)) return {};
-  const values = {};
-  for (const line of readFileSync(filePath, 'utf-8').split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const eq = trimmed.indexOf('=');
-    if (eq === -1) continue;
-    const key = trimmed.slice(0, eq).trim();
-    let value = trimmed.slice(eq + 1).trim();
-    if (
-      (value.startsWith('"') && value.endsWith('"')) ||
-      (value.startsWith("'") && value.endsWith("'"))
-    ) {
-      value = value.slice(1, -1);
-    }
-    values[key] = value;
-  }
-  return values;
-}
-
-function readFigmaToken(projectDir) {
-  const envPath = join(projectDir, FIGMA_ENV_REL);
-  const values = parseEnvFile(envPath);
-  return values.FIGMA_ACCESS_TOKEN || values.FIGMA_API_KEY || '';
-}
-
 function isFigmaConfigured(projectDir) {
   return Boolean(readFigmaToken(projectDir));
 }
@@ -367,6 +342,7 @@ function ensureFigmaEnvFile(projectDir) {
 
   mkdirSync(dirname(dest), { recursive: true });
   copyFileSync(src, dest);
+  chmodSync(dest, 0o600);
   return { created: true, path: dest };
 }
 
@@ -388,6 +364,7 @@ function ensureFigmaMcpEntry(projectDir) {
     args: ['scripts/figma-mcp-launcher.cjs'],
   };
 
+  upsertCodexMcpServer(projectDir, 'figma', figmaServer);
   const cursorPath = join(projectDir, '.mcp.json');
   if (existsSync(cursorPath)) {
     try {
@@ -1071,7 +1048,7 @@ function upsertCodexMcpServer(projectDir, name, server) {
       ? `${label} ← updated ${name} server`
       : `${label} ← added ${name} server`;
 
-  if (!span || name === 'browser') {
+  if (!span || name === 'browser' || name === 'figma') {
     // An apparently stock table can still have user-owned settings in a separate subtable.
     const rest = span ? existing.slice(0, span.start) + existing.slice(span.end) : existing;
     const declaration = codexMcpDeclaration(rest, name);
@@ -2551,6 +2528,12 @@ function printCollectNotes(notes) {
 }
 
 function accountedSources(metrics, session, sources = [], ampThreads, cwd = process.cwd()) {
+  // A cumulative update belongs to its original session only.
+  if (sources.some(row => row.platform === 'cursor')) {
+    const owned = new Set((metrics.sessions || []).filter(s => s !== session).flatMap(s => s.sourceIds || []));
+    sources = sources.filter(row => row.platform !== 'cursor'
+      || (!owned.has(row.id) && (!session.sourceBindings?.[row.id] || session.sourceBindings[row.id].platform === 'cursor')));
+  }
   if (!sources.some(row => row.platform === 'codex')) return sources;
   const amp = ampThreadTotals(ampThreads);
   const hasUsage = [amp.inputTokens, amp.outputTokens, amp.totalTokens, amp.cacheReadTokens, amp.costUsd]
@@ -2565,6 +2548,7 @@ function accountedSources(metrics, session, sources = [], ampThreads, cwd = proc
 
 function runCollectSpend(metrics, windowStart, windowEnd, extra = {}) {
   let collected;
+  let invalidated = false;
   try {
     const cwd = extra.cwd || process.cwd();
     const wantsClaude = !Array.isArray(extra.platforms) || extra.platforms.length === 0 || extra.platforms.includes('claude');
@@ -2576,6 +2560,17 @@ function runCollectSpend(metrics, windowStart, windowEnd, extra = {}) {
       deferCodexProgress: true,
       existingSourceIds: existingSourceIdSet(metrics),
       existingSourceTotals: existingSourceTotals(metrics),
+      // Revoke a disputed association even if the repeated total did not grow.
+      onCursorKeys(keys) {
+        for (const session of metrics.sessions || []) {
+          for (const [id, binding] of Object.entries(session.sourceBindings || {})) {
+            if (binding?.platform === 'cursor' && keys.has(id) && keys.get(id) !== binding.fingerprint) {
+              delete session.sourceBindings[id];
+              invalidated = true;
+            }
+          }
+        }
+      },
       existingClaudeSourceIds: project.ids,
       claudeBlockedBy: project.unreadable,
       env: extra.env || process.env,
@@ -2604,6 +2599,7 @@ function runCollectSpend(metrics, windowStart, windowEnd, extra = {}) {
     };
   }
   printCollectNotes(collected.notes);
+  if (invalidated) collected.invalidated = true;
   return collected;
 }
 
@@ -2679,6 +2675,7 @@ function attachLeftoverSources(metrics, session, leftoverEnd, extra = {}) {
   if (!incoming.length) return 0;
   const beforeIds = new Set(session.sourceIds || []);
   if (sessionSpendIsFrozen(session)) {
+    recordSourceBindings(session, incoming);
     const delta = compactCollectedDelta(session, incoming);
     session.sourceIds = [...new Set([...(session.sourceIds || []), ...incoming.map((source) => String(source.id))])];
     session.sourceTotals = { ...(session.sourceTotals || {}) };
@@ -2696,6 +2693,16 @@ function attachLeftoverSources(metrics, session, leftoverEnd, extra = {}) {
   return incoming.filter((source) => !beforeIds.has(String(source.id))).length;
 }
 
+function recordSourceBindings(session, sources) {
+  const existing = new Set(session.sourceIds);
+  for (const { id, platform, fingerprint } of sources) {
+    if (platform !== 'cursor' && platform !== 'claude') continue;
+    if (!existing.has(id) && fingerprint) {
+      session.sourceBindings = { ...session.sourceBindings, [id]: { platform, fingerprint } };
+    }
+  }
+}
+
 // Marks a Codex key as a thread and keeps its session_id for grouping.
 function recordCodexSourceSessions(session, sources) {
   for (const source of sources) {
@@ -2706,6 +2713,7 @@ function recordCodexSourceSessions(session, sources) {
 
 function applyCollectedSessionFields(session, sources, resolvedModel, opts, extra = {}) {
   const incoming = sources || [];
+  recordSourceBindings(session, incoming);
   const delta = compactCollectedDelta(session, incoming);
   session.sourceIds = [...new Set([...(session.sourceIds || []), ...incoming.map((source) => String(source.id))])];
   session.sourceTotals = { ...(session.sourceTotals || {}) };
@@ -2815,7 +2823,7 @@ function metricsBackfillFile(filePath, changeName) {
   const incoming = accountedSources(metrics, last, collected.sources, collected.ampThreads);
   if (!incoming.length) {
     // A zero-credit transition base has no contribution but must survive.
-    if (metrics.codexOverlaps?.length > overlaps || JSON.stringify(metrics.codexProgress) !== progress) saveMetricsFile(filePath, metrics);
+    if (collected.invalidated || metrics.codexOverlaps?.length > overlaps || JSON.stringify(metrics.codexProgress) !== progress) saveMetricsFile(filePath, metrics);
     return { filePath, added: 0 };
   }
   if (sessionSpendIsFrozen(last)) {
@@ -3362,23 +3370,10 @@ function resolveMetricsFile(projectDir, changeName) {
   return { filePath: activePath, archived: false, missing: true };
 }
 
-function parseFigmaUrl(url) {
-  try {
-    const parsed = new URL(url);
-    const parts = parsed.pathname.split('/').filter(Boolean);
-    const designIdx = parts.findIndex((p) => p === 'design' || p === 'file' || p === 'proto');
-    const fileKey = designIdx >= 0 ? parts[designIdx + 1] : '';
-    const nodeParam = parsed.searchParams.get('node-id') || '';
-    const nodeId = nodeParam ? nodeParam.replace(/-/g, ':') : '';
-    return { fileKey, nodeId };
-  } catch {
-    return { fileKey: '', nodeId: '' };
-  }
-}
-
 async function figmaApiGet(token, path) {
   const response = await fetch(`https://api.figma.com/v1${path}`, {
     headers: { 'X-Figma-Token': token },
+    redirect: 'error',
   });
   const text = await response.text();
   let data;
@@ -3388,9 +3383,7 @@ async function figmaApiGet(token, path) {
     data = null;
   }
   if (!response.ok) {
-    const message =
-      (data && (data.err || data.message)) || response.statusText || `HTTP ${response.status}`;
-    throw new Error(String(message));
+    throw new Error('HTTP ' + response.status + ' — check Figma access, file and node IDs');
   }
   if (!data) {
     throw new Error('Figma API returned non-JSON response');
@@ -5484,11 +5477,14 @@ hooksCommand
       return;
     }
     const projectDir = process.cwd();
+    const { takeProofPipe } = await import('./hooks/workflow/learning-proof.js');
+    const proof = takeProofPipe(projectDir, opts.session);
     const result = await runVerification({
       projectDir,
       ids: scopeIds(projectDir),
       changeId: opts.change,
       sessionId: opts.session,
+      proof,
       agentId: opts.agent ?? null,
       narrowCommand: opts.narrowCommand ?? null,
       reason: opts.reason ?? null,
@@ -5563,6 +5559,30 @@ program.configureOutput({
   outputError: (text, write) => write(process.argv[2] === 'factory' && process.argv[3] !== 'report' ? text + usageLine() + '\n' : text),
 });
 const factoryCommand = program.command('factory').description('Run the local Factory workflow in this project');
+factoryCommand.command('prompt [description]').allowExcessArguments(false)
+  .description('Choose automatic or guided Factory setup, preview USD costs and confirm before launch')
+  .option('--json', 'read one chat request from stdin and print the next question, preview or result as JSON')
+  .option('--continue <name>', 'continue a confirmed Standard or Strict task after specification review')
+  .action(async (description, opts) => {
+    const { promptCommand } = await import('../scripts/factory-prompt.mjs');
+    try {
+      await promptCommand(description, opts, { cwd: process.cwd(), prepareStore: prepareFactoryStore });
+    } catch (error) {
+      console.error(error instanceof SyntaxError ? 'Invalid Factory JSON' : error.message);
+      process.exitCode = 1;
+    }
+  });
+factoryCommand.command('ceiling [usd]').allowExcessArguments(false)
+  .description('Show or set the user default USD ceiling per new task (default $10)')
+  .action(async usd => {
+    const { ceiling, dollars } = await import('../scripts/factory-usd.mjs');
+    try {
+      console.log(dollars(ceiling(usd)));
+    } catch (error) {
+      console.error(error instanceof SyntaxError ? 'Invalid Factory JSON' : error.message);
+      process.exitCode = 1;
+    }
+  });
 // Every refusal ends with the line that states running or stopped, the phase and the required action.
 function refuse(name, message) {
   console.error(message);
@@ -5577,6 +5597,7 @@ async function runWorkflow(...args) {
       cwd: process.cwd(), prepareStore: prepareFactoryStore, commandPrefix: FACTORY_PREFIX,
     });
     console.log(JSON.stringify(result));
+    if (result.learningSuggestion || result.learningWarning) (await import('./factory-learning.js')).printLearning(result);
     console.error(result.operator.line);
     if (result.failed) process.exitCode = 1;
   } catch (error) {
@@ -5705,6 +5726,7 @@ factoryCommand.command('run <name>').allowExcessArguments(false)
       output = refusedRun(cwd, name, FACTORY_PREFIX);
     }
     console.log(JSON.stringify(output));
+    if (output.learningSuggestion || output.learningWarning) (await import('./factory-learning.js')).printLearning(output);
     console.error(output.operator.line);
     const accepted = opts.raiseTokens === undefined ? ['review', 'verify'] : ['review', 'verify', 'Implementer', 'Reviewer'];
     if (!accepted.includes(output.phase)) process.exitCode = 1;
@@ -5800,7 +5822,7 @@ program
       log.warn('Figma token: missing — open .agents/figma.local.env and set FIGMA_ACCESS_TOKEN locally (do not paste into chat)');
     }
 
-    log.info('Restart Cursor / Amp after saving the token');
+    log.info('Restart Codex / Cursor / Amp for MCP after saving the token');
     log.info('Check: npx agent-orchestrator-kit figma-status');
   });
 
@@ -5978,7 +6000,7 @@ const knowledgeCommand = new Command('knowledge')
 
 program.addCommand(knowledgeCommand);
 
-// Learning modules load only inside these handlers so other commands, Quick included, never read learning input.
+// Only the explicit protected commands below can access the maintainer ledger.
 // Handlers take ledger options as a parameter for tests; the CLI passes none, so the fixed ledger root and real uid apply.
 const learningResult = (status, stdout = '', stderr = '') => ({ status, stdout, stderr });
 
@@ -5988,28 +6010,52 @@ function learningProjectError(command, project) {
   return null;
 }
 
-function formatLearningDraft({ draft, comparison }) {
-  const refs = draft.references.map((ref) => `${ref.source}/${ref.ref} (${ref.kind})`).join(', ');
-  const collisions = [
-    ...comparison.duplicates.map((item) => `duplicate ${item.type} ${item.digest ?? item.id}`),
-    ...comparison.conflicts.map((item) => `conflict ${item.type} ${item.digest}`),
-    ...comparison.acknowledgements.map((id) => `acknowledge ${id}`),
-  ];
-  return [
-    `${draft.digest} ${draft.role} ${draft.path} [${draft.topic}]`,
-    `  rule: ${draft.rule}`,
-    `  example: ${draft.example}`,
-    `  reason: ${draft.reason}`,
-    `  benefit: ${draft.benefit}`,
-    `  references: ${refs}`,
-    `  comparison: ${collisions.length ? collisions.join('; ') : 'none'}`,
-  ].join('\n');
+function learningInput(limit, stdin, oneLine = false) {
+  let data;
+  if (stdin !== undefined) data = Buffer.from(stdin);
+  else {
+    if (isatty(0)) throw Error('Provide JSON on stdin');
+    const bytes = Buffer.alloc(limit + 1);
+    let size = 0;
+    while (size < bytes.length) {
+      const n = readSync(0, bytes, size, bytes.length - size);
+      if (!n) break;
+      size += n;
+    }
+    data = bytes.subarray(0, size);
+  }
+  if (!data.length || data.length > limit) throw Error('Invalid input size');
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(data);
+  if (oneLine && /[\r\n]/.test(text.replace(/\r?\n$/, ''))) throw Error('Expected a single correction');
+  return JSON.parse(text);
 }
 
-async function learningScan({ project, json = false } = {}, { cwd = process.cwd(), ledger } = {}) {
+async function learningCorrection(change, { json }, { cwd = process.cwd(), stdin } = {}) {
+  const { recordCorrection, printLearning } = await import('./factory-learning.js');
+  try {
+    const result = recordCorrection(cwd, change, learningInput(4096, stdin, true));
+    if (json) return learningResult(0, JSON.stringify(result));
+    const lines = [result.recorded ? 'Recorded the correction.' : 'Already recorded this pattern in this change.'];
+    printLearning(result, line => lines.push(line));
+    return learningResult(0, lines.join('\n'));
+  } catch {
+    return learningResult(1, '', 'Correction refused. Check the Standard or Strict workflow, input and private cache.');
+  }
+}
+
+async function learningExport(cwd = process.cwd()) {
+  const { readLearningCache } = await import('./learning-store.js');
+  const { observations } = readLearningCache(cwd);
+  return learningResult(0, JSON.stringify({ version: 1, observations }));
+}
+
+async function learningScan({ project, json = false, evidenceStdin = false } = {}, { cwd = process.cwd(), ledger, stdin } = {}) {
+  if (evidenceStdin && project === undefined) return learningResult(1, '', 'Evidence transfer requires a protected scan with --project.');
   if (project !== undefined && !slug(project)) return learningResult(1, '', 'learning project must be a lowercase slug');
   const { loadLearningInputs, scanLearning } = await import('./learning.js');
-  const inputs = loadLearningInputs(cwd, CANONICAL_ROLE_TOKENS);
+  const { formatLearningDraft } = await import('./factory-learning.js');
+  const evidence = evidenceStdin ? learningInput(65536, stdin) : undefined;
+  const inputs = loadLearningInputs(cwd, CANONICAL_ROLE_TOKENS, { project, evidence });
   if (inputs.error) return learningResult(1, '', `Invalid learning input: ${inputs.error}`);
   let state = { active: [], decided: [] };
   if (project !== undefined) {
@@ -6020,12 +6066,14 @@ async function learningScan({ project, json = false } = {}, { cwd = process.cwd(
   }
   const mode = project === undefined ? 'draft-only' : 'protected';
   const drafts = scanLearning(inputs.incidents, inputs.knowledge, state);
-  if (json) return learningResult(0, JSON.stringify({ mode, drafts }, null, 2));
+  const { evidenceDigest } = inputs;
+  if (json) return learningResult(0, JSON.stringify({ mode, drafts, evidenceDigest }, null, 2));
   const header = mode === 'draft-only'
     ? 'Draft-only scan: compared with pending drafts and the registry, not with ledger decisions.'
     : `Protected scan for ${project}: compared with pending drafts, active advice and the registry.`;
+  const revision = evidenceDigest ? '\nEvidence digest — ' + evidenceDigest : '';
   const body = drafts.length ? drafts.map(formatLearningDraft).join('\n\n') : 'No learning drafts.';
-  return learningResult(0, `${header}\n\n${body}`);
+  return learningResult(0, `${header}${revision}\n\n${body}`);
 }
 
 async function learningList({ project, json = false } = {}, { ledger } = {}) {
@@ -6048,12 +6096,17 @@ async function learningList({ project, json = false } = {}, { ledger } = {}) {
   return learningResult(0, lines.join('\n'));
 }
 
-async function learningDecide(action, digest, { project, reason, ack = [] } = {}, { cwd = process.cwd(), ledger, now } = {}) {
+async function learningDecide(action, digest, { project, reason, ack = [], evidenceStdin = false, evidenceDigest } = {},
+  { cwd = process.cwd(), ledger, now, stdin } = {}) {
   const invalid = learningProjectError('decide', project);
   if (invalid) return learningResult(1, '', invalid);
+  if ((evidenceStdin || evidenceDigest !== undefined) && !['approve', 'reject'].includes(action)) {
+    return learningResult(1, '', 'Evidence is only used for approve or reject.');
+  }
+  const evidence = evidenceStdin ? learningInput(65536, stdin) : undefined;
   const { decide } = await import('./learning-ledger.js');
   const result = decide(action, digest, reason, ack, {
-    ...ledger, project, projectRoot: cwd, roles: CANONICAL_ROLE_TOKENS, ...(now ? { now } : {}),
+    ...ledger, project, projectRoot: cwd, roles: CANONICAL_ROLE_TOKENS, evidence, evidenceDigest, ...(now ? { now } : {}),
   });
   if (!result.ok) return learningResult(1, '', `Learning decision refused: ${result.error}`);
   return learningResult(0, `Recorded ${result.event.action} of ${result.event.digest} as event ${result.event.seq} for ${project}.`);
@@ -6072,10 +6125,21 @@ async function emitLearning(work) {
 }
 
 const learningCommand = new Command('learning')
-  .description('Draft advice from curated incidents and record maintainer decisions');
+  .description('Inspect project learning suggestions and record protected maintainer decisions');
+learningCommand
+  .command('record-correction <change>').allowExcessArguments(false)
+  .description('Record one explicit user correction as a seven-field JSON object on stdin')
+  .option('--json', 'Print JSON')
+  .action((change, opts) => emitLearning(() => learningCorrection(change, opts)));
+learningCommand
+  .command('export').allowExcessArguments(false)
+  .description('Export local observations for human review and transfer to a trusted checkout')
+  .requiredOption('--json', 'Emit a bounded evidence snapshot')
+  .action(() => emitLearning(() => learningExport()));
 learningCommand
   .command('scan')
-  .description('Group openspec/learning.json incidents into drafts (draft-only without --project)')
+  .description('Group local and curated incidents into drafts (draft-only without --project)')
+  .option('--evidence-stdin', 'Use reviewed JSON from stdin in place of local observations with --project')
   .option('--project <slug>', 'Compare with the protected ledger of this project')
   .option('--json', 'Print JSON')
   .action((opts) => emitLearning(() => learningScan(opts)));
@@ -6090,6 +6154,8 @@ learningCommand
   .description('Record approve | reject | disable for an exact draft revision')
   .option('--project <slug>', 'Project ledger slug (required)')
   .option('--reason <text>', 'Decision rationale (required, 1-240 characters)')
+  .option('--evidence-stdin', 'Use the same reviewed evidence JSON on stdin as in the protected scan')
+  .option('--evidence-digest <hash>', 'Full evidence digest from the protected scan for approve or reject')
   .option('--ack <id>', 'Acknowledge an overlapping registry entry (repeatable)', (id, ids) => [...ids, id], [])
   .action((action, digest, opts) => emitLearning(() => learningDecide(action, digest, opts)));
 

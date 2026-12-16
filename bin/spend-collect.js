@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'fs';
 import { join, basename, sep } from 'path';
 import { homedir as osHomedir } from 'os';
@@ -10,6 +11,16 @@ import { describeOpenAiCostEstimate } from './openai-cost-estimate.js';
 import { ampAgentMode, matchAmpUsageModel, parseAmpUsageDetails } from './amp-usage.js';
 
 const PLATFORMS = ['cursor', 'claude', 'amp', 'codex'];
+
+function bindingKey(value) {
+  return typeof value === 'string' && value.trim()
+    ? createHash('sha256').update(value.trim()).digest('hex') : null;
+}
+
+function observeKey(keys, id, value) {
+  const key = bindingKey(value);
+  keys.set(id, keys.has(id) && keys.get(id) !== key ? null : key);
+}
 
 function numOrNull(value) {
   if (value == null || value === '') return null;
@@ -29,12 +40,16 @@ export function cursorSpendFingerprint(row) {
   if (input == null && output == null) return null;
   const model = String(row.model || row.modelId || '');
   const cache = numOrNull(row.cacheReadTokens) ?? 0;
-  return `${model}|${input ?? 0}|${output ?? 0}|${cache}`;
+  const key = row.fingerprint ?? bindingKey(row.conversationId);
+  return `${key ?? ''}|${model}|${input ?? 0}|${output ?? 0}|${cache}`;
 }
 
-function preferCursorSource(previous, next) {
+function preferCursorSource(previous, next, recorded) {
   if (!previous) return next;
   if (!next) return previous;
+  if (recorded && recorded.has(previous.id) !== recorded.has(next.id)) {
+    return recorded.has(previous.id) ? previous : next;
+  }
   if (next.event === 'stop' && previous.event !== 'stop') return next;
   if (previous.event === 'stop' && next.event !== 'stop') return previous;
   const prevAt = Date.parse(previous.at);
@@ -252,6 +267,7 @@ function collectClaude({ cwd, windowStart, windowEnd, existing, existingClaudeId
       }
     } catch {}
   }
+  const keys = new Map();
   const bestById = new Map();
   for (const file of files) {
     let text;
@@ -274,6 +290,7 @@ function collectClaude({ cwd, windowStart, windowEnd, existing, existingClaudeId
       if (!usage || typeof usage !== 'object') continue;
       const id = message.id;
       if (id == null || id === '') continue;
+      observeKey(keys, String(id), row.sessionId);
       if (existing.has(String(id))) continue;
       if (row.cwd !== cwd && !String(row.cwd || '').startsWith(`${cwd}${sep}`)) continue;
       if (!inWindow(row.timestamp, windowStart, windowEnd)) continue;
@@ -312,7 +329,10 @@ function collectClaude({ cwd, windowStart, windowEnd, existing, existingClaudeId
     }
   }
   if (shared.size) notes.push('claude: ' + shared.size + ' row(s) already counted by another change, skipped');
-  sources.push(...bestById.values());
+  for (const [id, record] of bestById) {
+    if (keys.get(id)) record.fingerprint = keys.get(id);
+    sources.push(record);
+  }
   return sources;
 }
 
@@ -737,7 +757,8 @@ export function enrichMetricsCursorEstimates(metrics, cwd) {
   return changed;
 }
 
-function collectCursor({ cwd, windowStart, windowEnd, existing, existingSources, notes, env, cursorConversationId }) {
+function collectCursor({ cwd, windowStart, windowEnd, existing, existingSourceTotals, existingSources, notes, env,
+  cursorConversationId, onCursorKeys }) {
   const filePath = join(cwd, CURSOR_USAGE_FILE_REL);
   if (!existsSync(filePath)) {
     notes.push('cursor: usage file missing (spend hook not installed or no turns recorded yet)');
@@ -760,6 +781,7 @@ function collectCursor({ cwd, windowStart, windowEnd, existing, existingSources,
   // several times with cumulative turn totals; keep the largest record per id.
   // Cursor sometimes omits generation_id, so stop + afterAgentResponse get two
   // ids for one turn — collapse those by token fingerprint.
+  const keys = new Map();
   const bestById = new Map();
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
@@ -772,18 +794,23 @@ function collectCursor({ cwd, windowStart, windowEnd, existing, existingSources,
     if (!row || typeof row !== 'object') continue;
     const id = row.id == null || row.id === '' ? null : String(row.id);
     if (!id) continue;
+    observeKey(keys, id, row.conversationId);
     if (filterId) {
       const rowConversationId = row.conversationId == null || row.conversationId === ''
         ? ''
         : String(row.conversationId).trim();
       if (rowConversationId !== filterId) continue;
     }
-    if (!inWindow(row.at, windowStart, windowEnd)) continue;
     const inputTokens = numOrNull(row.inputTokens);
     const outputTokens = numOrNull(row.outputTokens);
     if (inputTokens == null && outputTokens == null) continue;
-    const fp = cursorSpendFingerprint(row);
-    if (fp && existingFingerprints.has(fp)) continue;
+    // An earlier collection may have credited afterAgentResponse before
+    // its paired stop arrived with a different id, even in another window.
+    const previousTotal = numOrNull(existingSourceTotals[id]);
+    if (existing.has(id) && (previousTotal == null || (inputTokens ?? 0) + (outputTokens ?? 0) <= previousTotal)) {
+      existingFingerprints.add(cursorSpendFingerprint({ ...row, fingerprint: bindingKey(row.conversationId) }));
+    }
+    if (!inWindow(row.at, windowStart, windowEnd)) continue;
     const model = row.model || row.modelId;
     const cacheReadTokens = numOrNull(row.cacheReadTokens);
     const described = describeCursorCostEstimate({
@@ -812,10 +839,13 @@ function collectCursor({ cwd, windowStart, windowEnd, existing, existingSources,
       bestById.set(id, record);
     }
   }
+  onCursorKeys?.(keys);
   const bestByFingerprint = new Map();
   for (const record of bestById.values()) {
+    if (keys.get(record.id)) record.fingerprint = keys.get(record.id);
     const fp = cursorSpendFingerprint(record) || record.id;
-    bestByFingerprint.set(fp, preferCursorSource(bestByFingerprint.get(fp), record));
+    if (existingFingerprints.has(fp)) continue;
+    bestByFingerprint.set(fp, preferCursorSource(bestByFingerprint.get(fp), record, existing));
   }
   return [...bestByFingerprint.values()].map(stripCursorCollectMeta);
 }
@@ -1051,6 +1081,7 @@ export function collectSpend(options = {}) {
     existingClaudeIds,
     claudeBlockedBy,
     existingSources,
+    onCursorKeys: options.onCursorKeys,
     existingSourceTotals,
     env,
     homedir,

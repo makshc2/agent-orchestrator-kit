@@ -66,6 +66,20 @@ const view = (over = {}) => live.liveView({
 });
 const text = result => result.lines.join('\n');
 
+test('Parallel planning events close by sequence even when completion order differs', t => {
+  const cwd = project(t);
+  const journal = live.openJournal(cwd, 'demo', 'analysis');
+  journal.start({ repairs: 1 }, 'claude');
+  const ids = [1, 2, 3].map(() => journal.callOpen('Architect', 'uncertain'));
+  journal.callClosed({ total: 30 }, ids[2]);
+  journal.callUnknown(ids[0]);
+  journal.callClosed({ total: 20 }, ids[1]);
+  journal.callClosed({ total: 999 }, ids[2]);
+  const calls = live.readLive(cwd, 'demo').journal.calls;
+  assert.deepEqual(calls.map(c => c.tokens.total), [null, 20, 30]);
+  assert.deepEqual(calls.map(c => c.action), ['result-unknown', 'result-recorded', 'result-recorded']);
+});
+
 test('1.1(1) the journal has a closed schema and states every token outcome', t => {
   const cwd = project(t);
   const journalOf = live.openJournal(cwd, 'demo', 'run-1');

@@ -4,16 +4,31 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Factory recognizes design tasks, asks for missing references and includes the design work in its preview. Approved Figma selections produce a local design brief, measured layer data, screenshots and reusable assets before planning. Implementation and review use the same snapshot.
+- `figma-setup` registers the local launcher in Codex while preserving existing custom Figma servers.
+
 ## [0.27.0] - 2026-12-15
 
 ### Added
+
+- Start Factory from a plain-language task in chat or with `factory prompt`. Choose automatic or guided setup, review the cost estimate and confirm the plan before launch.
+- Set the shared per-task USD ceiling with `factory ceiling` (default $10) or override it for one task. Factory grows the initial allocation within that ceiling and stops further calls when the price is unknown or the limit is spent.
+- For USD-capped Codex roles, Factory detects the active session model or configured default and shows its API rates before launch. Approval pins the model and rates across repairs and continuations. Status reports identify the estimated portion of mixed-provider spending.
 - Factory ticket triage, role-based execution, provider routing, and live status and monitoring.
 - Automatic budgeting for Standard and Strict tasks. New tasks use advisory token and time targets by default. Explicit caps and repair and verification limits still apply.
 - Recover eligible hard token stops with `factory run --raise-tokens TOTAL`. Factory preserves usage and resumes the recorded phase without replaying completed roles.
 - Report input, output and cached input tokens from Codex when available.
+- Check a run's eligibility for budget history with `factory budget-check NAME`.
+
+### Upgrade
+- Install `agent-orchestrator-kit@latest` locally, then run `npx agent-orchestrator-kit update` and `npx agent-orchestrator-kit sync`. Existing root instructions are preserved. Follow the [chat setup step](README.md#enable-chat-in-an-existing-project) to enable plain-language requests in an existing project.
+- The detailed CLI and OpenSpec guide now ships as [docs/reference.md](docs/reference.md).
 
 ### Fixed
 - Preserve Reviewer usage when a routed reply cannot be used. Improve Codex and Claude spend attribution and flag unreliable historical totals.
+- Isolate spend ledger directory errors and improve setup for the browser MCP server.
 
 ## [0.26.0] - 2026-12-12
 

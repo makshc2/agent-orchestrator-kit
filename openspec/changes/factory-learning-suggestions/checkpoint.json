@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "change": "factory-learning-suggestions",
+  "seq": 1,
+  "savedAt": "2026-12-15T23:09:25.185Z",
+  "role": null,
+  "done": "3+1 synthesis, spec approval and independent code review complete. Standard and Strict collect recurring findings and offer a local draft. Protected transfer, historical decisions and offline installed CLI verified. 435 scoped tests and all 1249 tests passed. Factory full verification passed.",
+  "blocked": "",
+  "next": "Human PR review",
+  "task": "3.3",
+  "decisions": [],
+  "snapshot": {
+    "tasks": {
+      "total": 9,
+      "done": 9
+    },
+    "review": "APPROVE",
+    "head": "89b5763ba04b4ce7a91d1708d0e9ea8c88887e06",
+    "handoffSha256": null
+  },
+  "contentDigest": "e7f5b7398452bf8029ff4536c76e4598f4353fe35c9714a928daf4cb343bb44f",
+  "digest": "92a5bb8eb6df926ed7d6413fd2273ff963aa0abfd8c7a4b57fe0b527c84b5d29"
+}

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -936,9 +936,7 @@ test('a refused run names the fixed reason in the operator line', t => {
 test('a direct role run that throws repeats the fixed reason and never its diagnostic', t => {
   const { cwd, put } = project(t);
   // The direct script always works in its own checkout, so it runs from a private copy of the modules.
-  for (const file of ['scripts/factory.mjs', 'scripts/factory-triage.mjs', 'scripts/factory-status.mjs', 'scripts/factory-workflow.mjs',
-    'scripts/factory-agents.mjs', 'scripts/factory-live.mjs', 'scripts/factory-providers.mjs', 'scripts/factory-codex-adapter.mjs',
-    'scripts/factory-task-budget.mjs', 'bin/project-knowledge.js', 'bin/review-verdict.js']) put(file, readFileSync(join(root, file), 'utf8'));
+  for (const dir of ['scripts', 'bin']) cpSync(join(root, dir), join(cwd, dir), { recursive: true });
   put('package.json', { type: 'module' });
   put('.agents/factory/workflows/demo.json', w('proposal'));
   put('limits.json', { repairs: 1 });
