@@ -24,6 +24,8 @@ export function runKit(cwd, ...args) {
 function kitProcess(cwd, args, session) {
   const options = { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] };
   if (session) {
+    // Preserve fd 3 bytes for the proof limit and strict UTF-8 decoding.
+    options.encoding = 'buffer';
     options.stdio.push('pipe');
     options.env = { ...process.env, [PROOF_MARKER]: createHash('sha256').update(session).digest('hex') };
   }

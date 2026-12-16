@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
+import { statusReply } from './fixtures/factory-auth.js';
 import assert from 'node:assert/strict';
 import fs, { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -23,7 +24,7 @@ function fixture(t, { quick = false, strict = false, limits = { repairs: 1 }, be
   writeFileSync(intake, JSON.stringify({ ticket, files: 1, quick, local: true, knownCheck: true, highRisk: strict }));
   workflow(['intake', 'demo', intake], { cwd });
   writeFileSync(config, JSON.stringify(limits));
-  writeFileSync(adapter, `
+  writeFileSync(adapter, `${statusReply.adapter}
     import fs from 'node:fs';
     const req = JSON.parse(fs.readFileSync(0, 'utf8'));
     fs.appendFileSync('calls', JSON.stringify(req) + '\\n');
@@ -35,6 +36,27 @@ function fixture(t, { quick = false, strict = false, limits = { repairs: 1 }, be
   const calls = () => readFileSync(join(cwd, 'calls'), 'utf8').trim().split('\n').map(s => JSON.parse(s));
   return { cwd, adapter, config, file, calls, invoke, ticket };
 }
+
+test('an undeclared direct adapter cannot run even for discovery or reserve a call', t => {
+  const f = fixture(t);
+  const declared = readFileSync(f.adapter, 'utf8');
+  writeFileSync(f.adapter, `import fs from 'node:fs';
+    fs.writeFileSync('executed', 'PRIVATE');
+    ${statusReply.adapter}
+  `);
+  const result = f.invoke();
+  assert.equal(result.phase, 'auth-blocked');
+  assert.equal(result.reason, 'UNSUPPORTED_ADAPTER');
+  assert.equal(result.provider, 'adapter');
+  assert.match(result.message, /factory-auth-status-v1/);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE|adapter with spaces/);
+  assert.ok(!existsSync(join(f.cwd, 'executed')));
+  assert.ok(!existsSync(f.file));
+
+  writeFileSync(f.adapter, declared);
+  assert.equal(f.invoke().phase, 'review');
+  assert.deepEqual(f.calls().map(call => call.role), ['Architect']);
+});
 
 test('real Node adapter receives inert ticket and pauses privately for review', t => {
   const f = fixture(t);
@@ -348,6 +370,7 @@ function enhanced(t, behavior = '', overrides = {}) {
   put(config, limits);
   put(providers, Object.fromEntries(Object.keys(executors).map(role => [role, { provider: 'claude' }])));
   writeFileSync(join(cwd, 'claude'), '#!' + process.execPath + '\n' + `
+    ${statusReply.claude}
     const fs = require('node:fs');
     const request = JSON.parse(fs.readFileSync(0, 'utf8').trim().split('\\n').pop());
     const {slot, role, proposals} = request;
@@ -616,6 +639,7 @@ test('Analysis does not replay interrupted, over-budget, incomplete or duplicate
     assert.equal(out.analysis.slots[0].tokens, 10);
     assert.equal(out.analysis.slots[2].tokens, 30);
     if (label === 'worker failed') {
+      assert.deepEqual(out.diagnostic, { provider: 'claude', role: 'Architect', slot: 2, reason: 'PROCESS_FAILED', exitCode: 2 });
       assert.deepEqual(f.read(f.file).taskBudget.calls[1], {
         role: 'Architect', attempt: 1, slot: 2, executor: 'claude', kind: 'unknown',
         fingerprint: null, freshInput: null, output: null, cacheRead: null, cacheWrite: null,

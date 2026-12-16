@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { statusReply } from './fixtures/factory-auth.js';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -55,6 +56,7 @@ function fixture(t, { map = routes, limits = {}, replies = {} } = {}) {
     const summary = 'PRIVATE ' + role;
     const agent = 'SESSION-' + role;
     const verdict = role === 'Reviewer' ? 'APPROVE' : undefined;
+    if (patch === 'exit-127') process.exit(127);
     if (patch === 'exit-2') {
       console.error('PRIVATE launch diagnostics');
       console.log(JSON.stringify({ tokens: 7, costMicros: null }));
@@ -75,10 +77,10 @@ function fixture(t, { map = routes, limits = {}, replies = {} } = {}) {
     }));
   `;
   const install = cli => writeFileSync(join(bin, cli),
-    `#!${process.execPath}\nconst fs = require('node:fs'), cli = '${cli}';\n` + fake, { mode: 0o700 });
+    `#!${process.execPath}\nconst fs = require('node:fs'), cli = '${cli}';\n${statusReply[cli]}\n` + fake, { mode: 0o700 });
   install('claude');
   install('cursor-agent');
-  writeFileSync(adapter, "import fs from 'node:fs'; const cli = 'direct';\n" + fake);
+  writeFileSync(adapter, statusReply.adapter + "import fs from 'node:fs'; const cli = 'direct';\n" + fake);
   const calls = () => readFileSync(log, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
   const journal = () => readLive(cwd, 'demo').journal;
   let checks = 0;
@@ -324,43 +326,59 @@ test('a direct Grok review exceeding its budget is charged before rejecting its 
   assert.equal(f.journal().final.phase, 'budget');
 });
 
-test('missing Claude and corrupt Cursor output require manual checks without retries', t => {
-  for (const missing of [true, false]) {
-    const Architect = missing ? routes.Architect : routes.Implementer;
-    const f = fixture(t, { map: { ...routes, Architect }, replies: { Architect: 'corrupt' } });
-    if (missing) rmSync(join(f.bin, 'claude'));
+test('missing CLI blocks before reservation and can be retried after installation', t => {
+  for (const provider of ['claude', 'codex']) {
+    const f = fixture(t, { map: { ...routes, Architect: { provider } } });
+    rmSync(join(f.bin, provider), { force: true });
+    const output = f.run();
+    assert.equal(output.phase, 'auth-blocked');
+    assert.match(output.next, /Architect.*ENOENT/);
+    assert.ok(!existsSync(f.checkpoint));
+    assert.deepEqual(f.calls(), []);
+    f.install(provider);
+    assert.equal(f.run().phase, 'review');
+    assert.deepEqual(f.calls().map(c => c.role), ['Architect']);
+  }
+});
+
+test('failed Claude and corrupt Cursor output require manual checks without retries', t => {
+  for (const launch of [true, false]) {
+    const Architect = launch ? routes.Architect : routes.Implementer;
+    const f = fixture(t, { map: { ...routes, Architect }, replies: { Architect: launch ? 'exit-127' : 'corrupt' } });
     const output = f.run();
     assert.equal(output.phase, 'uncertain');
-    assert.match(output.next, missing ? /Architect.*launch.*OpenSpec/ : /Architect.*response.*OpenSpec/);
+    assert.match(output.next, launch ? /Architect.*launch.*OpenSpec/ : /Architect.*response.*OpenSpec/);
     assert.equal(read(f.checkpoint).reserved, 'Architect');
     assert.equal(f.journal().calls[0].tokens.state, 'unknown');
-    if (missing) f.install('claude');
     assert.equal(f.run().phase, 'uncertain');
-    assert.equal(f.calls().length, missing ? 0 : 1);
+    assert.equal(f.calls().length, 1);
   }
 });
 
 for (const [provider, failure, category] of [
   ['codex', 'corrupt', /Architect.*response could not be accepted/],
-  ['codex', 'missing', /Architect.*launch failed/],
+  ['codex', 'exit-127', /Architect.*launch failed/],
   ['claude', 'exit-2', /Architect.*launch failed/],
 ]) {
   test('codex-category: ' + provider + ' ' + failure + ' requires manual inspection without replay', t => {
     const f = fixture(t, { map: { ...routes, Architect: { provider } }, replies: { Architect: failure } });
-    if (provider === 'codex' && failure !== 'missing') f.install('codex');
+    if (provider === 'codex') f.install('codex');
 
     const output = f.run();
     const saved = read(f.checkpoint);
 
     assert.deepEqual([output.phase, saved.phase, saved.reserved], ['uncertain', 'uncertain', 'Architect']);
     assert.match(output.next, category);
+    if (failure === 'exit-2') {
+      assert.deepEqual(output.diagnostic, { provider, role: 'Architect', reason: 'PROCESS_FAILED', exitCode: 2 });
+      assert.doesNotMatch(JSON.stringify(output), /PRIVATE/);
+    }
     assert.match(output.next, /OpenSpec.*manually without replay/);
     assert.doesNotMatch(output.next, /factory-codex-|answer\.json/);
     assert.equal(f.journal().calls[0].tokens.state, 'unknown');
-    if (failure === 'missing') f.install('codex');
     assert.equal(f.run().phase, 'uncertain');
     assert.deepEqual(read(f.checkpoint), saved);
-    assert.deepEqual(f.calls().map(call => call.cli), failure === 'missing' ? [] : [provider]);
+    assert.deepEqual(f.calls().map(call => call.cli), [provider]);
   });
 }
 

@@ -1,5 +1,5 @@
 verifier:
-  test_command: node --test --test-concurrency=2 test/*.test.js
+  test_command: node --test --test-concurrency=8 test/*.test.js
 hooks:
   enabled: true
   mode: observe
@@ -7,4 +7,4 @@ hooks:
     verification:
       enabled: true
       mode: observe
-      options: {"timeoutMs":300000}
+      options: {"timeoutMs":360000}

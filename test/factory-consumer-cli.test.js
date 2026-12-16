@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { statusReply } from './fixtures/factory-auth.js';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -22,6 +23,8 @@ test('offline packed Factory operates in a separate consumer without kit sources
   mkdirSync(env.HOME);
   delete env.CODEX_THREAD_ID;
   delete env.CODEX_SESSION_ID;
+  delete env.CODEX_API_KEY;
+  delete env.FACTORY_PROVIDER_TIMEOUT_MS;
   function run(cmd, args, status = 0, at = cwd) {
     const child = spawnSync(cmd, args, { cwd: at, env, encoding: 'utf8', timeout: 60000 });
     assert.equal(child.status, status, [args.join(' '), child.error, child.stderr, child.stdout].join('\n'));
@@ -64,9 +67,11 @@ test('offline packed Factory operates in a separate consumer without kit sources
     assert.ok(existsSync(join(kit, link)), 'Missing packaged README target ' + link);
   }
   const instructions = readFileSync(join(kit, 'templates/.agents/commands/factory-prompt.md'), 'utf8');
-  for (const field of ['offer.phasePlans.ordinary', 'offer.phasePlans.enhanced', 'preview.phasePlan.rows']) {
+  for (const field of ['offer.phasePlans.ordinary', 'offer.phasePlans.enhanced', 'preview.phasePlan.rows', 'preview.codexProjection', 'retryMicros']) {
     assert.ok(instructions.includes(field), 'Installed chat must disclose ' + field);
   }
+  assert.match(instructions, /Only after approval.*factory prompt --json --progress.*background session.*literal stdin.*factory prompt --continue NAME --json --progress.*stderr.*factory status NAME --live --json.*every two seconds.*running=false.*single final stdout JSON/s);
+  assert.match(instructions, /session is lost, stop polling.*Never restart/s);
   assert.ok(existsSync(join(kit, 'scripts/factory-phase-models.mjs')));
   const snapshot = () => readdirSync(kit, { recursive: true, withFileTypes: true })
     .filter(file => file.isFile()).map(file => {
@@ -126,6 +131,7 @@ test('offline packed Factory operates in a separate consumer without kit sources
     factory(args, 1);
   }
   assert.match(factory(['status', 'demo']), /^Factory demo: STOPPED \(nothing is running\) \| phase: none .*factory intake demo FILE\.json\n$/);
+  assert.deepEqual(JSON.parse(factory(['status', '--json'], 1)), { error: 'no-active-task' });
   factory(['pause', 'demo'], 1);
   assert.equal(run('git', ['status', '--porcelain']), '');
   assert.ok(!existsSync(join(cwd, '.agents/factory')));
@@ -141,7 +147,7 @@ test('offline packed Factory operates in a separate consumer without kit sources
   assert.equal(readFileSync(join(cwd, '.gitignore'), 'utf8'), '*.log\n.agents/factory/\n');
   factory(['start', 'demo'], 1);
   assert.equal(count(), 0);
-  put('../adapter.mjs', "console.log(JSON.stringify({ agent: 'planner', summary: 'PRIVATE plan', tokens: 1, costMicros: 1 }))");
+  put('../adapter.mjs', statusReply.adapter + "console.log(JSON.stringify({ agent: 'planner', summary: 'PRIVATE plan', tokens: 1, costMicros: 1 }))");
   put('../limits.json', '{"repairs":1}');
   const planned = result(['run', 'demo', '--adapter', '../adapter.mjs', '--limits', '../limits.json']);
   assert.deepEqual([planned.phase, planned.operator.phase, planned.operator.running], ['review', 'agents:review', false]);
@@ -152,6 +158,13 @@ test('offline packed Factory operates in a separate consumer without kit sources
   assert.equal(result(['stop', 'demo']).hold, 'stop');
   factory(['start', 'demo'], 1);
   assert.equal(JSON.parse(factory(['status', 'demo', '--json'])).hold, 'stop');
+  const selected = result(['status', '--live', '--json']);
+  const named = result(['status', 'demo', '--live', '--json']);
+  // Separate CLI processes sample the clock at different instants.
+  assert.ok(selected.live.call.sinceLastEventMs >= 0);
+  assert.ok(named.live.call.sinceLastEventMs >= selected.live.call.sinceLastEventMs);
+  selected.live.call.sinceLastEventMs = named.live.call.sinceLastEventMs;
+  assert.deepEqual(selected, named);
   assert.match(result(['resume', 'demo']).operator.operatorAction,
     /^\/opsx:review demo, then npx agent-orchestrator-kit factory run demo --adapter ADAPTER\.mjs --limits LIMITS\.json /);
   assert.equal(result(['start', 'demo']).phase, 'apply');
@@ -190,7 +203,7 @@ test('offline packed Factory operates in a separate consumer without kit sources
   assert.equal(result(['intake', 'routed', 'request.json']).tier, 'Standard');
   const local = { provider: 'grok', adapter: './direct.mjs' };
   put('../providers.json', JSON.stringify({ Architect: local, Implementer: local, Reviewer: local }));
-  put('../direct.mjs', `
+  put('../direct.mjs', `${statusReply.adapter}
     import fs from 'node:fs';
     const { name, role } = JSON.parse(fs.readFileSync(0, 'utf8'));
     fs.appendFileSync('../provider-calls', name + '/' + role);
@@ -221,7 +234,7 @@ test('offline packed Factory operates in a separate consumer without kit sources
   assert.deepEqual(result(['intake', 'capped', 'request.json']).taskBudget, preview.taskBudget);
   assert.equal(result(['status', 'capped', '--json']).taskBudget.state, 'provisional');
   put('../cap.json', '{"tokens":100,"repairs":1,"reviewerReserve":{"tokens":30}}');
-  put('../capped.mjs', `
+  put('../capped.mjs', `${statusReply.adapter}
     import fs from 'node:fs';
     import { spawnSync } from 'node:child_process';
     const { remaining, name } = JSON.parse(fs.readFileSync(0));
@@ -257,24 +270,59 @@ test('offline packed Factory operates in a separate consumer without kit sources
 
   // Exercise the chat entrypoint and real plan/review gates from the installed tarball.
   env.XDG_CONFIG_HOME = join(dir, 'config');
-  env.PATH = join(cwd, 'bin') + ':' + env.PATH;
-  writeFileSync(join(cwd, 'bin/claude'), `#!/usr/bin/env node
-    const fs = require('node:fs');
-    const req = JSON.parse(fs.readFileSync(0, 'utf8').trim().split('\\n').pop());
-    fs.appendFileSync('../chat-calls', JSON.stringify([req.name,req.role ?? req.slot,req.proposals])+'\\n');
-    if (req.role === 'Architect') {
+  rmSync(join(dir, 'fail'));
+  // Give the preview and login checks only the local provider doubles.
+  const tools = join(dir, 'tools');
+  mkdirSync(tools);
+  for (const tool of ['node', 'npm', 'npx', 'sh', 'git']) {
+    const path = env.PATH.split(':').map(bin => join(bin, tool)).find(existsSync);
+    symlinkSync(path, join(tools, tool));
+  }
+  env.PATH = join(cwd, 'bin') + ':' + tools;
+  const cycleTasks = tasks + '- [ ] 1.2 [factory-verify] Run full verification\n  Files: check.cjs\n  Do: Run node check.cjs.\n  Done-when: Exit code is zero.\n';
+  const reviewSummary = '1.1 | ✓ | Greeting is specified\n1.2 | ✓ | Verification is executable';
+  const cycleReply = `
+    const operation = req.operation ?? req.role ?? req.slot;
+    const spec = operation === 'spec-review';
+    if (operation === 'plan') {
       fs.cpSync('openspec/changes/demo', req.changeDir, { recursive: true });
       fs.rmSync(req.changeDir + '/review.md');
+      fs.rmSync(req.changeDir + '/apply-notes.md');
+      fs.writeFileSync(req.changeDir + '/tasks.md', ${JSON.stringify(cycleTasks)});
     }
+    if (operation === 'implement') {
+      const tasks = req.changeDir + '/tasks.md';
+      fs.writeFileSync(tasks, fs.readFileSync(tasks, 'utf8').replace('[ ]', '[x]'));
+    }
+    const summary = spec ? ${JSON.stringify(reviewSummary)} : 'done';
     const verdict = req.role === 'Reviewer' ? 'APPROVE' : undefined;
-    console.log(JSON.stringify({ type: 'result', is_error: false, session_id: req.role ?? 'worker-' + req.slot,
-      total_cost_usd: 0.25, result: JSON.stringify({summary:'done', verdict}) }));
+  `;
+  const calls = name => readFileSync(join(dir, 'chat-calls'), 'utf8').trim().split('\n')
+    .map(JSON.parse).filter(row => row[0] === name);
+  const cycle = ['plan', 'spec-review', 'implement', 'Reviewer'];
+  function checkCycle(name, output, before) {
+    assert.equal(output.phase, 'human-pr', JSON.stringify(output));
+    assert.equal(count(), before + 1);
+    const folder = join(cwd, 'openspec/changes', name);
+    assert.equal(readFileSync(join(folder, 'tasks.md'), 'utf8'), cycleTasks.replaceAll('[ ]', '[x]'));
+    assert.ok(readFileSync(join(folder, 'review.md'), 'utf8').includes(reviewSummary));
+    assert.equal(readFileSync(join(folder, 'apply-notes.md'), 'utf8').trim(), reviewSummary);
+  }
+  writeFileSync(join(cwd, 'bin/claude'), `#!/usr/bin/env node
+    ${statusReply.claude}
+    const fs = require('node:fs');
+    const req = JSON.parse(fs.readFileSync(0, 'utf8').trim().split('\\n').pop());
+    ${cycleReply}
+    fs.appendFileSync('../chat-calls', JSON.stringify([req.name, operation, req.proposals])+'\\n');
+    console.log(JSON.stringify({ type: 'result', is_error: false, session_id: 'session-' + operation,
+      total_cost_usd: 0.25, result: JSON.stringify({summary, verdict}) }));
   `, { mode: 0o700 });
   function chat(data, preload = []) {
     const child = spawnSync(process.execPath, [...preload, entry, 'factory', 'prompt', '--json'], {
-      cwd, env, input: JSON.stringify(data), encoding: 'utf8', timeout: 30000,
+      cwd, env, input: JSON.stringify(data), encoding: 'utf8', timeout: 90000,
     });
     assert.equal(child.status, 0, child.stderr + child.stdout);
+    assert.equal(child.stderr, '');
     return JSON.parse(child.stdout);
   }
   // Reuse the packed Standard, Strict and design runs below to exercise separate CLI processes.
@@ -295,43 +343,36 @@ test('offline packed Factory operates in a separate consumer without kit sources
   assert.deepEqual(readFileSync(join(cwd, legacy)), beforeRead);
   const prompt = chat(begin('chat-demo', 'Add a greeting', 'en'));
   assert.equal(prompt.preview.executors.Architect, 'claude');
-  assert.equal(chat({ ...prompt.request, confirm: prompt.confirmation }).phase, 'review');
-  const again = ['prompt', '--continue', 'chat-demo', '--json'];
-  assert.equal(result(again, 1).phase, 'blocked');
-  put('openspec/changes/chat-demo/review.md', 'Verdict: APPROVE\n## Previous findings\nnone\n');
-  const continuation = result(again);
-  assert.equal(continuation.phase, 'verify');
-  assert.equal(continuation.usd.spentUsd, 0.75);
+  assert.equal(prompt.preview.cycle, 1);
+  const beforeChat = count();
+  const completed = chat({ ...prompt.request, confirm: prompt.confirmation });
+  checkCycle('chat-demo', completed, beforeChat);
+  assert.equal(completed.usd.spentUsd, 1);
+  assert.equal(result(['prompt', '--continue', 'chat-demo', '--json']).phase, 'human-pr');
+  assert.equal(count(), beforeChat + 1);
+  assert.deepEqual(calls('chat-demo').map(row => row[1]), cycle);
   checkLanguage('chat-demo', 'en', 'PR evidence');
   for (const answer of ['yes', 'no']) {
     const name = 'strict-' + answer;
-    const calls = () => readFileSync(join(dir, 'chat-calls'), 'utf8').trim().split('\n')
-      .map(JSON.parse).filter(row => row[0] === name);
     const quote = chat(begin(name, 'Міграція бази даних', 'uk'));
     assert.equal(quote.phase, 'analysis-decision');
     assert.equal(quote.confirmation, undefined);
     const plan = chat({ ...quote.request, analysisDecision: { offerDigest: quote.offer.offerDigest, answer } });
     assert.equal(plan.phase, 'preview');
-    assert.deepEqual(calls(), []);
-    const paused = chat({ ...plan.request, confirm: plan.confirmation });
-    assert.equal(paused.phase, 'review');
-    assert.equal(paused.usd.spentUsd, answer === 'yes' ? 1 : 0.25);
-    assert.deepEqual(calls().map(row => row[1]).sort(), answer === 'yes' ? [1, 2, 3, 'Architect'] : ['Architect']);
-    assert.deepEqual(calls().at(-1)[2], answer === 'yes' ? ['done', 'done', 'done'] : null);
+    assert.deepEqual(calls(name), []);
+    const beforeStrict = count();
+    const complete = chat({ ...plan.request, confirm: plan.confirmation });
+    checkCycle(name, complete, beforeStrict);
+    assert.equal(complete.usd.spentUsd, answer === 'yes' ? 1.75 : 1);
+    const events = calls(name);
+    assert.deepEqual(events.slice(0, -4).map(row => row[1]).sort(), answer === 'yes' ? [1, 2, 3] : []);
+    assert.deepEqual(events.slice(-4).map(row => row[1]), cycle);
+    assert.deepEqual(events.at(-4)[2], answer === 'yes' ? ['done', 'done', 'done'] : null);
     const status = result(['status', name, '--json']);
-    assert.deepEqual(status.agents.analysis, paused.analysis);
-    assert.equal(status.taskBudget.usd.spentUsd, paused.usd.spentUsd);
-    if (answer === 'yes') {
-      assert.equal(paused.analysis.slots.length, 3);
-      put('openspec/changes/' + name + '/review.md', 'Verdict: APPROVE\n## Previous findings\nnone\n');
-      const complete = result(['prompt', '--continue', name, '--json']);
-      assert.equal(complete.phase, 'verify');
-      assert.equal(complete.usd.spentUsd, 1.5);
-      checkLanguage(name, 'uk', 'Докази для PR');
-      rmSync(join(dir, 'fail'));
-      assert.equal(result(['verify', name, '--reviewed']).phase, 'verified');
-      assert.equal(calls().length, 6);
-    }
+    assert.deepEqual(status.agents.analysis, complete.analysis);
+    assert.equal(status.taskBudget.usd.spentUsd, complete.usd.spentUsd);
+    if (answer === 'yes') assert.equal(complete.analysis.slots.length, 3);
+    checkLanguage(name, 'uk', 'Докази для PR');
   }
   // The packed CLI, including its Figma client, must run offline without any host MCP integration.
   put('figma-offline.cjs', `
@@ -353,13 +394,12 @@ test('offline packed Factory operates in a separate consumer without kit sources
   const ui = designChat(begin('ui-demo', 'Dodaj przycisk https://www.figma.com/design/Demo/Screen?node-id=1-2', 'pl'));
   assert.equal(ui.preview.design.source, 'figma');
   assert.ok(!existsSync(join(cwd, 'figma-requests')));
+  const beforeUi = count();
   const uiPlanned = designChat({ ...ui.request, confirm: ui.confirmation });
-  assert.equal(uiPlanned.phase, 'review');
+  checkCycle('ui-demo', uiPlanned, beforeUi);
   assert.ok(existsSync(join(cwd, uiPlanned.design.brief)));
   assert.equal(readFileSync(join(cwd, 'figma-requests'), 'utf8'), '/v1/files/Demo/nodes\n/v1/images/Demo\n/demo.png\n');
   rmSync(join(cwd, '.agents/figma.local.env'));
-  put('openspec/changes/ui-demo/review.md', 'Verdict: APPROVE\n## Previous findings\nnone\n');
-  assert.equal(result(['prompt', '--continue', 'ui-demo', '--json']).phase, 'verify');
   checkLanguage('ui-demo', 'pl', 'Dowody do PR');
   // Session detection orders providers. The selected phase models come from the local catalog.
   env.CODEX_THREAD_ID = 'offline-fixture';
@@ -372,6 +412,7 @@ test('offline packed Factory operates in a separate consumer without kit sources
   writeFileSync(catalog, JSON.stringify({ models: ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.3-astra'].map(slug =>
     ({ slug, visibility: 'list', supported_reasoning_levels: ['low', 'medium', 'high'].map(effort => ({ effort })) })) }));
   writeFileSync(join(cwd, 'bin/codex'), `#!/usr/bin/env node
+    ${statusReply.codex}
     const fs = require('node:fs');
     const req = JSON.parse(fs.readFileSync(0, 'utf8').trim().split('\\n').pop());
     const arg = flag => process.argv[process.argv.indexOf(flag) + 1];
@@ -383,13 +424,9 @@ test('offline packed Factory operates in a separate consumer without kit sources
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
       }
     }
-    if (req.role === 'Architect') {
-      fs.cpSync('openspec/changes/demo', req.changeDir, { recursive: true });
-      fs.rmSync(req.changeDir + '/review.md');
-    }
-    fs.writeFileSync(arg('--output-last-message'), JSON.stringify({ summary: 'PRIVATE answer',
-      verdict: req.role === 'Reviewer' ? 'APPROVE' : undefined }));
-    console.log(JSON.stringify({ type: 'thread.started', thread_id: 'PRIVATE-' + req.role }));
+    ${cycleReply}
+    fs.writeFileSync(arg('--output-last-message'), JSON.stringify({ summary: spec ? summary : 'PRIVATE answer', verdict }));
+    console.log(JSON.stringify({ type: 'thread.started', thread_id: 'PRIVATE-' + operation }));
     console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 5, cached_input_tokens: 2, output_tokens: 2 } }));
   `, { mode: 0o700 });
   const codexPlan = chat({ name: 'codex-preview', description: 'Add a PRIVATE greeting', answers: { mode: 'auto' } });
@@ -400,10 +437,11 @@ test('offline packed Factory operates in a separate consumer without kit sources
   assert.ok(!existsSync(join(dir, 'codex-calls')));
 
   function follow(args, input) {
-    const child = spawn(process.execPath, [entry, 'factory', ...args], { cwd, env, timeout: 30000 });
+    const child = spawn(process.execPath, [entry, 'factory', ...args], { cwd, env, timeout: 90000 });
     let output = '';
     child.stdout.on('data', chunk => { output += chunk; });
-    child.stderr.on('data', chunk => { output += chunk; });
+    let stderr = '';
+    child.stderr.on('data', chunk => { stderr += chunk; });
     child.stdin.end(input);
     const closed = new Promise(resolve => child.on('close', resolve));
     async function until(ready) {
@@ -413,7 +451,7 @@ test('offline packed Factory operates in a separate consumer without kit sources
       }
       assert.ok(ready(output), args.join(' ') + '\n' + output);
     }
-    return { until, closed, text: () => output };
+    return { until, closed, text: () => output, stderr: () => stderr };
   }
   async function observe(plan) {
     const { name } = plan.request;
@@ -421,7 +459,8 @@ test('offline packed Factory operates in a separate consumer without kit sources
     const first = rows[0];
     const quick = first.phase === 'quick';
     const inspect = () => result(['status', name, '--json', '--live']);
-    const run = follow(['prompt', '--json'], JSON.stringify({ ...plan.request, confirm: plan.confirmation }));
+    const beforeCodex = count();
+    const run = follow(['prompt', '--json', '--progress'], JSON.stringify({ ...plan.request, confirm: plan.confirmation }));
     let watch;
     try {
       await run.until(() => existsSync(join(dir, name + '-ready')));
@@ -439,13 +478,19 @@ test('offline packed Factory operates in a separate consumer without kit sources
         assert.deepEqual((quick ? plain.quickCall : plain.agents).codexEstimate, pending.live.codexEstimate);
         assert.match(factory(['status', name]), /incurred estimate: pending/);
         assert.match(factory(['status', name, '--live']), /incurred estimate: pending/);
-        watch = follow(['watch', name, '--live', '--interval', '0.05', '--timeout', '15']);
+        watch = follow(['watch', name, '--live', '--interval', '0.05', '--timeout', '60']);
         await watch.until(output => output.includes('incurred estimate: pending'));
       }
     } finally {
       put('../' + name + '-release', '');
     }
     assert.equal(await run.closed, 0, run.text());
+    if (quick) assert.equal(run.stderr(), '');
+    else {
+      checkCycle(name, JSON.parse(run.text()), beforeCodex);
+      assert.match(run.stderr(), /Codex.*base .*with retries .*Planning.*Plan review.*Implementation.*Code review.*Verification/s);
+      assert.doesNotMatch(run.stderr(), /PRIVATE/);
+    }
     assert.ok(!run.text().includes(first.model), 'Launch output must leave selection details to status');
     if (watch) {
       assert.equal(await watch.closed, 0, watch.text());
@@ -456,7 +501,9 @@ test('offline packed Factory operates in a separate consumer without kit sources
     const estimate = (quick ? finished.quickCall : finished.agents).codexEstimate;
     assert.deepEqual(finished.live.codexEstimate, estimate);
     assert.deepEqual(estimate.phases[0], { ...first, state: 'charged', calls: 1, estimatedMicros: quick ? 2 : 14 });
-    assert.ok(estimate.phases.slice(1).every(row => row.state === 'unused' && row.estimatedMicros === null));
+    assert.deepEqual(estimate.phases.filter(row => row.state === 'charged').map(row => row.phase),
+      quick ? ['quick'] : ['architect', 'spec-review', 'implementation', 'review']);
+    assert.ok(estimate.phases.filter(row => row.state !== 'charged').every(row => row.state === 'unused' && row.estimatedMicros === null));
     for (const flags of [[], ['--live']]) {
       const text = factory(['status', name, ...flags]);
       assert.ok(text.includes(first.model) && text.includes(first.effort) && text.includes(first.reason));
@@ -467,15 +514,17 @@ test('offline packed Factory operates in a separate consumer without kit sources
   await observe(quickPlan);
   await observe(codexPlan);
   writeFileSync(catalog, '{"models":[]}');
-  put('openspec/changes/codex-preview/review.md', 'Verdict: APPROVE\n## Previous findings\nnone\n');
-  assert.equal(result(['prompt', '--continue', 'codex-preview', '--json']).phase, 'verify');
   const resumed = result(['status', 'codex-preview', '--json']);
   const { phases, byModel, estimatedMicros } = resumed.agents.codexEstimate;
-  assert.deepEqual(phases.map(({ calls, state, estimatedMicros, ...row }) => row), codexPlan.preview.phasePlan.rows);
-  assert.equal(estimatedMicros, 55);
+  const { maxRepairs, completions } = codexPlan.preview.automation;
+  assert.deepEqual(phases.map(({ calls, state, estimatedMicros, ...row }) => row),
+    codexPlan.preview.phasePlan.rows.map(row => row.phase === 'fix'
+      ? { ...row, occurrences: maxRepairs + completions }
+      : row.phase === 're-review' ? { ...row, occurrences: maxRepairs } : row));
+  assert.equal(estimatedMicros, 82);
   assert.equal(byModel['gpt-6.1-terra'].estimatedMicros, 28);
-  assert.equal(byModel['gpt-6.2-sol'].estimatedMicros, 27);
-  assert.equal(resumed.taskBudget.usd.codexEstimatedUsd, 55 / 1e6);
+  assert.equal(byModel['gpt-6.2-sol'].estimatedMicros, 54);
+  assert.equal(resumed.taskBudget.usd.codexEstimatedUsd, 82 / 1e6);
   const actual = readFileSync(join(dir, 'codex-calls'), 'utf8').trim().split('\n').map(JSON.parse);
   const used = [quickPlan.preview.phasePlan.rows[0], ...phases.filter(row => row.state === 'charged')];
   assert.deepEqual(actual, used.map(row => [row.role, row.model, 'model_reasoning_effort=' + JSON.stringify(row.effort)]));
@@ -508,7 +557,7 @@ test('offline packed Factory operates in a separate consumer without kit sources
     topic: 'greeting', role: 'Implementer', path: 'hello.js', rule: 'Check the greeting language.',
     example: 'A translation was missing.', reason: 'Some greetings were untranslated.', benefit: 'Consistent greetings.',
   };
-  put('../learning.mjs', `
+  put('../learning.mjs', `${statusReply.adapter}
     import fs from 'node:fs';
     const { role, remaining } = JSON.parse(fs.readFileSync(0));
     fs.appendFileSync('../learning-calls', role + '\\n');

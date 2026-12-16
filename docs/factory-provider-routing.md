@@ -19,6 +19,32 @@ npx agent-orchestrator-kit factory status NAME --live
 
 Use the same files when continuing. The first run writes a plan and stops for independent specification review. Follow the operator line after review. Each role starts in a fresh process in the same checkout. The approved OpenSpec files carry context across providers. Factory checks the plan before code work and blocks approval if the Reviewer returns the Implementer's session ID. Separate IDs alone cannot establish independence.
 
+## Provider preferences
+
+Run `npx agent-orchestrator-kit factory providers --json` for the user order and CLI status without a model call. The following settings apply across projects to new prompts.
+
+| Command after `factory providers` | Selection |
+| --- | --- |
+| `codex` | Only Codex is allowed |
+| `codex,claude` | Prefer Codex, allow Claude, skip Cursor entirely |
+| `--reset` | Restore session detection and the built-in order |
+
+The list lives in `$XDG_CONFIG_HOME/agent-orchestrator-kit/factory-providers.json` or `~/.config/agent-orchestrator-kit/factory-providers.json`. A role may explicitly select any permitted, authenticated CLI. Updating settings does not reroute existing tasks. The list does not configure the separate direct `factory run` command.
+
+## Login checks
+
+Before recommending a provider, `factory prompt` checks the login of each installed, allowed CLI. Only authenticated providers appear in automatic and guided choices. An explicit selection must be eligible. The preview exposes `providerStatus` with the safe status of each CLI. After confirmation Factory checks the selected routes again before creating the task, fetching design data or calling a model. A continuation checks the routes bound to the existing task before further model calls. Checks run in the project directory with the same environment as generation. They cannot establish quota or model availability.
+
+| Route | Status command |
+| --- | --- |
+| Codex | `codex login status` |
+| Claude | `claude --safe-mode auth status --json` |
+| Cursor and grok-cursor | `cursor-agent status --format json` |
+
+An `auth-blocked` response names the affected roles and the provider. Use the same terminal or IDE environment for sign-in. For Codex check which `CODEX_HOME` that environment uses. An unrecognized result, timeout, or missing executable stops the check. Factory discards status output. Remove `CODEX_API_KEY` and `CURSOR_API_KEY` overrides for their respective routes because login status cannot verify those overrides.
+
+A custom `--adapter` or a trusted Grok route in a provider map must declare `// factory-auth-status-v1` on its first line. When invoked with `--factory-auth-status`, it must check access without generating content, print only `{"authenticated":true}` on success and exit zero. Return a nonzero exit on failure. The bundled Codex adapter uses the Codex CLI check directly.
+
 ## Routes
 
 | Role entry | Local execution and permissions |
@@ -64,6 +90,10 @@ Factory counts this estimate against the existing balance, including repeat call
 
 ## Limits and recovery
 
+Each provider call has a 30-minute timeout. Set `FACTORY_PROVIDER_TIMEOUT_MS` to a positive decimal integer up to `86400000` (24 hours) to change it. For example, `FACTORY_PROVIDER_TIMEOUT_MS=3600000` allows one hour per call. This applies to Quick, each parallel analysis slot, synthesis, implementation and review, including external adapters. Factory gives the built-in Codex adapter and analysis wrappers extra time to clean up after a timeout. The task's separate time budget still applies between calls.
+
+If a call times out, check for running processes and inspect the workspace and provider usage before taking any manual action. Increasing the timeout cannot replay an uncertain call.
+
 Use a limits JSON with a nonnegative `repairs` count. For example, `{"repairs":1,"tokens":500000,"reviewerReserve":{"tokens":50000}}` reserves 50,000 tokens for review. Factory checks usage between calls. A single call can exceed the balance.
 
 Claude Code and Cursor must accept stdin and emit one successful JSON result with a session ID and a JSON answer inside the result string. Factory checks `usage.total_tokens` or `usage.totalTokens` against the available components. Without an explicit total it needs a complete breakdown with known cache overlap. Claude reports fresh input, cache reads, cache writes and output separately. Cache lifetime counts subdivide writes. When Cursor reports only components with unknown overlap, the total stays `null`. Factory never adds reasoning tokens to output a second time.
@@ -82,9 +112,24 @@ For example, suppose usage before review is 14 tokens and 18 costMicros. Cursor 
 
 If the recorded spend exceeds a cap or a capped metric is unknown, `budget` takes precedence. Otherwise the run stays `uncertain` for manual inspection, including when the reported amount exactly matches the remaining allowance. If neither counter is trustworthy and the answer is unusable, expect `uncertain` and an unknown event. Check provider records before reconciling the cost. Do not replay the call.
 
+### Diagnosing a failed launch
+
+Check the immediate launch output. When available, `diagnostic` contains the provider, role, reason and exit code (null if unavailable). For parallel analysis it identifies the first failed slot with a diagnostic in slot order. The interactive prompt prints the category too. These hints come from local process errors and recognized CLI messages. They cannot establish billing or authorize a retry. Factory discards the raw error output and keeps the hints out of the checkpoint and usage ledger.
+
+| Reason | What to check |
+|---|---|
+| `WORKSPACE_TRUST` | Open `cursor-agent` interactively in the exact working directory and inspect the project before deciding whether to trust it. Trust in a different checkout may not apply. |
+| `AUTH`, `ACCESS_DENIED`, `MODEL_ACCESS` | Check the active account, organization policy and model access. For Claude use `claude --safe-mode auth status`. |
+| `PERMISSION_DENIED` | Check the role's required actions and the allowed tools. |
+| `BILLING`, `RATE_LIMIT` | Check the provider account and quota. |
+| `CLI_ARGUMENTS`, `ENOENT`, `EACCES` | Check the CLI version, executable, working directory and PATH. |
+| `NETWORK`, `ETIMEDOUT`, `SIGNAL`, `ENOBUFS` | Check connectivity, process limits, timeout and output size. |
+| `TEXT_BEFORE_JSON` | The result contains text before a summary object. Cursor can join progress updates and the final answer. Factory requests silent tool use and rejects mixed output. |
+| `PROCESS_FAILED`, `PROVIDER_ERROR`, `INVALID_RESPONSE` | No specific cause was recognized. Inspect local CLI logs and the response contract. |
+
 ### Recovery by phase
 
-- **blocked** — Check access, the map, adapter files, limits and checkpoint. Restore the original paths and contents before retrying a resumable step. The binding includes the map and adapter code. It does not pin external CLI installations or PATH. For a reviewer identity collision or exhausted repairs, inspect the work manually.
+- **blocked** — Check access, the map, adapter files, limits and checkpoint. Restore the original paths and contents before retrying a resumable step. The binding includes the map and adapter code. New automatic prompts also pin the selected CLI executable identities. For a reviewer identity collision or exhausted repairs, inspect the work manually.
 - **uncertain** — Inspect the reserved role, running processes, OpenSpec files and worktree changes. Reconcile any provider usage manually. Factory keeps the reservation and will not repeat the call or switch providers. Use the manual step from `factory status NAME`.
 - **verify** — Check the independent review and follow the verification command shown by Factory.
 

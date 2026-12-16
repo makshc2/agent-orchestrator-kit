@@ -15,7 +15,8 @@ import { dispatch, builtinPolicies } from '../bin/hooks/index.js';
 import { createStore } from '../bin/hooks/store.js';
 import { runScopedChecks } from '../bin/hooks/workflow/checks.js';
 import { runVerification } from '../bin/hooks/workflow/evidence.js';
-import { PROOF_MARKER, tapAssertions } from '../bin/hooks/workflow/learning-proof.js';
+import { browserReport } from './fixtures/factory-cycle.js';
+import { checkOutput, PROOF_MARKER, tapAssertions } from '../bin/hooks/workflow/learning-proof.js';
 import { changeStore } from '../bin/hooks/workflow/stores.js';
 
 const execFileAsync = promisify(execFile);
@@ -572,4 +573,76 @@ test('verification snapshots detect installed packages, executables, environment
   await rm(join(dir,'.git'), {recursive:true});
   await bindSession({projectDir:dir, ids, change:'demo-change',role:'implementer',task:'1.1',session:'sess-1'});
   assert.equal((await verify(dir,ids)).ok,false);
+});
+
+test('Playwright requires final assertions in eligible files under the single configured root', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'browser-report-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await execFileAsync('git', ['init', '-q'], { cwd });
+  await mkdir(join(cwd, 'tests'));
+  for (const file of ['cart.spec.ts', 'tests/cart.spec.ts', 'tests/helper.ts', 'tests/ignored.spec.ts', 'tests/API_KEY.spec.ts']) {
+    await writeFile(join(cwd, file), '');
+  }
+  await writeFile(join(cwd, '.gitignore'), 'ignored.spec.ts\n');
+  await symlink(join(cwd, 'tests'), join(cwd, 'alias'));
+  await symlink(join(cwd, 'tests/cart.spec.ts'), join(cwd, 'tests/link.spec.ts'));
+  function parse(report, ran = {}, command = 'node run --reporter=json') {
+    const parser = checkOutput(cwd, command);
+    parser.push(Buffer.from(typeof report === 'string' ? report : JSON.stringify(report)));
+    return parser.finish({ exitCode: 1, ...ran });
+  }
+  const valid = browserReport();
+  assert.deepEqual(parse(valid).browserProof, { kind: 'playwright-assertion', path: 'tests/cart.spec.ts', line: 42, retry: 0, unexpected: 1 });
+  await writeFile(join(cwd, 'tests/timeout.spec.ts'), '');
+  assert.equal(parse(browserReport('timeout.spec.ts')).browserProof.path, 'tests/timeout.spec.ts');
+  for (const file of ['helper.ts', 'ignored.spec.ts', 'link.spec.ts', 'API_KEY.spec.ts', '../tests/cart.spec.ts', join(cwd, 'cart.spec.ts')]) {
+    assert.equal(parse(browserReport(file)).browserProof, undefined, file);
+  }
+  for (const change of [
+    r => { r.config.rootDir = 'alias'; }, r => { r.stats.expected++; }, r => { r.errors.push({}); },
+    (r, test) => { test.expectedStatus = 'failed'; }, (r, test) => { test.results[0].retry++; },
+    (r, test) => { test.results.push({ retry: 1, status: 'passed' }); },
+    (r, test) => { test.results[0].status = 'timedOut'; }, (r, test) => { test.results[0].errors = []; },
+    (r, test, error) => { error.message = 'browserType.launch: failed'; },
+    (r, test, error) => { error.message = 'expect(x)\n browserType.launch: failed'; },
+    (r, test, error) => { error.location.file = join(cwd, 'cart.spec.ts'); },
+    r => { r.deep = JSON.parse('['.repeat(32) + ']'.repeat(32)); },
+  ]) {
+    const report = browserReport();
+    const test = report.suites[0].suites[0].specs[0].tests[0];
+    change(report, test, test.results[0].errors[0]);
+    assert.equal(parse(report).browserProof, undefined, String(change));
+  }
+  for (const ran of [{ exitCode: 0 }, { exitCode: 128 }, { timedOut: true }, { signal: 'SIGTERM' }, { error: true }]) {
+    assert.equal(parse(valid, ran).browserProof, undefined);
+  }
+  assert.equal(parse(valid, {}, 'node run').browserProof, undefined);
+  assert.equal(parse(JSON.stringify(valid) + '{}').browserProof, undefined);
+  assert.equal(parse(JSON.stringify(valid) + 'é'.repeat(524288)).browserProof, undefined);
+});
+
+test('TAP diagnostics allow an npm preamble and filter each location independently', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'npm-tap-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await execFileAsync('git', ['init', '-q'], { cwd });
+  for (const file of ['a.test.js', 'red.cjs', 'secret.test.js']) await writeFile(join(cwd, file), '');
+  const parser = checkOutput(cwd, 'npm run test');
+  const paths = ['red.cjs', 'secret.test.js', ...Array(7).fill('a.test.js')];
+  parser.push(Buffer.from(['> npm run test', '> node --test --test-reporter=tap', '', 'TAP version 13',
+    ...paths.map((file, i) => assertion('SECRET_TITLE' + i, i + 1, file)), '1..9', '# fail 9', ''].join('\n')));
+  const { cases, diagnostic } = parser.finish({ exitCode: 1 });
+  assert.equal(cases.length, 9);
+  assert.equal(diagnostic.omitted, 4);
+  assert.deepEqual(diagnostic.locations, Array(5).fill({ path: 'a.test.js', line: 3 }));
+  assert.doesNotMatch(JSON.stringify(diagnostic), /SECRET_TITLE|secret|red.cjs/);
+
+  const long = 'a'.repeat(171) + '.test.js';
+  await writeFile(join(cwd, long), '');
+  const bounded = checkOutput(cwd, 'npm run test');
+  bounded.push(Buffer.from(['TAP version 13', ...Array.from({ length: 5 }, (_, i) => assertion('é' + i, i + 1, long)),
+    '1..5', '# fail 5', ''].join('\n')));
+  const { diagnostic: block } = bounded.finish({ exitCode: 1 });
+  assert.equal(block.omitted, 1);
+  assert.equal(block.locations.length, 4);
+  assert.ok(Buffer.byteLength(JSON.stringify(block)) <= 1024);
 });

@@ -1,5 +1,6 @@
 import { messagesForAgent } from './factory-agent-messages.mjs';
-import { spawnSync } from 'node:child_process';
+import { CODEX_TIMEOUT_EXIT, spawnProvider } from './factory-timeout.mjs';
+import { providerExecutable } from './factory-auth.mjs';
 import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -69,7 +70,7 @@ function renderPrompt(request, cwd, role, instructions) {
   const knowledge = renderKnowledge(registry ?? [], knowledgeRole, scope(changeDir, path));
   return [
     instructions,
-    ...designInstructions(changeDir, role, m),
+    ...designInstructions(changeDir, request.operation === 'spec-review' ? 'Architect' : role, m),
     role === 'Quick' ? m.quickLimit : m.limit,
     m.summary,
     m.instruction,
@@ -80,13 +81,26 @@ function renderPrompt(request, cwd, role, instructions) {
 
 export function buildPrompt(request, cwd = process.cwd()) {
   const synthesis = request?.proposals !== undefined;
-  validateContext(request, cwd, synthesis ? ['role', 'previous', 'proposals'] : ['role', 'previous']);
-  const { role, tier, previous, proposals } = request;
+  const keys = ['role', 'previous'];
+  if (synthesis) keys.push('proposals');
+  if (request?.operation !== undefined) keys.push('operation');
+  validateContext(request, cwd, keys);
+  const { role, tier, previous, proposals, operation } = request;
   check(typeof role === 'string' && ['Quick', 'Architect', 'Implementer', 'Reviewer'].includes(role));
   check(role === 'Quick' ? tier === 'Quick' : ['Standard', 'Strict'].includes(tier));
   check(previous === null || text(previous, 4096));
   const m = messagesForAgent(request.language);
   let instructions = role + ' — ' + m[role];
+  if (operation === 'spec-review') {
+    check(role === 'Reviewer');
+    instructions = 'Spec Reviewer — Review only the proposed OpenSpec plan in changeDir. Write no files. Read proposal, design, tasks, all deltas, prior review if any and relevant main specs and source files. Verify previous blockers, consistency, coverage, scope and each task contract. Report every blocker. APPROVE only when every task is executable and no blockers remain, otherwise REQUEST CHANGES. In summary give exactly one line per task in order, no headings: 1.1 | ✓ | reason (use ✗ for blockers and give the specific required fix). Include the final verification task.';
+  } else if (operation === 'plan') {
+    check(role === 'Architect');
+    instructions += ' Leave every checkbox open. Include at least one implementation task. Add exactly one final, dedicated verification task with title starting [factory-verify] after its number, e.g. - [ ] 2.1 [factory-verify] Run full verification. Fix all prior blockers from previous and review.md if present.';
+  } else if (operation === 'implement') {
+    check(role === 'Implementer');
+    instructions += ' Mark each completed task [x]. Leave ONLY the last [factory-verify] task unchecked. Do not change any other plan content.';
+  } else check(operation === undefined);
   if (synthesis) {
     check(role === 'Architect' && tier === 'Strict' && previous === null);
     check(Array.isArray(proposals) && proposals.length === 3 && [0, 1, 2].every(i => text(proposals[i], 4096)));
@@ -100,6 +114,20 @@ export function buildAnalysisPrompt(request, cwd = process.cwd()) {
   check(request.kind === 'analysis' && request.tier === 'Strict' && [1, 2, 3].includes(request.slot));
   return renderPrompt(request, cwd, 'Architect',
     messagesForAgent(request.language).analysis);
+}
+
+// JSON.parse alone discards contradictory duplicate fields. Review answers
+// are flat protocol objects. Match complete string literals, including escapes.
+export function reviewAnswer(raw) {
+  const reply = JSON.parse(raw);
+  const seen = new Set();
+  for (const match of raw.matchAll(/"(?:[^"\\]|\\.)*"/g)) {
+    if (!/^\s*:/.test(raw.slice(match.index + match[0].length))) continue;
+    const key = JSON.parse(match[0]);
+    check(!seen.has(key));
+    seen.add(key);
+  }
+  return reply;
 }
 
 const verdicts = ['APPROVE', 'REQUEST CHANGES'];
@@ -176,7 +204,7 @@ export function executeCodexAnalysis(request, options = {}) {
   return runCodex(request, buildAnalysisPrompt(request, options.cwd), options, true);
 }
 
-function runCodex(request, prompt, { cwd = process.cwd(), timeout = 240000, env = process.env, deferVerdict = false }, analysis) {
+function runCodex(request, prompt, { cwd = process.cwd(), timeout, env = process.env, deferVerdict = false }, analysis) {
   const priced = request.remaining.costMicros !== undefined;
   const effort = request.codexEffort;
   const model = request.codexModel ?? (priced ? codexPricingFor(readCodexModel(env))?.model : null);
@@ -190,22 +218,26 @@ function runCodex(request, prompt, { cwd = process.cwd(), timeout = 240000, env 
     const schemaPath = join(dir, 'schema.json');
     const last = join(dir, 'answer.json');
     writeFileSync(schemaPath, JSON.stringify(schema), { mode: 0o600 });
-    const child = spawnSync('codex', [
+    const child = spawnProvider(providerExecutable('codex', env), [
       '--ask-for-approval', 'never', 'exec', '--ephemeral', '--json', '--ignore-user-config',
       '--sandbox', review || analysis ? 'read-only' : 'workspace-write',
       ...(model ? ['--model', model] : []),
       ...(effort ? ['-c', 'model_reasoning_effort=' + JSON.stringify(effort)] : []),
       '--output-schema', schemaPath, '--output-last-message', last, '-',
     ], {
-      cwd, env, input: prompt, shell: false, timeout, killSignal: 'SIGKILL',
+      cwd, env, input: prompt, timeout,
       maxBuffer: 4 * 1024 * 1024, encoding: 'utf8',
     });
+    if (child.error?.code === 'ETIMEDOUT') {
+      throw Object.assign(Error('Codex timed out'), { diagnostic: { reason: 'ETIMEDOUT', exitCode: null } });
+    }
     check(!child.error && child.status === 0);
     codexSucceeded = true;
     usage = telemetry(child.stdout, model, effort, analysis);
     const info = lstatSync(last);
     check(info.isFile() && info.size <= 64 * 1024);
-    const reply = JSON.parse(readFileSync(last, 'utf8'));
+    const raw = readFileSync(last, 'utf8');
+    const reply = review ? reviewAnswer(raw) : JSON.parse(raw);
     // Legacy routed reviews may return a summary without an accepted verdict.
     if (review && deferVerdict && !effort && !verdicts.includes(reply?.verdict)) {
       check((closed(reply, ['summary']) || closed(reply, schema.required)) && text(reply.summary, 4096));
@@ -215,6 +247,7 @@ function runCodex(request, prompt, { cwd = process.cwd(), timeout = 240000, env 
     if (review) check(verdicts.includes(reply.verdict));
     return { ...usage, ...reply };
   } catch (error) {
+    if (error.diagnostic?.reason === 'ETIMEDOUT') throw error;
     if (analysis) {
       if (!count(usage?.tokens)) throw Error('Invalid Codex analysis');
       const { agent, ...meters } = usage;
@@ -234,6 +267,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   } catch (error) {
     console.error('Codex adapter failed');
     if (error instanceof CodexResponseError && error.usage) console.log(JSON.stringify(error.usage));
-    process.exitCode = error instanceof CodexResponseError ? CODEX_RESPONSE_EXIT : 1;
+    process.exitCode = error.diagnostic?.reason === 'ETIMEDOUT' ? CODEX_TIMEOUT_EXIT
+      : error instanceof CodexResponseError ? CODEX_RESPONSE_EXIT : 1;
   }
 }

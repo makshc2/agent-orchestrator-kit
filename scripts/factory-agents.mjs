@@ -1,3 +1,10 @@
+import { codexProjection } from './factory-projection.mjs';
+import { captureBaseline, reviewBoundary, retryPolicy, retryCounts, maxRounds, retryPlan, affordable, remember, projectChecks, evidenceNote } from './factory-retries.mjs';
+import { providerTimeout, spawnProvider } from './factory-timeout.mjs';
+import { preflight } from './factory-auth.mjs';
+import { draft, recordReview, checkProgress, unfinishedTasks, handoffContext, bindDiagnostic, currentDiagnostic, codeSnapshot, currentApproval } from './factory-cycle.mjs';
+import { readVerifierConfig } from '../bin/hooks/workflow/evidence.js';
+import { currentPlan } from './factory.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -6,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import {
   advisoryBudget, allowance, analysisConsent, analysisReport, analysisShare, checkBudget, checkedAgents, effectiveLimits,
-  normalizeLimits, raisedTokenLimits, validateAnalysis, validateCharges,
+  normalizeLimits, projectionHistory, raisedTokenLimits, validateAnalysis, validateCharges,
 } from './factory-task-budget.mjs';
 import { analyze, coordinator } from './factory-analysis.mjs';
 import { workflowLanguage } from './factory-language.mjs';
@@ -58,7 +65,7 @@ function validateBreakdown(run, limits) {
     total = account(total, row);
   }
   const i = data.Implementer.attempts;
-  const r = data.Reviewer.attempts;
+  const r = data.Reviewer.attempts - (run.specRounds?.length ?? 0) + (run.unreviewed?.length ?? 0);
   // A reserve can leave no allowance even for the first planning call.
   const beforeLaunch = run.phase === 'budget' && !i && run.planningRepairs === 0
     && (run.analysis ? !data.Architect.attempts && !analysisShare(allowance(limits, run, 'Architect'), limits)
@@ -73,7 +80,7 @@ function validateBreakdown(run, limits) {
 
 function loadRun(run, { binding, limits, snapshot, budget, codexPricing, phasePlan, intake }) {
   const phases = ['uncertain', 'planning', 'review', 'Implementer', 'Reviewer', 'budget', 'blocked', 'planning-blocked', 'verify'];
-  if (!phases.includes(run?.phase) || !count(run.repairs) || run.repairs > limits.repairs
+  if (!phases.includes(run?.phase) || !count(run.repairs) || run.repairs > maxRounds(run, limits)
       || (run.planningRepairs !== undefined && (!count(run.planningRepairs) || run.planningRepairs > 2))
       || !run.usage || Object.keys(run.usage).length !== 2
       || meters.some(key => run.usage[key] !== null && !count(run.usage[key]))) {
@@ -113,10 +120,13 @@ function loadRun(run, { binding, limits, snapshot, budget, codexPricing, phasePl
 }
 
 function dispatch(cwd, adapter, { language, ...request }, timeout) {
-  const child = spawnSync(process.execPath, [adapter], {
+  const child = spawnProvider(process.execPath, [adapter], {
     cwd, env: adapterEnvironment(process.env, language), input: JSON.stringify(request), encoding: 'utf8', timeout,
     maxBuffer: 64 * 1024, killSignal: 'SIGKILL', shell: false,
-  });
+  }, adapter === join(root, 'scripts/factory-codex-adapter.mjs'));
+  if (child.error?.code === 'ETIMEDOUT') {
+    throw Object.assign(Error('Adapter timed out'), { diagnostic: { reason: 'ETIMEDOUT', exitCode: null } });
+  }
   if (child.error || child.status !== 0) throw Error('Adapter did not finish');
   const reply = JSON.parse(child.stdout);
   if (!text(reply?.agent, 128) || !text(reply.summary, 4096)
@@ -195,7 +205,12 @@ function advance(run, role, reply, limits) {
   if (reply.agent.trim() === run.implementer) return 'blocked';
   if (reply.verdict === 'APPROVE') return 'verify';
   if (reply.verdict !== 'REQUEST CHANGES') throw Error('Missing verdict');
-  if (run.repairs === limits.repairs) return 'blocked';
+  const counts = retryCounts(run, limits);
+  if (counts.repairs >= counts.maxRepairs) return 'blocked';
+  if (!affordable(run, limits)) {
+    run.stopReason = 'reserve';
+    return 'blocked';
+  }
   run.repairs++;
   return 'Implementer';
 }
@@ -206,7 +221,8 @@ function handoff(run, name, tier, prefix = SCRIPT_PREFIX) {
     verify: prefix + 'verify ' + name + (tier === 'Strict' ? ' --reviewed' : ''),
     uncertain: 'Inspect reserved launch without replay',
     'planning-blocked': 'Inspect local Tier 1 validation and planning attempts',
-    blocked: 'Inspect reviewer identity or exhausted repair allowance',
+    blocked: run.incomplete ? 'Repair allowance exhausted. Open tasks ' + run.incomplete.join(', ')
+      : 'Inspect reviewer identity or exhausted repair allowance',
     budget: 'Inspect usage limits before further work',
   };
   const stoppedBatch = run.analysis && run.byRole.Architect.attempts === 1 && run.phase === 'planning-blocked';
@@ -271,9 +287,10 @@ function collectAnalysis(replies, share, pricing, journal, events) {
 }
 
 function conduct(argv, {
-  cwd = root, timeout = 300000, start = workflow, checkPlan = checkTier1, commandPrefix = SCRIPT_PREFIX, journal = null,
-  providers = false, raiseTokens, confirmedPlan, confirmedAnalysis, now = () => performance.now(), learning,
+  cwd = root, timeout, prechecked = false, start = workflow, checkPlan = checkTier1, commandPrefix = SCRIPT_PREFIX, journal = null, progress: onProgress,
+  providers = false, raiseTokens, extension, reviewBaseline, confirmedPlan, confirmedAnalysis, now = () => performance.now(), learning, projection,
 } = {}) {
+  timeout = providerTimeout(timeout);
   const [command, name, adapter, config] = argv;
   if (argv.length !== 4 || command !== 'run' || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name)
       || name.length > 100 || name === 'archive' || !isAbsolute(adapter) || (!providers && !adapter.endsWith('.mjs'))) {
@@ -289,6 +306,7 @@ function conduct(argv, {
   // checkpoint without a schedule always retains the old binding format.
   let phasePlan = saved ? saved.phasePlan : confirmedPlan;
   // Bind the report format so stripping a new breakdown cannot imitate a legacy run.
+  let upgrade = saved?.extension ? saved.automation : null;
   const legacy = saved !== undefined && saved?.byRole === undefined;
   function inspect() {
     const workflowDir = join(dir, 'workflows');
@@ -356,6 +374,17 @@ function conduct(argv, {
         parts.push(codexPricing);
       }
     }
+    if (intake.prompt?.cycle === 1) {
+      const installed = installedProviders();
+      const binaries = roles.map(role => installed[map.routes[role].provider]);
+      if (hash(JSON.stringify(binaries)) !== intake.prompt.binaryDigest) throw Error('Provider executable changed');
+      parts.push('cycle-v1', intake.prompt.binaryDigest);
+      if (upgrade || intake.prompt.automation) {
+        const policy = upgrade ?? intake.prompt.automation;
+        if (!isDeepStrictEqual(policy, retryPolicy(cwd, policy.maxRepairs, name))) throw Error('Project checks changed');
+        parts.push(upgrade ? 'extended-v1' : 'adaptive-v1', policy);
+      }
+    }
     if (!legacy) parts.push('byRole');
     return {
       language, intake, snapshot, map, budget, codexPricing, phasePlan, decision,
@@ -363,13 +392,21 @@ function conduct(argv, {
     };
   }
   const context = inspect();
-  const { intake: { identity, tier, phase }, snapshot, map, budget, binding } = context;
+  const { intake: { identity, tier, phase }, snapshot, map, budget } = context;
+  let { binding } = context;
   const timeLimit = advisoryBudget(snapshot) ? Infinity : snapshot?.calculation.limits.timeMs;
   const state = saved === undefined ? null : loadRun(saved, context);
   if (state && (state.providers === true) !== providers) throw Error('Provider mode changed');
   if (!state && phase !== 'proposal') throw Error('Expected proposal intake');
   const limits = state?.taskBudget?.effectiveLimits ?? context.limits;
+  const automatic = context.intake.prompt?.cycle === 1;
+  if (automatic && onProgress && ['Standard', 'Strict'].includes(tier)) {
+    note(() => journal?.observe(onProgress, context.language));
+  }
+  const changeDir = join(cwd, 'openspec/changes', name);
   const run = state ?? {
+    ...(automatic && { specRounds: [] }),
+    ...(context.intake.prompt?.automation && { automation: context.intake.prompt.automation }),
     ...(context.decision && { analysis: { offerDigest: context.decision.offerDigest, slots: [1, 2, 3] } }),
     ...(context.codexPricing && { codexPricing: context.codexPricing }),
     ...(phasePlan && { phasePlan, phaseCalls: [] }),
@@ -379,6 +416,19 @@ function conduct(argv, {
     binding, phase: 'Architect', usage: { tokens: 0, costMicros: 0 }, previous: null, repairs: 0, planningRepairs: 0,
   };
   mkdirSync(join(dir, 'agents'), { recursive: true, mode: 0o700 });
+
+  let verification = context.intake;
+  const history = automatic && phasePlan && snapshot
+    ? projectionHistory(cwd, name, tier, snapshot.inputs.config.profile.executors) : [];
+  function updateProjection(finished = false, checked = run) {
+    if (!automatic || !phasePlan) return;
+    const pending = checked.phase === 'uncertain' && validatePhaseCalls(checked).length > 0;
+    projection.value = codexProjection(phasePlan, limits, {
+      history, run: checked, workflow: verification, finished, unknown: pending,
+    });
+    note(() => journal?.projection(projection.value));
+  }
+  projection.update = updateProjection;
 
   function save() {
     // A gate or adapter may have changed the checkpoint since we validated it.
@@ -390,9 +440,11 @@ function conduct(argv, {
     writeFileSync(temp, body, { mode: 0o600, flag: 'wx' });
     renameSync(temp, file);
     previous = body;
+    if (run.phase !== 'uncertain') updateProjection();
   }
 
   function approvedStart() {
+    if (automatic && (!run.approvedDigest || !currentPlan(changeDir, run.approvedDigest))) throw Error('Plan changed');
     const gate = start(['start', name], { cwd });
     const plan = read(intakeFile).run;
     if (gate.failed || gate.phase !== 'apply' || !plan?.digest || !count(plan.startedAt)) throw Error('Check reviewed workflow start');
@@ -400,8 +452,47 @@ function conduct(argv, {
     return { digest: plan.digest, startedAt: plan.startedAt };
   }
 
+  if (!state && run.automation) run.baseline = captureBaseline(cwd, name);
+  if (reviewBaseline) {
+    if (!automatic || !state || !run.automation || run.baseline || run.phase !== 'Reviewer'
+        || readHold(cwd, name) || !currentPlan(changeDir, run.approvedDigest)) throw Error('Invalid review boundary');
+    run.baseline = captureBaseline(cwd, name, resolve(cwd, reviewBaseline));
+    save();
+  }
+  // Only an explicit continuation can extend a pre-policy review stop.
+  // Preserve the original schedule, ledger, snapshot, provider identities and USD cap.
+  if (extension) {
+    const last = run.taskBudget?.calls?.at(-1);
+    const rejected = (run.phase === 'blocked' && run.reviewRejected === true)
+      || (run.phase === 'budget' && run.previous === 'Budget stop' && !run.budgetResume);
+    if (!state || !automatic || run.automation || !advisoryBudget(snapshot) || phase !== 'apply'
+        || !rejected || !limits.repairs || run.repairs !== limits.repairs || !limits.initialCostMicros
+        || extension.ceilingUsd !== limits.costMicros / 1e6 || !text(extension.feedback, 4096)
+        || !count(run.usage.costMicros) || run.usage.costMicros >= limits.costMicros
+        || last?.role !== 'Reviewer' || last.kind !== 'linked' || !count(last.costMicros)
+        || run.taskBudget.calls.slice(0, -1).some(call => call.fingerprint === last.fingerprint)
+        || run.approvedDigest !== run.plan?.digest || !currentPlan(changeDir, run.approvedDigest)
+        || readHold(cwd, name) || context.intake.attempts >= context.intake.budget
+        || context.intake.reservation !== undefined || context.intake.success !== undefined) {
+      throw Error('Not an extendable review stop');
+    }
+    checkProgress(changeDir);
+    upgrade = run.automation = retryPolicy(cwd, undefined, name);
+    run.extension = true;
+    const counts = retryCounts(run, limits);
+    if (counts.repairs >= counts.maxRepairs || !affordable(run, limits)) throw Error('Insufficient reserve');
+    if (run.reviewRejected) remember(run, 'review', run.previous);
+    delete run.reviewRejected;
+    run.previous = extension.feedback;
+    remember(run, 'external-review', run.previous, codeSnapshot(cwd, name));
+    run.repairs++;
+    run.phase = 'Implementer';
+    run.binding = binding = inspect().binding;
+    save();
+  }
+
   if (raiseTokens !== undefined) {
-    const legacyPlan = !run.analysis && phase === 'proposal' && run.byRole?.Architect.attempts > 0 && !run.byRole.Implementer.attempts;
+    const legacyPlan = !automatic && !run.analysis && phase === 'proposal' && run.byRole?.Architect.attempts > 0 && !run.byRole.Implementer.attempts;
     const next = run.budgetResume ?? (legacyPlan ? 'review' : null);
     if (!snapshot || run.phase !== 'budget' || !next || readHold(cwd, name)) {
       throw Error('Token increase requires a recoverable budget stop');
@@ -427,7 +518,18 @@ function conduct(argv, {
     return handoff(run, name, tier, commandPrefix);
   }
 
-  note(() => journal?.start(limits, providers ? 'adapter' : executorLabel(adapter)));
+  if (!prechecked && ['Architect', 'planning', 'review', 'Implementer', 'Reviewer'].includes(run.phase)) {
+    const direct = adapter === join(root, 'scripts/factory-codex-adapter.mjs')
+      ? { provider: 'codex' } : { provider: 'adapter', adapter };
+    const routes = map?.routes ?? Object.fromEntries(roles.map(role => [role, direct]));
+    const needed = run.phase === 'Architect' || run.phase === 'planning' || (automatic && !run.approvedDigest)
+      ? routes : Object.fromEntries(Object.entries(routes).filter(([role]) => role !== 'Architect'));
+    const blocked = preflight(needed, cwd, context.language);
+    if (blocked) return blocked;
+  }
+
+  note(() => journal?.start({ ...limits, repairs: retryCounts(run, limits).maxRepairs }, providers ? 'adapter' : executorLabel(adapter)));
+  updateProjection();
   let synthesis;
   if (run.analysis && !state) {
     const route = map.routes.Architect;
@@ -452,7 +554,10 @@ function conduct(argv, {
       ...codexArgs(row), ...(pricing && { codexModel: pricing.model }),
     }));
     const started = now();
-    const replies = analyze(route, requests, { cwd, timeout });
+    let diagnostic;
+    const replies = analyze(route, requests, { cwd, timeout, onFailure(failure) {
+      diagnostic ??= { provider: route.provider, role: 'Architect', ...failure };
+    } });
     rows.forEach((row, index) => {
       if (!row) return;
       const charge = phaseCharge(row, replies[index]);
@@ -476,13 +581,17 @@ function conduct(argv, {
       run.previous = 'Analysis stopped before synthesis';
       delete run.reserved;
       save();
-      return handoff(run, name, tier, commandPrefix);
+      const output = handoff(run, name, tier, commandPrefix);
+      if (diagnostic) output.diagnostic = diagnostic;
+      return output;
     }
     synthesis = { proposals, sessions };
     run.phase = 'Architect';
+    updateProjection();
   }
   let feedback;
-  while (['Architect', 'planning', 'review', 'Implementer', 'Reviewer'].includes(run.phase)) {
+  while (['Architect', 'planning', 'review', 'Implementer', 'Reviewer'].includes(run.phase)
+      || (automatic && run.phase === 'verify')) {
     if (readHold(cwd, name)) {
       // A pending plan repair becomes a checkpoint that can continue, not an uncertain reservation.
       if (synthesis) {
@@ -496,19 +605,153 @@ function conduct(argv, {
       }
       return result('held', run, 'Lift the operator hold with ' + commandPrefix + 'resume ' + name);
     }
+    if (run.phase === 'verify') {
+      const prior = read(intakeFile);
+      // An interrupted or already verified run may only reconcile its
+      // evidence. Never issue another check while the outcome is unknown.
+      const resume = prior.reservation !== undefined || prior.success !== undefined;
+      if (!resume) checkProgress(changeDir);
+      let checked, checkDiagnostic;
+      if (!resume) note(() => journal?.checkOpen('verify', prior.attempts + 1));
+      try {
+        checked = resume
+          ? start(['resume', name], { cwd, nested: true })
+          : start(['verify', name], { cwd, approval: run.approval, nested: true, onDiagnostic(block) { checkDiagnostic = block; } });
+      } finally {
+        if (!resume) note(() => journal?.checkClosed());
+      }
+      verification = checked;
+      if (checked.learningWarning) learning.recordingFailed = true;
+      if (checked.phase === 'failed' && checked.confirmedFailure && checked.attempts < checked.budget
+          && retryCounts(run, limits).repairs < retryCounts(run, limits).maxRepairs && affordable(run, limits)
+          && currentApproval(cwd, name, run, run.plan)) {
+        run.repairs++;
+        run.previous = 'Full verification failed. Diagnose the failed checks, fix the implementation and rerun tests.';
+        if (run.automation) {
+          remember(run, 'verification', run.previous, run.approval.code);
+          if (checkDiagnostic) Object.assign(run.reviewHistory.at(-1), {
+            diagnostic: checkDiagnostic, binding: bindDiagnostic(cwd, name, run, run.approval.code, checkDiagnostic),
+          });
+        }
+        delete run.approval;
+        run.phase = 'Implementer';
+        save();
+        if (state && !prechecked) {
+          const blocked = preflight({ Implementer: map.routes.Implementer, Reviewer: map.routes.Reviewer }, cwd, context.language);
+          if (blocked) return blocked;
+        }
+        continue;
+      }
+      if (readHold(cwd, name)) return result('held', run, 'Verification paused');
+      if (checked.phase === 'human-pr') return result('human-pr', run, checked.next);
+      return result(checked.phase === 'exhausted' ? 'exhausted' : 'blocked', run, checked.next);
+    }
     if (run.phase === 'planning') {
-      // Findings are never stored, so the local check runs again before the next repair.
-      feedback = planningFeedback(checkPlan, cwd, name, journal);
+      // Rerun local checks after a hold. A spec rejection carries its own reviewer feedback.
+      feedback = run.pendingFeedback ?? planningFeedback(checkPlan, cwd, name, journal);
+      delete run.pendingFeedback;
       if (!feedback) {
         run.previous = feedback === '' ? 'Planning check passed after an operator hold' : 'Planning check failed';
         run.phase = feedback === '' ? 'review' : 'planning-blocked';
+        if (automatic && run.phase === 'review') run.revision = draft(changeDir);
         save();
+        if (automatic && run.phase === 'review') continue;
         break;
       }
       run.phase = 'Architect';
     }
-    const role = run.phase === 'review' ? 'Implementer' : run.phase;
+    const spec = automatic && run.phase === 'review' && !run.approvedDigest;
+    const role = spec ? 'Reviewer' : run.phase === 'review' ? 'Implementer' : run.phase;
+    let code, progress, localEvidence, boundary;
+    if (spec && (draft(changeDir) !== run.revision || run.specRounds.at(-1) === run.byRole.Architect.attempts)) {
+      return result('blocked', run, 'Check plan revision');
+    }
+    if (automatic && role === 'Reviewer' && !spec) {
+      // Includes old cycle checkpoints stopped between Implementer and
+      // Reviewer. Validate the approved revision before spending a repair.
+      if (!run.plan || !run.approvedDigest || run.plan.digest !== run.approvedDigest
+          || !currentPlan(changeDir, run.plan.digest)) return result('blocked', run, 'Inspect changed plan');
+      let open;
+      try { open = unfinishedTasks(changeDir); }
+      catch { return result('blocked', run, 'Check tasks.md and the pending [factory-verify] task'); }
+      const counts = retryCounts(run, limits);
+      const round = run.byRole.Implementer.attempts;
+      if (run.automation || !open.length) code = codeSnapshot(cwd, name);
+      // A rejected revision must actually change before another paid review.
+      // Snapshot includes tracked and new files. Task progress is compared separately.
+      boundary = reviewBoundary(cwd, name, run.baseline);
+      const progressId = hash(JSON.stringify([code, open]));
+      const rejectedBefore = entry => entry.progressId === progressId || (entry.code === code
+        && (entry.kind !== 'review' || (entry.boundary ?? '') === boundary));
+      if (run.automation && run.reviewHistory?.some(rejectedBefore)) {
+        run.phase = 'blocked';
+        run.stopReason = 'stalled';
+        save();
+        break;
+      }
+      if (open.length) {
+        const exhausted = run.automation ? counts.completions >= counts.maxCompletions : run.repairs >= limits.repairs;
+        if (exhausted || !affordable(run, limits)) {
+          run.phase = 'blocked';
+          if (!exhausted) run.stopReason = 'reserve';
+          run.incomplete = open;
+          save();
+          break;
+        }
+        if (run.automation) {
+          remember(run, 'incomplete', run.previous);
+          run.reviewHistory.at(-1).progressId = progressId;
+        }
+        (run.unreviewed ??= []).push(round);
+        run.repairs++;
+        run.phase = 'Implementer';
+        save();
+        continue;
+      }
+      progress = checkProgress(changeDir).text;
+      if (run.automation?.checks.length) {
+        if (inspect().binding !== binding) throw Error('Binding changed');
+        const options = readVerifierConfig(cwd).options;
+        let evidence;
+        note(() => journal?.checkOpen('project-check', round));
+        try {
+          evidence = projectChecks(cwd, run.automation, options?.timeoutMs ?? 120000, () => readHold(cwd, name));
+        } finally {
+          note(() => journal?.checkClosed());
+        }
+        if (evidence.held) return result('held', run, 'Project checks paused');
+        (run.checkHistory ??= []).push({ round, code, attempt: run.checkHistory.length + 1, ...evidence });
+        if (evidence.uncertain || progress !== checkProgress(changeDir).text || code !== codeSnapshot(cwd, name)) {
+          run.phase = 'blocked';
+          run.stopReason = 'unstable';
+          save();
+          break;
+        }
+        localEvidence = evidenceNote(evidence.results);
+        if (evidence.failed) {
+          run.previous = 'Project check failed.';
+          remember(run, 'checks', run.previous, code);
+          run.reviewHistory.at(-1).binding = bindDiagnostic(cwd, name, run, code, evidence.results.at(-1));
+          if (counts.repairs >= counts.maxRepairs || !affordable(run, limits)) {
+            run.phase = 'blocked';
+            run.stopReason = counts.repairs >= counts.maxRepairs ? 'checks' : 'reserve';
+            save();
+            break;
+          }
+          (run.unreviewed ??= []).push(round);
+          (run.failedChecks ??= []).push(round);
+          run.repairs++;
+          run.phase = 'Implementer';
+          save();
+          continue;
+        }
+      }
+    }
     const remaining = allowance(limits, run, role);
+    if (run.automation && remaining) {
+      const counts = retryCounts(run, limits);
+      remaining.repairs = counts.maxRepairs - counts.repairs;
+    }
     if (!remaining || (budget && (run.timeMs === null || run.timeMs >= timeLimit))) {
       if (budget && role !== 'Architect' && count(limits.tokens) && count(run.usage.tokens)
           && count(run.timeMs) && run.timeMs < timeLimit) run.budgetResume = run.phase;
@@ -517,7 +760,7 @@ function conduct(argv, {
       save();
       break;
     }
-    if (role !== 'Architect') {
+    if (!spec && role !== 'Architect') {
       try {
         run.plan = approvedStart();
       } catch {
@@ -535,21 +778,42 @@ function conduct(argv, {
       save();
       return handoff(run, name, tier, commandPrefix);
     }
-    const selected = phaseRow(phasePlan, role, run.byRole?.[role]?.attempts + 1);
+    if (readHold(cwd, name) && !synthesis) {
+      if (feedback) {
+        run.pendingFeedback = feedback;
+        run.phase = 'planning';
+        save();
+      }
+      return result('held', run, 'Lift the operator hold with ' + commandPrefix + 'resume ' + name);
+    }
+    const priorReviews = run.specRounds?.length ?? 0;
+    const prior = boundary || localEvidence
+      ? [boundary, localEvidence, run.previous].filter(Boolean).join('\n').slice(0, 4096)
+      : feedback || run.previous;
+    const block = automatic && role === 'Implementer' ? currentDiagnostic(cwd, name, run) : undefined;
+    const previousContext = automatic ? handoffContext(changeDir, run, role, prior, spec, block) : prior;
+    const attempt = role === 'Reviewer' && automatic
+      ? spec ? priorReviews + 1 : run.byRole.Reviewer.attempts - priorReviews + 1
+      : run.byRole?.[role]?.attempts + 1;
+    const selected = phaseRow(retryPlan(run), role, attempt, undefined, spec);
+    if (spec) run.specRounds.push(run.byRole.Architect.attempts);
     // Only a durable, validated reply can clear this reservation.
-    if (feedback) run.planningRepairs++;
+    if (role === 'Architect' && feedback) run.planningRepairs++;
     run.phase = 'uncertain';
     run.reserved = role;
     const row = run.byRole?.[role];
     if (row && !count(++row.attempts)) throw Error('Attempt overflow');
     save();
     const route = map?.routes[role];
-    note(() => journal?.callOpen(role, run.phase, route?.provider));
+    note(() => journal?.callOpen(role, run.phase, route?.provider, { attempt, spec, repair: Boolean(feedback) }));
     let recorded = false;
     try {
       const request = {
         language: context.language, name, identity, tier, role, changeDir: join(cwd, 'openspec/changes', name),
-        previous: feedback ?? run.previous, remaining,
+        previous: previousContext, remaining,
+        ...(automatic && role === 'Architect' && { operation: 'plan' }),
+        ...(automatic && role === 'Implementer' && { operation: 'implement' }),
+        ...(spec && { operation: 'spec-review' }),
         ...(synthesis && { proposals: synthesis.proposals }),
         ...codexArgs(selected),
         ...(context.codexPricing?.roles.includes(role) && { codexModel: context.codexPricing.model }),
@@ -591,43 +855,87 @@ function conduct(argv, {
         total: reply.tokens, in: reply.inputTokens ?? null, out: reply.outputTokens ?? null, cached: reply.cacheReadTokens,
       }));
       recorded = true;
-      if (role === 'Architect') feedback = reused ? null : planningFeedback(checkPlan, cwd, name, journal);
+      if (role === 'Architect') {
+        feedback = reused ? null : planningFeedback(checkPlan, cwd, name, journal);
+        if (automatic && feedback === '') {
+          try { run.revision = draft(changeDir); }
+          catch { feedback = 'Provide all plan files and open numbered tasks. End with a dedicated [factory-verify] task.'; }
+        }
+      }
       const changesRequested = role === 'Reviewer' && reply.verdict === 'REQUEST CHANGES';
       const tokenStop = remaining.tokens !== undefined && (reply.tokens === null || reply.tokens > remaining.tokens);
       const timeOrCostStop = (budget && (run.timeMs === null || run.timeMs > timeLimit))
           || (limits.initialCostMicros && role === 'Architect' && run.usage.costMicros === limits.costMicros)
           || (remaining.costMicros !== undefined && (reply.costMicros === null || reply.costMicros > remaining.costMicros));
-      const otherStop = timeOrCostStop || (budget && changesRequested && !remaining.repairs);
+      // In the automatic cycle an exhausted repair allowance is a review
+      // blocker. Keep the independent findings in the private checkpoint.
+      const otherStop = timeOrCostStop || (budget && !automatic && changesRequested && !remaining.repairs);
+      let staleReview = false;
+      if (code) {
+        try {
+          staleReview = progress !== checkProgress(changeDir).text || !currentPlan(changeDir, run.plan.digest)
+            || code !== codeSnapshot(cwd, name);
+        } catch { staleReview = true; }
+      }
+      if (automatic && role === 'Reviewer' && !reply.usageOnly && text(reply.summary, 4096)) {
+        remember(run, spec ? 'spec-review' : 'review', reply.summary, code);
+        run.reviewHistory.at(-1).verdict = reply.verdict;
+        if (boundary) run.reviewHistory.at(-1).boundary = boundary;
+      }
       if (tokenStop || otherStop) {
-        const usable = !reply.usageOnly && !overflow.size && (role !== 'Reviewer' || ['APPROVE', 'REQUEST CHANGES'].includes(reply.verdict));
+        // A review stopped at the budget boundary has no accepted approval.
+        const usable = !(automatic && role === 'Reviewer') && !reply.usageOnly && !overflow.size && (role !== 'Reviewer' || ['APPROVE', 'REQUEST CHANGES'].includes(reply.verdict));
         const resume = budget && usable && tokenStop && !otherStop && count(run.usage.tokens)
           ? role === 'Architect' ? (feedback === '' ? 'review' : null) : advance(run, role, reply, limits) : null;
         if (resume && resume !== 'blocked') run.budgetResume = resume;
         run.phase = 'budget';
         run.previous = run.budgetResume ? reply.summary : 'Budget stop';
+      } else if (staleReview) {
+        run.phase = 'blocked';
+        run.previous = 'Code or plan changed during review';
       } else if (providers && reply.usageOnly) {
         throw Error('Invalid reviewer response');
       } else if (overflow.size) {
         return handoff(run, name, tier, commandPrefix);
       } else if (providers && role === 'Reviewer' && !['APPROVE', 'REQUEST CHANGES'].includes(reply.verdict)) {
         throw Error('Invalid reviewer verdict');
+      } else if (automatic && role === 'Reviewer' && run.taskBudget.calls.slice(0, -1)
+          .some(call => call.fingerprint === reply.agent)) {
+        run.phase = spec ? 'planning-blocked' : 'blocked';
+        run.previous = 'Independent review session required';
+      } else if (spec) {
+        const digest = recordReview(cwd, name, changeDir, run.revision, reply, run.findings);
+        run.previous = reply.summary;
+        if (digest) {
+          run.approvedDigest = digest;
+          run.phase = 'review';
+        } else if (run.planningRepairs < 2) {
+          run.findings = reply.summary;
+          run.pendingFeedback = reply.summary;
+          run.phase = 'planning';
+        } else run.phase = 'planning-blocked';
       } else if (role === 'Architect') {
         run.previous = feedback === '' ? reply.summary : 'Planning check failed';
         if (feedback && run.planningRepairs < 2) {
           // Keep the durable reservation until the next launch or budget stop.
           delete run.reserved;
           run.phase = 'Architect';
+          updateProjection();
           continue;
         }
         run.phase = feedback === '' ? 'review' : 'planning-blocked';
       } else {
         run.previous = reply.summary;
         run.phase = advance(run, role, reply, limits);
+        if (automatic && changesRequested && run.phase === 'blocked') run.reviewRejected = true;
+        if (automatic && run.phase === 'verify') {
+          run.approval = { plan: run.plan.digest, code, fingerprint: reply.agent, attempt: row.attempts };
+        }
       }
       delete run.reserved;
       save();
       // A final independent finding still counts when only the repair allowance ran out.
-      if (changesRequested && !reply.usageOnly && !reviewEvidence.usageOnly && !overflow.size && !tokenStop && !timeOrCostStop
+      if (!spec && !staleReview && changesRequested && !reply.usageOnly && !reviewEvidence.usageOnly && !overflow.size && !tokenStop && !timeOrCostStop
           && text(reply.summary, 4096) && text(reply.agent, 128) && text(run.implementer, 128)
           && reply.agent.trim() !== run.implementer.trim()) {
         if (!note(() => collectReviewFindings(cwd, name, reply.summary))) learning.recordingFailed = true;
@@ -635,13 +943,18 @@ function conduct(argv, {
     } catch (error) {
       if (!recorded) note(() => journal?.callUnknown());
       const saved = loadRun(read(file), context);
+      projection.update = finished => updateProjection(finished, saved);
       if (providers && saved.phase === 'uncertain') {
         const reason = error.code === 'PROVIDER_LAUNCH' ? 'launch failed' : 'response could not be accepted';
-        return result('uncertain', saved, role + ' provider ' + reason + '. Inspect the role and OpenSpec files manually without replay.');
+        const output = result('uncertain', saved, role + ' provider ' + reason + '. Inspect the role and OpenSpec files manually without replay.');
+        if (error.diagnostic) output.diagnostic = { provider: route.provider, role, ...error.diagnostic };
+        return output;
       }
-      return handoff(saved, name, tier, commandPrefix);
+      const stopped = handoff(saved, name, tier, commandPrefix);
+      if (error.diagnostic) stopped.diagnostic = { provider: executorLabel(adapter), role, ...error.diagnostic };
+      return stopped;
     }
-    if (run.phase === 'review') break;
+    if (!automatic && run.phase === 'review') break;
   }
   return handoff(run, name, tier, commandPrefix);
 }
@@ -673,9 +986,12 @@ export function runAgents(argv, options = {}) {
   }
   const journal = openJournal(cwd, name, end.id ?? randomUUID());
   const learning = { invalidStart: false, recordingFailed: false };
+  const projection = {};
   let output;
   try {
-    output = conduct(argv, { ...options, journal, learning });
+    output = conduct(argv, { ...options, journal, learning, projection });
+    projection.update?.(['human-pr', 'exhausted', 'blocked', 'planning-blocked'].includes(output.phase));
+    if (projection.value) output.codexProjection = projection.value;
   } catch (error) {
     learning.invalidStart = true;
     if (error instanceof PhaseUnavailable || error === designChanged) output = result('blocked', null, error.message);
@@ -687,6 +1003,9 @@ export function runAgents(argv, options = {}) {
   }
   const agentsNext = output.phase === 'blocked' ? output.next : undefined;
   const response = { ...output, operator: operatorFor(cwd, name, { prefix, agentsNext, providers: options.providers }) };
+  // The nested verifier still sees the live command. Use the final localized
+  // handoff only after the outer command has released its running record.
+  if (response.phase === 'human-pr') response.next = response.operator.operatorAction;
   return known && !learning.invalidStart ? withLearning(cwd, response, learning.recordingFailed) : response;
 }
 

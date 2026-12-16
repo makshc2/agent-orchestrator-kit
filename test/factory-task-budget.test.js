@@ -1,5 +1,9 @@
+import { RATES } from '../bin/openai-cost-estimate.js';
+import { retryPlan } from '../scripts/factory-retries.mjs';
+import { codexProjection } from '../scripts/factory-projection.mjs';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
+import { statusReply } from './fixtures/factory-auth.js';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
@@ -678,7 +682,7 @@ function pilot(t, {
   put(calls, []);
   put(file, limits);
   put(map, labels({ provider: 'grok', adapter }));
-  writeFileSync(adapter, `
+  writeFileSync(adapter, `${statusReply.adapter}
     import fs from 'node:fs';
     const request = JSON.parse(fs.readFileSync(0));
     const calls = JSON.parse(fs.readFileSync('calls.json'));
@@ -1022,6 +1026,7 @@ test('reply-usage: a reserved Cursor review without a summary is charged once ac
   });
   put(f.map, { ...read(f.map), Reviewer: { provider: 'cursor' } });
   writeFileSync(join(f.cwd, 'cursor-agent'), `#!${process.execPath}
+    ${statusReply['cursor-agent']}
     const fs = require('node:fs');
     const calls = JSON.parse(fs.readFileSync('calls.json'));
     const { reserved, taskBudget } = JSON.parse(fs.readFileSync('.agents/factory/agents/demo.json'));
@@ -1132,4 +1137,78 @@ test('a partial Codex batch keeps known evidence, never prices an unknown slot o
     assert.throws(() => validatePhaseCalls(altered));
     assert.equal(codexEstimate(altered), undefined);
   }
+});
+
+test('projection follows 14 paid calls across skipped reviews, restoration and verification', () => {
+  const automation = { maxRepairs: 3, completions: 2, checks: [] };
+  const limits = { repairs: 3, costMicros: 10000000 };
+  const workflow = { attempts: 0, budget: 2 };
+  const rates = { input: 2, cacheRead: 1, output: 8 };
+  const originals = { ...RATES };
+  let plan;
+  try {
+    for (const model of Object.keys(RATES)) RATES[model] = rates;
+    plan = phasePlanFor({ tier: 'Standard', executors: labels('codex'), repairs: 3, tokens: 80000, cycle: 1 }, { source: 'bundled' });
+  } finally {
+    Object.assign(RATES, originals);
+  }
+  const history = plan.rows.flatMap(row => Array(3).fill({ ...row, tokens: 70000, inputTokens: 60000, cacheReadTokens: 0, outputTokens: 10000 }));
+  let run = { phasePlan: plan, automation, phaseCalls: [], specRounds: [], planningRepairs: 0, repairs: 0,
+    usage: { costMicros: 0, tokens: 0 }, byRole: Object.fromEntries(Object.keys(labels()).map(role =>
+      [role, { attempts: 0, costMicros: 0, tokens: 0 }])) };
+  function pay(role, phase, changes = {}) {
+    const i = run.phaseCalls.length;
+    const [inputTokens, cacheReadTokens] = i === 6 ? [100000, 30000] : [[60000, 0], [100000, 80000], [120000, 120000]][i % 3];
+    const outputTokens = 10000;
+    const spec = role === 'Reviewer' && !run.approvedDigest;
+    const attempt = ++run.byRole[role].attempts - (role === 'Reviewer' && !spec ? run.specRounds.length : 0);
+    if (spec) run.specRounds.push(run.byRole.Architect.attempts);
+    const charge = phaseCharge(phaseRow(retryPlan(run), role, attempt, undefined, spec),
+      { inputTokens, cacheReadTokens, outputTokens, tokens: inputTokens + outputTokens });
+    run.phaseCalls.push(charge);
+    for (const key of ['tokens', 'costMicros']) {
+      run.byRole[role][key] += charge[key];
+      run.usage[key] += charge[key];
+    }
+    Object.assign(run, { phase }, changes);
+    validatePhaseCalls(run);
+  }
+  function totals(...expected) {
+    const { spentMicros, baseMicros, retryMicros } = codexProjection(plan, limits, { history, run, workflow });
+    assert.deepEqual([spentMicros, baseMicros, retryMicros], expected.map(n => n * 1000), 'after call ' + run.phaseCalls.length);
+  }
+  pay('Architect', 'planning');
+  totals(200, 1000, 3000);
+  pay('Architect', 'review', { planningRepairs: 1 });
+  pay('Reviewer', 'planning');
+  totals(600, 1400, 3000);
+  pay('Architect', 'review', { planningRepairs: 2 });
+  pay('Reviewer', 'review', { approvedDigest: 'approved' });
+  totals(1000, 1400, 3000);
+  pay('Implementer', 'Implementer', { repairs: 1, unreviewed: [1] });
+  totals(1200, 1600, 3000);
+  pay('Implementer', 'Implementer', { repairs: 2, unreviewed: [1, 2], failedChecks: [2] });
+  totals(1450, 1900, 3050);
+  run = JSON.parse(JSON.stringify(run));
+  validatePhaseCalls(run);
+  totals(1450, 1900, 3050);
+  pay('Implementer', 'Implementer', { repairs: 3, unreviewed: [1, 2, 3] });
+  totals(1650, 2050, 2850);
+  pay('Implementer', 'Reviewer');
+  pay('Reviewer', 'Implementer', { repairs: 4 });
+  totals(2050, 2450, 2850);
+  pay('Implementer', 'Reviewer');
+  pay('Reviewer', 'verify');
+  totals(2450, 2450, 2850);
+  workflow.attempts++;
+  totals(2450, 2450, 2450);
+  Object.assign(run, { phase: 'Implementer', repairs: 5 });
+  totals(2450, 2850, 2850);
+  pay('Implementer', 'Reviewer');
+  pay('Reviewer', 'verify');
+  workflow.success = ++workflow.attempts;
+  totals(2850, 2850, 2850);
+  run.phaseCalls[0].costMicros = null;
+  const missing = codexProjection(plan, limits, { history, run, workflow });
+  assert.deepEqual([missing.spentMicros, missing.baseMicros, missing.retryMicros, missing.retryRisk], [null, null, null, null]);
 });

@@ -3666,7 +3666,7 @@ function artifactBudgetMode(projectDir) {
 function parseTaskContracts(content) {
   const tasks = [];
   let current = null;
-  for (const line of content.split('\n')) {
+  for (const line of content.split(/\r?\n/)) {
     const taskMatch = line.match(/^\s*- \[[ xX]\]\s+(.*)$/);
     if (taskMatch) {
       current = { title: taskMatch[1].trim(), files: null, do: null, doneWhen: null };
@@ -3687,9 +3687,8 @@ function parseTaskContracts(content) {
   return tasks;
 }
 
-function lintTaskContracts(projectDir, tasksPath) {
+function lintTaskContracts(projectDir, tasks) {
   const errors = [];
-  const tasks = parseTaskContracts(readFileSync(tasksPath, 'utf-8'));
   for (const task of tasks) {
     const label = `task "${task.title.slice(0, 60)}"`;
     if (!task.files) errors.push(`${label}: missing Files:`);
@@ -3711,16 +3710,23 @@ function lintTaskContracts(projectDir, tasksPath) {
   return errors;
 }
 
-function runTasksLint(projectDir, name, { quiet = false } = {}) {
+function runTasksLint(projectDir, name, { quiet = false, requireTasks = false } = {}) {
   const mode = taskContractMode(projectDir);
   const report = { mode, errors: [], warnings: [] };
-  if (mode === 'off') return report;
+  if (mode === 'off' && !requireTasks) return report;
   const tasksPath = join(projectDir, 'openspec', 'changes', name, 'tasks.md');
-  if (!existsSync(tasksPath)) {
-    report.warnings.push(`tasks.md not found: ${tasksPath}`);
+  if (!statSync(tasksPath, { throwIfNoEntry: false })?.isFile()) {
+    if (requireTasks) report.errors.push('tasks.md not found');
+    else report.warnings.push(`tasks.md not found: ${tasksPath}`);
     return report;
   }
-  const findings = lintTaskContracts(projectDir, tasksPath);
+  const tasks = parseTaskContracts(readFileSync(tasksPath, 'utf-8'));
+  if (requireTasks && !tasks.some(task => task.title)) {
+    report.errors.push('tasks.md: expected at least one checkbox task with a title');
+    return report;
+  }
+  if (mode === 'off') return report;
+  const findings = lintTaskContracts(projectDir, tasks);
   if (mode === 'strict') report.errors = findings;
   else report.warnings = [...report.warnings, ...findings];
   if (!quiet) {
@@ -3785,7 +3791,7 @@ function runTier1Review(projectDir, name) {
     errors.push(`openspec validate --strict failed: ${detail}`);
   }
 
-  const lint = runTasksLint(projectDir, name, { quiet: true });
+  const lint = runTasksLint(projectDir, name, { quiet: true, requireTasks: true });
   errors.push(...lint.errors);
 
   const budgetMode = artifactBudgetMode(projectDir);
@@ -3793,15 +3799,24 @@ function runTier1Review(projectDir, name) {
   if (budgetMode === 'strict') errors.push(...budgetFindings);
 
   const proposalPath = join(changeDir, 'proposal.md');
-  if (!existsSync(proposalPath)) {
+  if (!statSync(proposalPath, { throwIfNoEntry: false })?.isFile()) {
     errors.push('proposal.md not found');
   } else {
-    const proposal = readFileSync(proposalPath, 'utf-8');
-    if (!/^#{2,}\s*Non-goals\b/im.test(proposal)) errors.push('proposal.md: missing "Non-goals" section');
-    if (!/^#{2,}\s*Acceptance criteria\b/im.test(proposal)) errors.push('proposal.md: missing "Acceptance criteria" section');
+    const lines = readFileSync(proposalPath, 'utf-8').split(/\r?\n/);
+    for (const section of ['Non-goals', 'Acceptance criteria']) {
+      const body = reviewSectionBody(lines, section, 2);
+      if (body === null) errors.push(`proposal.md: missing "${section}" section`);
+      else if (!body.some(line => line.trim())) errors.push(`proposal.md: empty "${section}" section`);
+    }
+  }
+
+  const designPath = join(changeDir, 'design.md');
+  if (existsSync(designPath) && (!statSync(designPath).isFile() || !readFileSync(designPath, 'utf-8').trim())) {
+    errors.push('design.md: expected a non-empty file');
   }
 
   const deltaSpecs = listDeltaSpecFiles(changeDir);
+  if (!deltaSpecs.length) errors.push('specs: expected at least one delta spec');
   for (const deltaPath of deltaSpecs) {
     const rel = deltaPath.replace(`${projectDir}/`, '');
     const sections = parseDeltaSpec(readFileSync(deltaPath, 'utf-8'));
@@ -3828,12 +3843,12 @@ function runTier1Review(projectDir, name) {
 
 // --- review.md schema gate (gate-check --review-md) ---
 
-// Body lines of the first section whose heading starts with `name` (any level,
+// Body lines of the first section whose heading starts with `name` (by default any level,
 // case-insensitive, so `## Checklist summary` is a Checklist section), up to
 // the next heading of the same or a higher level. Null when there is no such
 // heading.
-function reviewSectionBody(lines, name) {
-  const heading = new RegExp(`^(#{1,6})\\s*${name}\\b`, 'i');
+function reviewSectionBody(lines, name, minLevel = 1) {
+  const heading = new RegExp(`^(#{${minLevel},6})\\s*${name}\\b`, 'i');
   const start = lines.findIndex((line) => heading.test(line));
   if (start === -1) return null;
   const level = lines[start].match(heading)[1].length;
@@ -5623,6 +5638,9 @@ const factoryCommand = program.command('factory').description('Run the local Fac
 factoryCommand.command('prompt [description]').allowExcessArguments(false)
   .description('Choose automatic or guided Factory setup, preview USD costs and confirm before launch')
   .option('--json', 'read one chat request from stdin and print the next question, preview or result as JSON')
+  .option('--progress', 'stream automatic Standard and Strict transitions to stderr with --json')
+  .option('--review-baseline <directory>', 'match pre-existing setup and unrelated OpenSpec files before resuming a paused automatic code review')
+  .option('--adaptive', 'continue an exhausted automatic review with explicit feedback and the same USD ceiling on stdin')
   .option('--continue <name>', 'continue a confirmed Standard or Strict task after specification review')
   .action(async (description, opts) => {
     const { promptCommand } = await import('../scripts/factory-prompt.mjs');
@@ -5630,6 +5648,27 @@ factoryCommand.command('prompt [description]').allowExcessArguments(false)
       await promptCommand(description, opts, { cwd: process.cwd(), prepareStore: prepareFactoryStore });
     } catch (error) {
       console.error(error instanceof SyntaxError ? 'Invalid Factory JSON' : error.message);
+      process.exitCode = 1;
+    }
+  });
+factoryCommand.command('providers [order]').allowExcessArguments(false)
+  .description('Check CLI logins or set the allowed providers for new prompts, in priority order (e.g. codex,claude)')
+  .option('--reset', 'restore automatic provider selection')
+  .option('--json', 'print provider status as JSON')
+  .action(async (order, opts) => {
+    const { providerOrder, providerAvailability } = await import('../scripts/factory-auth.mjs');
+    try {
+      if (opts.reset && order !== undefined) throw Error('Use an order or --reset');
+      if (opts.reset || order !== undefined) providerOrder(opts.reset ? null : order.split(',').map(v => v.trim()));
+      const { order: priority, checks } = providerAvailability(process.cwd(), 'en');
+      if (opts.json) console.log(JSON.stringify({ order: priority, checks }));
+      else {
+        console.log('Priority · ' + (priority?.join(' → ') ?? 'auto'));
+        for (const [name, status] of Object.entries(checks)) console.log(name + ' · ' + status);
+        console.log('Login status does not verify model access or quota.');
+      }
+    } catch (error) {
+      console.error(error instanceof SyntaxError ? 'Invalid Factory providers file' : error.message);
       process.exitCode = 1;
     }
   });
@@ -5704,7 +5743,11 @@ function liveFor(name, report) {
   } catch {
     call = 'unknown';
   }
-  return liveView({ live: readLive(process.cwd(), name), run: report.agents, call, now: Date.now(), name,
+  return renderLive(name, report, { call, live: readLive(process.cwd(), name), now: Date.now() });
+}
+
+function renderLive(name, report, { live, call, now }) {
+  return liveView({ live, run: report.agents, call, now, name,
     language: report.workflow?.language, taskBudget: report.taskBudget, codexEstimate: statusEstimate(report) });
 }
 
@@ -5715,11 +5758,18 @@ function liveSignature(data) {
     budget && [budget.tokens.remaining, budget.tokens.state, budget.costMicros.remaining, budget.costMicros.state, budget.repairs.remaining]]);
 }
 
-factoryCommand.command('status <name>').allowExcessArguments(false)
-  .description('Show whether anything is running, the phase and the required operator action without changing state')
+factoryCommand.command('status [name]').allowExcessArguments(false)
+  .description('Show read-only status. With --json omit the name to select the only active task')
   .option('--json', 'machine-readable status')
   .option('--live', 'add the live call view: role, executor, duration, tokens and budget')
-  .action((name, opts) => {
+  .action(async (name, opts) => {
+    if (name === undefined && opts.json) {
+      const { implicitStatus } = await import('../scripts/factory-discovery.mjs');
+      const result = implicitStatus(process.cwd(), opts.live ? renderLive : undefined);
+      if (result.error) process.exitCode = 1;
+      console.log(JSON.stringify(result));
+      return;
+    }
     if (!validName(name)) return refuse(name, 'Invalid name');
     const report = statusReport(process.cwd(), name, { prefix: FACTORY_PREFIX });
     if (!opts.live) {

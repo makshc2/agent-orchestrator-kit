@@ -1,3 +1,4 @@
+import { retryPlan } from './factory-retries.mjs';
 import { storedLanguage } from './factory-language.mjs';
 import { promptText } from './factory-messages.mjs';
 import { randomUUID } from 'node:crypto';
@@ -93,7 +94,7 @@ export function codexEstimate(run, workflow) {
   if (Object.hasOwn(run ?? {}, 'phasePlan') || Object.hasOwn(run ?? {}, 'phaseCalls')
       || Object.hasOwn(workflow?.prompt ?? {}, 'phasePlan')) {
     try {
-      return phaseEstimate(run.phasePlan, run.phaseCalls, validatePhaseCalls(run, workflow));
+      return phaseEstimate(retryPlan(run), run.phaseCalls, validatePhaseCalls(run, workflow));
     } catch { return undefined; }
   }
   if (!Array.isArray(run?.codexPricing?.roles)) return undefined;

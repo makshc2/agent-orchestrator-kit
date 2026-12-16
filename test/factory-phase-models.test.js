@@ -1,3 +1,4 @@
+import { codexProjection } from '../scripts/factory-projection.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -106,4 +107,51 @@ test('occurrence shares round up separately, then one cent ceiling per role', ()
   assert.equal(forecast(executors, 101, 1, 1, plan, true).breakdown.Architect, 0.01);
   plan.rows[4].forecastMicros = 996;
   assert.equal(forecast(executors, 101, 1, 1, plan, true).breakdown.Architect, 0.02);
+});
+
+test('projection averages fresh, cached and output separately and ignores incompatible or incomplete samples', () => {
+  const plan = select(quick(1));
+  const [row] = plan.rows;
+  row.usdPerMillion = { input: 2, cacheRead: 1, output: 8 };
+  const sample = { ...row, inputTokens: 100, outputTokens: 10, cacheReadTokens: 60, tokens: 110 };
+  const history = [sample, sample, ...[{ effort: 'medium' }, { model: 'other' }, { phase: 'fix' },
+    { cacheReadTokens: null }, { tokens: 100 }].map(change => ({ ...sample, ...change }))];
+  const project = () => codexProjection(plan, { costMicros: 220 }, { history });
+  assert.equal(project().source, 'no-cache');
+  assert.equal(project().baseMicros, row.inputTokens * 2 + row.outputTokens * 8);
+  history.push(sample);
+  assert.deepEqual(project(), { spentMicros: 0, baseMicros: 220, retryMicros: 220, baseRisk: false, retryRisk: false,
+    mixed: false, sources: { quick: 'history' }, source: 'history' });
+  history.push({ ...sample, inputTokens: 102, outputTokens: 11, cacheReadTokens: 61, tokens: 113 });
+  assert.equal(project().baseMicros, 231);
+  delete row.usdPerMillion;
+  assert.equal(project().baseMicros, null);
+  assert.equal(project().retryRisk, null);
+});
+
+test('projection prices full retries once per available attempt and excludes other providers in Strict 3+1', () => {
+  const automation = { maxRepairs: 10, completions: 2, checks: [] };
+  for (const mixed of [false, true]) {
+    const plan = select({ ...options, cycle: 1, ...(mixed && {
+      tier: 'Strict', enhanced: true, executors: { ...executors, Implementer: 'claude' },
+    }) });
+    const history = plan.rows.flatMap(row => {
+      row.usdPerMillion = { input: 2, cacheRead: 1, output: 8 };
+      return Array(3).fill({ ...row, inputTokens: 60000, cacheReadTokens: 0, outputTokens: 10000, tokens: 70000 });
+    });
+    const value = codexProjection(plan, { costMicros: 5000000 }, { automation, history });
+    assert.equal(value.mixed, mixed);
+    assert.equal(value.baseMicros, mixed ? 1200000 : 800000);
+    assert.equal(value.retryMicros, mixed ? 4000000 : 6000000);
+    assert.equal(value.baseRisk, false);
+    assert.equal(value.retryRisk, !mixed);
+    assert.equal(plan.repairs, 1);
+    const fallback = codexProjection(plan, { costMicros: 5000000 }, { automation });
+    const full = phase => {
+      const row = plan.rows.find(r => r.phase === phase);
+      return row ? row.inputTokens * 2 + row.outputTokens * 8 : 0;
+    };
+    assert.equal(fallback.retryMicros - fallback.baseMicros, 2 * (full(mixed ? 'synthesis' : 'architect') + full('spec-review'))
+      + 12 * full('implementation') + 10 * full('review'));
+  }
 });

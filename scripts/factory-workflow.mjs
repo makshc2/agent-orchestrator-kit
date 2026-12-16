@@ -1,4 +1,5 @@
 import { detectLanguage, validateLanguage, workflowLanguage } from './factory-language.mjs';
+import { checkProgress, closeVerification, currentApproval } from './factory-cycle.mjs';
 import { validateQuickCall } from './factory-phase-models.mjs';
 import { checkDesign, currentPlan, designDigest, factory, matchesEvidence, readPlan, readReport, runKit } from './factory.mjs';
 import { collectCheckFailures, withLearning, printLearning } from '../bin/factory-learning.js';
@@ -10,7 +11,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { analysisConsent, createBudget, checkBudget, checkedAgents, normalizeLimits } from './factory-task-budget.mjs';
 import { triage, tiers } from './factory-triage.mjs';
 import {
-  SCRIPT_PREFIX, clearHold, closeStale, factoryStatus, guardLive, markRunning, operatorFor, readHold,
+  SCRIPT_PREFIX, callInfo, clearHold, closeStale, factoryStatus, guardLive, markRunning, operatorFor, readHold,
 } from './factory-status.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -171,7 +172,7 @@ function checkSynthesis(state, agents, reviewed) {
 
 export function workflow([action, name, ...args], {
   cwd = root, execute = (args, onFailure) => factory(args, cwd, undefined, onFailure), report = id => currentReport(cwd, id),
-  prepareStore, commandPrefix = '', prompt, design,
+  prepareStore, commandPrefix = '', prompt, design, approval, onDiagnostic, nested = false,
 } = {}) {
   if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name ?? '') || name.length > 100 || name === 'archive') throw Error('Invalid name');
   const reviewed = action === 'verify' && args.length === 1 && args[0] === '--reviewed';
@@ -203,7 +204,7 @@ export function workflow([action, name, ...args], {
   const agents = checkedAgents(cwd, name, prior);
   prepareStore?.(cwd);
   const hold = readHold(cwd, name);
-  if (hold && action !== 'intake' && action !== 'resume') {
+  if (hold && action !== 'intake' && (nested || action !== 'resume')) {
     throw Error('Operator ' + hold + ' is active; ' + shown + 'resume ' + name + ' lifts it');
   }
   if (action === 'resume') closeStale(cwd, name);
@@ -219,10 +220,14 @@ export function workflow([action, name, ...args], {
   function finish(phase, next, failed = false, why) {
     state.phase = phase;
     save(file, state);
-    const recordingFailed = Boolean(failure) && !collectCheckFailures(cwd, name, failure.cases, failure.reportFingerprint);
+    const recordingFailed = Boolean(failure?.cases.length) && !collectCheckFailures(cwd, name, failure.cases, failure.reportFingerprint);
     settle();
     const { tier, reason, attempts, budget } = state;
     const result = { tier, reason, attempts, budget, phase, next, failed };
+    if (approval && failure && currentApproval(cwd, name, agents, state.run)) {
+      result.confirmedFailure = true;
+      if (failure.diagnostic) onDiagnostic?.(failure.diagnostic);
+    }
     if (state.taskBudget) result.taskBudget = state.taskBudget.calculation;
     if (state.triage) {
       result.triage = state.triage;
@@ -233,7 +238,8 @@ export function workflow([action, name, ...args], {
     }
     if (hold && action === 'resume') clearHold(cwd, name);
     result.operator = factoryStatus(cwd, name, { prefix: shown, reason: why });
-    return learning ? withLearning(cwd, result, recordingFailed) : result;
+    if (nested && recordingFailed) result.learningWarning = true;
+    return learning && !nested ? withLearning(cwd, result, recordingFailed) : result;
   }
 
   function fresh(record, expected) {
@@ -249,8 +255,22 @@ export function workflow([action, name, ...args], {
       && checks.every(c => c?.status === 'PASS');
   }
 
-  function completion() {
+  const cycle = state.prompt?.cycle === 1;
+  const changeDir = join(cwd, 'openspec/changes', name);
+  const stale = () => finish('inspect', 'Inspect stale review or verification evidence', true, 'plan-changed');
+
+  function completion(record) {
     const tasks = taskStatus(cwd, name);
+    if (cycle) {
+      if (!currentApproval(cwd, name, agents, state.run)) return stale();
+      try {
+        if (tasks === 'pending' && !readHold(cwd, name)) closeVerification(changeDir);
+        else if (tasks !== 'done') return finish('verified', shown + 'prompt --continue ' + name);
+        checkProgress(changeDir, true);
+      } catch { return stale(); }
+      if (!fresh(record, state.success) || !currentApproval(cwd, name, agents, state.run)) return stale();
+      return finish('human-pr', 'Human PR review');
+    }
     if (tasks === 'done') return finish('human-pr', 'Human PR review');
     if (tasks === 'pending') return finish('verified', 'Complete remaining tasks and ' + commandPrefix + 'resume ' + name);
     return finish('inspect', 'Inspect missing tasks', true, 'tasks-missing');
@@ -283,7 +303,11 @@ export function workflow([action, name, ...args], {
     checkDesign(join(cwd, 'openspec/changes', name), state.design);
     checkSynthesis(state, agents, reviewed);
   }
+  if (cycle && action === 'verify' && !approval) throw Error('Use factory prompt --continue for automatic review');
   if (action === 'start') {
+    if (cycle && (!agents?.approvedDigest || !currentPlan(changeDir, agents.approvedDigest))) {
+      throw Error('Independent plan review required');
+    }
     const started = execute(['start', name]);
     if (!sameRun(state, started)) {
       state.run = { digest: started.digest, startedAt: started.startedAt };
@@ -308,8 +332,9 @@ export function workflow([action, name, ...args], {
   if (fresh(record, expected)) {
     state.success = expected;
     delete state.reservation;
-    return completion();
+    return completion(record);
   }
+  if (cycle && state.success) return stale();
   if (interrupted && state.attempts >= state.budget) {
     return finish('exhausted', 'Inspect interrupted verification and exhausted budget', true, 'interrupted-exhausted');
   }
@@ -326,9 +351,16 @@ export function workflow([action, name, ...args], {
       ? finish('apply', '/opsx:apply ' + name)
       : finish('retry', 'Inspect evidence before ' + launch);
   }
-  if (strict && !reviewed) throw Error('Strict requires independent review and --reviewed');
+  if (approval) {
+    const owner = callInfo(cwd, name);
+    if (!owner.mine || !owner.open || !cycle || !sameRun(state, agents?.plan)
+        || !isDeepStrictEqual(agents.approval, approval) || !currentApproval(cwd, name, agents, state.run)) {
+      throw Error('Current independent review required');
+    }
+  }
+  if (strict && !reviewed && !approval) throw Error('Strict requires independent review and --reviewed');
   // The record of this call exists before the attempt is reserved; another unclosed call refuses here.
-  const end = markRunning(cwd, name, 'verify', shown);
+  const end = approval ? () => {} : markRunning(cwd, name, 'verify', shown);
   // The record stays open until the result is saved, so status never shows a finished check as interrupted.
   settle = () => {
     settle = () => {};
@@ -348,7 +380,7 @@ export function workflow([action, name, ...args], {
       return finish('failed', 'Inspect factory evidence and ' + commandPrefix + 'resume ' + name, true);
     }
     state.success = result.attempts;
-    return completion();
+    return completion(result);
   } finally {
     settle();
   }

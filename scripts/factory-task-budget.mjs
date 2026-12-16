@@ -1,4 +1,5 @@
-import { validatePhaseCalls, validatePhasePlan } from './factory-phase-models.mjs';
+import { validatePolicy, retryCounts, maxRounds } from './factory-retries.mjs';
+import { callOrder, validatePhaseCalls, validatePhasePlan } from './factory-phase-models.mjs';
 import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -100,23 +101,36 @@ export function analysisConsent(intake, limits) {
   if (!prompt || equal(prompt, limits)) return undefined;
   const { analysisDecision: decision, phasePlan } = prompt;
   const keys = ['limits'];
+  if (prompt.cycle === 1) {
+    requireValid(intake.tier !== 'Quick' && (!phasePlan || phasePlan.cycle === 1)
+      && /^[a-f0-9]{64}$/.test(prompt.binaryDigest));
+    keys.push('cycle', 'binaryDigest');
+    if (Object.hasOwn(prompt, 'automation')) {
+      validatePolicy(prompt.automation, limits.repairs);
+      keys.push('automation');
+    }
+  }
   if (phasePlan) {
     keys.push('phasePlan');
     validatePhasePlan(phasePlan, intake);
     requireValid(phasePlan.repairs === limits.repairs && phasePlan.enhanced === (decision?.answer === 'yes'));
   }
   if (decision) keys.push('analysisDecision');
-  requireValid((phasePlan || decision) && exact(prompt, keys) && equal(prompt.limits, limits));
+  requireValid((phasePlan || decision || prompt.cycle) && exact(prompt, keys) && equal(prompt.limits, limits));
   if (!decision) return undefined;
   requireValid(intake.tier === 'Strict' && intake.triage?.recommended === 'Strict' && intake.taskBudget
-    && exact(decision, ['offerDigest', 'answer']) && (decision.answer === 'yes' || (phasePlan && decision.answer === 'no'))
+    && exact(decision, ['offerDigest', 'answer']) && (decision.answer === 'yes' || ((phasePlan || prompt.cycle) && decision.answer === 'no'))
     && typeof decision.offerDigest === 'string' && /^[0-9a-f]{64}$/.test(decision.offerDigest));
   return decision.answer === 'yes' ? decision : undefined;
 }
 
 export function validateAnalysis(run, intake) {
   const decision = analysisConsent(intake, run.taskBudget?.originalLimits);
+  requireValid((intake.prompt?.cycle === 1) === Array.isArray(run.specRounds));
   if (intake.prompt) requireValid(equal(intake.prompt.phasePlan, run.phasePlan));
+  if (run.extension) {
+    requireValid(!intake.prompt?.automation && intake.prompt?.cycle === 1 && run.extension === true && run.automation);
+  } else requireValid(equal(run.automation, intake.prompt?.automation));
   if (run.phasePlan) validatePhasePlan(run.phasePlan, intake);
   if (!decision) return requireValid(!Object.hasOwn(run, 'analysis'));
   requireValid(exact(run.analysis, ['offerDigest', 'slots']) && run.analysis.offerDigest === decision.offerDigest
@@ -225,10 +239,10 @@ function snapshotOf(inputs, history, version = 3) {
   return { ...snapshot, hash: createHash('sha256').update(canonical).digest('hex') };
 }
 
-export function createBudget(cwd, name, tier, config, budget = null) {
+export function createBudget(cwd, name, tier, config, budget = null, calls) {
   const inputs = { tier, config, budget };
   validateInputs(inputs);
-  return snapshotOf(inputs, collectHistory(cwd, name, tier, config.profile.executors));
+  return snapshotOf(inputs, collectHistory(cwd, name, tier, config.profile.executors, calls));
 }
 
 export function checkBudget(workflow) {
@@ -257,10 +271,28 @@ export function checkBudget(workflow) {
   return snapshot;
 }
 
+function phaseIsIncomplete(run, limits, i, r) {
+  const c = retryCounts(run, limits);
+  return run.phase === 'blocked' && (run.automation ? c.completions === c.maxCompletions || !!run.stopReason : run.repairs === limits.repairs) && i === run.repairs + 1 && i === r + 1
+    && Array.isArray(run.incomplete) && run.incomplete.length > 0
+    && run.incomplete.every(id => typeof id === 'string' && /^\d+\.\d+$/.test(id));
+}
+
 function checkPhase(run, byRole, limits) {
   const a = byRole.Architect.attempts;
   const i = byRole.Implementer.attempts;
-  const r = byRole.Reviewer.attempts;
+  const r = byRole.Reviewer.attempts - (run.specRounds?.length ?? 0) + (run.unreviewed?.length ?? 0);
+  if (Object.hasOwn(run, 'incomplete')) {
+    requireValid(Array.isArray(run.specRounds) && run.specRounds.at(-1) === a
+      && a === run.planningRepairs + (run.analysis ? 2 : 1)
+      && phaseIsIncomplete(run, limits, i, r));
+    return;
+  }
+  if (run.stopReason && run.phase === 'blocked' && i === r + 1) {
+    requireValid(run.automation && i === run.repairs + 1 && run.specRounds.at(-1) === a
+      && a === run.planningRepairs + (run.analysis ? 2 : 1));
+    return;
+  }
   if (a === 0) {
     requireValid(run.phase === 'budget' && run.planningRepairs === 0 && run.repairs === 0);
     if (run.analysis) requireValid(!i && !r && !run.budgetResume && !run.plan
@@ -274,7 +306,9 @@ function checkPhase(run, byRole, limits) {
   }
   requireValid(a === run.planningRepairs + (run.analysis ? 2 : 1));
   const phase = run.phase === 'uncertain' ? run.reserved : run.phase;
-  if (['Architect', 'planning', 'planning-blocked', 'review'].includes(phase)) {
+  if (run.phase === 'uncertain' && phase === 'Reviewer' && !i && run.specRounds?.length) {
+    requireValid(!r && run.specRounds.at(-1) === a && !run.repairs);
+  } else if (['Architect', 'planning', 'planning-blocked', 'review'].includes(phase)) {
     requireValid(i === 0 && run.repairs === 0);
   } else if (phase === 'budget') {
     requireValid(i === run.repairs + 1 || (i === run.repairs && i === r));
@@ -332,7 +366,9 @@ export function validateCharges(run, snapshot) {
     && raises.every((entry, index) => exact(entry, ['after', 'tokens']) && count(entry.after)
       && entry.after > (raises[index - 1]?.after ?? 0) && entry.after <= charges.length)
     && count(run.planningRepairs) && run.planningRepairs <= 2
-    && count(run.repairs) && run.repairs <= limits.repairs);
+    && count(run.repairs) && run.repairs <= maxRounds(run, limits));
+  if (run.automation) requireValid(snapshot.version === 3 && advisoryBudget(snapshot) && limits.initialCostMicros
+    && Array.isArray(run.specRounds));
   const uncertain = run.phase === 'uncertain';
   requireValid(uncertain ? roles.includes(run.reserved) : !Object.hasOwn(run, 'reserved'));
   requireValid(roles.every(role => count(run.byRole?.[role]?.attempts)));
@@ -344,10 +380,10 @@ export function validateCharges(run, snapshot) {
   const deadline = advisoryBudget(snapshot) ? Infinity : snapshot.calculation.limits.timeMs;
   let nextRaise = 0;
   let timeMs = 0;
+  const at = callOrder(run);
   for (let index = 0; index < calls; index++) {
-    const position = index - run.planningRepairs - (run.analysis ? 2 : 1);
-    const role = position < 0 ? 'Architect' : position % 2 ? 'Reviewer' : 'Implementer';
-    const repairs = position < 0 ? 0 : Math.floor(position / 2);
+    const { role, round } = at(index);
+    const repairs = round ? round - 1 : 0;
     const last = index === calls - 1;
     if (last && uncertain) requireValid(role === run.reserved);
     const remaining = allowance(limits, { usage, byRole, repairs }, role);
@@ -643,7 +679,7 @@ function observation(root, name, workflow, tier, executors) {
     requireValid(count(agents.usage.tokens) && agents.usage.tokens <= snapshot.calculation.limits.tokens
       && count(agents.timeMs) && agents.timeMs <= snapshot.calculation.limits.timeMs);
   }
-  return { calls: agents.taskBudget.calls, byRole: agents.byRole, tokens: agents.usage.tokens, timeMs: agents.timeMs, repairs: agents.repairs, verify: workflow.attempts };
+  return { phaseCalls: agents.phaseCalls, calls: agents.taskBudget.calls, byRole: agents.byRole, tokens: agents.usage.tokens, timeMs: agents.timeMs, repairs: retryCounts(agents, agents.taskBudget.effectiveLimits).repairs, verify: workflow.attempts };
 }
 
 function scanHistory(cwd, current) {
@@ -704,7 +740,13 @@ export function budgetCheck(cwd, name) {
   return { status, tokens: sample?.tokens ?? null, difference: status === 'confirmed' ? 0 : null };
 }
 
-function collectHistory(cwd, current, tier, executors) {
+export function projectionHistory(cwd, current, tier, executors) {
+  const history = [];
+  collectHistory(cwd, current, tier, executors, history);
+  return history;
+}
+
+function collectHistory(cwd, current, tier, executors, calls) {
   const scan = scanHistory(cwd, current);
   const history = { accepted: 0, missing: 0, unreliable: 0, invalid: scan.invalid, duplicate: 0, maximum: null };
   for (const name of scan.candidates.keys()) {
@@ -715,6 +757,7 @@ function collectHistory(cwd, current, tier, executors) {
     }
     if (status === 'missing') history.missing++;
     history.accepted++;
+    if (calls && sample.phaseCalls) for (const call of sample.phaseCalls) calls.push(call);
     history.maximum ??= {};
     for (const key of dimensions) history.maximum[key] = Math.max(history.maximum[key] ?? 0, sample[key]);
   }

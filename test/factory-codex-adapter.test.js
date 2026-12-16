@@ -1,3 +1,4 @@
+import { statusReply } from './fixtures/factory-auth.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -10,6 +11,7 @@ import { runAgents } from '../scripts/factory-agents.mjs';
 import { analyze } from '../scripts/factory-analysis.mjs';
 import { buildAnalysisPrompt, buildPrompt, CODEX_RESPONSE_EXIT, executeCodex } from '../scripts/factory-codex-adapter.mjs';
 import { dispatchAnalysis, dispatchProvider } from '../scripts/factory-providers.mjs';
+import { providerTimeout } from '../scripts/factory-timeout.mjs';
 
 function fixture(t) {
   const cwd = mkdtempSync(join(tmpdir(), 'codex-adapter-'));
@@ -123,6 +125,7 @@ function fakeCli(t) {
   const { cwd } = f;
   const env = { PATH: cwd, HOME: cwd, CODEX_HOME: cwd };
   writeFileSync(join(cwd, 'codex'), '#!' + process.execPath + '\n' + String.raw`
+    ${statusReply.codex}
     const fs = require('node:fs');
     const argv = process.argv.slice(2);
     const value = flag => argv[argv.indexOf(flag) + 1];
@@ -136,6 +139,7 @@ function fakeCli(t) {
     console.error('PRIVATE');
     if (mode === 'fail') process.exit(1);
     if (mode === 'hang') while (true) {}
+    if (mode === 'slow') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
     if (mode === 'oversize') console.log('x'.repeat(5 * 1024 * 1024));
     const review = data.role === 'Reviewer';
     const repair = review && data.remaining.repairs === 1;
@@ -201,6 +205,42 @@ test('private analysis is ephemeral and read-only, and the public adapter permit
   assert.equal(writer.argv[writer.argv.indexOf('--sandbox') + 1], 'workspace-write');
   assert.deepEqual(writer.data.proposals, proposals);
   assert.match(writer.instructions, /Compare all three/);
+});
+
+test('per-call timeout is bounded, configurable and longer than the former outer limit', () => {
+  assert.equal(providerTimeout(undefined, {}), 1800000);
+  assert.equal(providerTimeout(undefined, { FACTORY_PROVIDER_TIMEOUT_MS: '86400000' }), 86400000);
+  assert.equal(providerTimeout(700, { FACTORY_PROVIDER_TIMEOUT_MS: '300' }), 700);
+  for (const value of ['', '0', '-1', '3.1', '1e3', '86400001', 'PRIVATE']) {
+    assert.throws(() => providerTimeout(undefined, { FACTORY_PROVIDER_TIMEOUT_MS: value }),
+      { message: 'Invalid FACTORY_PROVIDER_TIMEOUT_MS' });
+  }
+});
+
+test('Codex times out inside the adapter, cleans up synthesis and reports only a fixed reason', t => {
+  const f = fakeCli(t);
+  const request = { ...f.request, role: 'Architect', previous: null, proposals: ['PRIVATE', 'B', 'C'] };
+  const env = { ...f.env, MODE: 'slow', FACTORY_PROVIDER_TIMEOUT_MS: '5000' };
+  assert.throws(() => dispatchProvider(codex, request, { cwd: f.cwd, env, timeout: 500 }), error => {
+    assert.equal(error.message, 'Provider launch failed');
+    assert.deepEqual({ ...error }, { code: 'PROVIDER_LAUNCH', diagnostic: { reason: 'ETIMEDOUT', exitCode: null } });
+    return true;
+  });
+  assert.equal(f.calls().length, 1);
+  const [{ argv }] = f.calls();
+  assert.ok(!existsSync(argv[argv.indexOf('--output-schema') + 1]));
+});
+
+test('parallel Codex slots honor the configured timeout and discard private details', t => {
+  const f = analysisFixture(t);
+  isolateProfile(t, { ...f.env, MODE: 'slow', FACTORY_PROVIDER_TIMEOUT_MS: '500' });
+  const { slot, ...request } = f.analysis;
+  const failures = [];
+  const results = analyze(codex, request, { cwd: f.cwd, onFailure: failure => failures.push(failure) });
+  assert.deepEqual(results, [null, null, null]);
+  assert.deepEqual(failures, [1, 2, 3].map(slot => ({ slot, reason: 'ETIMEDOUT', exitCode: null })));
+  assert.equal(f.calls().length, 3);
+  for (const { argv } of f.calls()) assert.ok(!existsSync(argv[argv.indexOf('--output-schema') + 1]));
 });
 
 test('analysis keeps only validated completed-turn meters on an unusable answer', t => {
@@ -483,6 +523,16 @@ function directRun(t, highRisk, caps) {
   const run = (checkPlan = green) => runAgents(['run', 'demo', adapter, limits], { cwd, start, checkPlan });
   return { cwd, calls, run, green };
 }
+
+test('a direct Codex timeout leaves the reservation uncertain and never replays it', t => {
+  const { run, calls } = directRun(t, true, {});
+  isolateProfile(t, { MODE: 'slow', FACTORY_PROVIDER_TIMEOUT_MS: '500' });
+  assert.equal(run().phase, 'uncertain');
+  assert.equal(run().phase, 'uncertain');
+  assert.equal(calls().length, 1);
+  const [{ argv }] = calls();
+  assert.ok(!existsSync(argv[argv.indexOf('--output-schema') + 1]));
+});
 
 test('direct Standard Codex selects distinct planning, correction, implementation, fix and review pairs without caps', t => {
   const { run, green, calls } = directRun(t, false, {});

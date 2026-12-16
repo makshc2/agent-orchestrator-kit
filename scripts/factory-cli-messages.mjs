@@ -87,3 +87,20 @@ row('report', 'report failed|Не вдалося сформувати звіт|N
 row('input', 'Check --input and its JSON format|Перевірте --input і формат JSON|Sprawdź --input i format JSON|Comprueba --input y el formato JSON|--input und JSON-Format prüfen|Vérifiez --input et le format JSON|--input と JSON 形式を確認してください|请检查 --input 和 JSON 格式');
 row('adapter', 'supply exactly one of --adapter FILE or --providers FILE|Вкажіть один варіант — --adapter FILE або --providers FILE|Wybierz jedną opcję — --adapter FILE lub --providers FILE|Elige una opción — --adapter FILE o --providers FILE|Genau eine Option angeben — --adapter FILE oder --providers FILE|Choisissez une option — --adapter FILE ou --providers FILE|--adapter FILE または --providers FILE のいずれかを指定してください|仅指定一项 — --adapter FILE 或 --providers FILE');
 row('raise', '--raise-tokens requires a positive safe integer|Для --raise-tokens вкажіть безпечне додатне ціле число|--raise-tokens wymaga bezpiecznej dodatniej liczby całkowitej|--raise-tokens requiere un entero positivo seguro|--raise-tokens erfordert eine sichere positive Ganzzahl|--raise-tokens exige un entier positif sûr|--raise-tokens には安全な正の整数が必要です|--raise-tokens 需要安全的正整数');
+row('planning', 'Planning|Планування|Planowanie|Planificación|Planung|Planification|計画|规划');
+row('planReview', 'Plan review|Рев’ю плану|Przegląd planu|Revisión del plan|Planprüfung|Revue du plan|計画レビュー|计划评审');
+row('implementation', 'Implementation|Реалізація|Implementacja|Implementación|Umsetzung|Implémentation|実装|实现');
+row('codeReview', 'Code review|Рев’ю коду|Przegląd kodu|Revisión del código|Codeprüfung|Revue du code|コードレビュー|代码审查');
+row('verification', 'Verification|Перевірка|Weryfikacja|Verificación|Verifizierung|Vérification|検証|验证');
+row('attempt', 'attempt|спроба|próba|intento|Versuch|tentative|試行|尝试');
+row('retry', 'retry|повтор|ponowienie|reintento|Wiederholung|nouvelle tentative|再試行|重试');
+row('paused', 'paused|призупинено|wstrzymano|en pausa|pausiert|en pause|一時停止|暂停');
+
+row('codexShare', 'Codex share|Частка Codex|Udział Codex|Parte de Codex|Codex-Anteil|Part de Codex|Codex の分|Codex 部分');
+row('projectionSpent', 'spent|списано|wydano|gastado|ausgegeben|dépensé|使用済み|已花费');
+row('projectionBase', 'base|базовий прогноз|prognoza podstawowa|previsión base|Basisprognose|prévision de base|基本予測|基本预测');
+row('projectionRetry', 'with retries|з повторами|z powtórzeniami|con reintentos|mit Wiederholungen|avec nouvelles tentatives|再試行込み|含重试');
+row('projectionRisk', 'over ceiling|вище стелі|powyżej limitu|por encima del límite|über dem Limit|au-dessus du plafond|上限超過|超出上限');
+row('projectionHistory', 'history|історія|historia|historial|Verlauf|historique|履歴|历史记录');
+row('projectionAssumption', 'no-cache assumption|припущення без кешу|założenie bez pamięci podręcznej|supuesto sin caché|Annahme ohne Cache|hypothèse sans cache|キャッシュなしの想定|假设无缓存');
+row('projectionActual', 'actual|факт|rzeczywisty koszt|coste real|tatsächliche Kosten|coût réel|実績|实际费用');

@@ -1,4 +1,7 @@
+import { verification, actions } from './fixtures/factory-cycle.js';
+import { clearHold } from '../scripts/factory-status.mjs';
 import test from 'node:test';
+import { statusReply } from './fixtures/factory-auth.js';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -39,32 +42,29 @@ function project(t) {
   });
   mkdirSync(join(cwd, '.agents'));
   save('.agents/orchestrator.yaml', 'verifier:\n  test_command: npm test\n');
-  save('.gitignore', '.agents/factory/\n.agents/figma.local.env\n');
+  save('.gitignore', '.agents/factory/\n.agents/figma.local.env\n*.prompt\n');
   execFileSync('git', ['init', '-q'], { cwd });
   mkdirSync(bin);
   symlinkSync(execFileSync('which', ['git'], { encoding: 'utf8' }).trim(), join(bin, 'git'));
   process.env.PATH = bin;
   process.env.XDG_CONFIG_HOME = join(cwd, 'config');
   writeFileSync(join(bin, 'claude'), '#!' + process.execPath + '\n' + [
+    statusReply.claude,
     "const fs = require('node:fs');",
     "const text = fs.readFileSync(0, 'utf8');",
-    "const { role, slot, changeDir } = JSON.parse(text.trim().split('\\n').pop());",
-    "const session = slot ? 'analysis-' + slot : role;",
+    "const req = JSON.parse(text.trim().split('\\n').pop());",
+    actions,
+    "const { role, slot, changeDir } = req;",
+    "const session = slot ? 'analysis-' + slot : spec ? 'SpecReviewer' : role;",
     "if (!fs.existsSync(changeDir + '/design-brief.md')) process.exit(2);",
     "fs.writeFileSync(session + '.prompt', text);",
-    "const answer = { summary: 'ok', ...(role === 'Reviewer' && { verdict: 'APPROVE' }) };",
+    "const answer = { summary, ...(role === 'Reviewer' && { verdict: 'APPROVE' }) };",
     "console.log(JSON.stringify({type:'result', is_error:false, session_id:session, usage:{total_tokens:12},",
     "total_cost_usd:0.02, result:JSON.stringify(answer)}));",
   ].join('\n'), { mode: 0o700 });
   const options = {
     cwd, prepareStore: () => {},
-    checkPlan: () => ({ status: 0, stdout: '{"pass":true,"errors":[]}' }),
-    execute: () => {
-      if (!existsSync(join(cwd, 'approved'))) throw Error('Independent approval required');
-      const start = { digest: 'approved', startedAt: 1, attempts: 0 };
-      writeFileSync(join(store, 'demo.json'), JSON.stringify(start));
-      return start;
-    },
+    ...verification(cwd),
     fetch: async (address, init) => {
       const url = new URL(address);
       calls.push({ url, init });
@@ -190,7 +190,7 @@ test('confirmed intake batches exports and resolves only used design data once t
   const plan = p.plan('Зверстай ' + desktop + ' ' + mobile + ' ' + desktop);
   assert.equal(plan.preview.design.frames.length, 2);
   const run = await p.step(approve(plan));
-  assert.equal(run.phase, 'review', JSON.stringify(run));
+  assert.equal(run.phase, 'held', JSON.stringify(run));
   assert.equal(run.usd.spentUsd, 0.02);
   assert.deepEqual(run.design.warnings, []);
   assert.deepEqual(statusReport(p.cwd, 'demo').design, {
@@ -228,9 +228,8 @@ test('confirmed intake batches exports and resolves only used design data once t
   assert.equal(file.frames[0].styles.color.name, 'error');
   assert.equal(file.imagesByRef.avatar, 'assets/image-1.png');
   assert.equal(read(join(change, file.iconsByNode['2:5'])), svg);
-  assert.equal(continuePrompt('demo', p.options).phase, 'blocked');
-  p.save('approved', '');
-  writeFileSync(join(change, 'tasks.md'), '- [ ] 1.1 UI');
+  assert.equal(continuePrompt('demo', p.options).phase, 'held');
+  clearHold(p.cwd, 'demo');
   const snapshot = designDigest(change);
   writeFileSync(join(assets, 'frame-1.png'), 'replaced');
   assert.notEqual(designDigest(change), snapshot);
@@ -242,9 +241,9 @@ test('confirmed intake batches exports and resolves only used design data once t
   writeFileSync(join(assets, 'frame-1.png'), png);
   rmSync(p.env);
   const done = continuePrompt('demo', p.options);
-  assert.equal(done.phase, 'verify', JSON.stringify(done));
-  assert.equal(done.usd.spentUsd, 0.06);
-  assert.deepEqual(p.prompts(), ['Architect.prompt', 'Implementer.prompt', 'Reviewer.prompt']);
+  assert.equal(done.phase, 'human-pr', JSON.stringify(done));
+  assert.equal(done.usd.spentUsd, 0.08);
+  assert.deepEqual(p.prompts(), ['Architect.prompt', 'Implementer.prompt', 'Reviewer.prompt', 'SpecReviewer.prompt']);
   for (const file of p.prompts()) {
     const prompt = read(join(p.cwd, file));
     assert.match(prompt, /design-brief\.md/);
@@ -293,7 +292,7 @@ test('required failures stop before dispatch, never expose secrets or lock out a
     assert.equal(visited.length, 2);
   }
   p.options.fetch = fetch;
-  assert.equal((await p.step(approve(plan))).phase, 'review');
+  assert.equal((await p.step(approve(plan))).phase, 'held');
 });
 
 test('optional graphics and variable failures are explicit and unsafe SVG is never written', async t => {
@@ -309,7 +308,7 @@ test('optional graphics and variable failures are explicit and unsafe SVG is nev
   const plan = p.plan('Erstelle eine Seite ' + desktop);
   assert.match(plan.message, /Nach Freigabe/);
   const output = await p.step(approve(plan));
-  assert.equal(output.phase, 'review');
+  assert.equal(output.phase, 'held');
   assert.equal(output.design.warnings.length, 3);
   assert.match(output.design.warnings.join(' '), /Variablen fehlen/);
   assert.match(read(join(p.change, 'design-brief.md')), /## Constraints[\s\S]+Lokale Dateien/);
@@ -334,7 +333,7 @@ test('local screenshot is confined to the checkout and byte changes require fres
   assert.equal(refresh.phase, 'preview');
   assert.notEqual(refresh.confirmation, plan.confirmation);
   const run = await p.step(approve(refresh));
-  assert.equal(run.phase, 'review');
+  assert.equal(run.phase, 'held');
   assert.deepEqual(readFileSync(join(p.change, 'assets/reference.png')), edited);
   assert.match(read(join(p.change, 'design-brief.md')), /Оцініть кольори/);
   assert.deepEqual(p.calls, []);
@@ -352,7 +351,7 @@ test('Strict consent binds design source and each read-only analysis uses the sa
   assert.equal(plan.phase, 'preview');
   assert.equal(p.calls.length, 0);
   const run = await p.step(approve(plan));
-  assert.equal(run.phase, 'review', JSON.stringify(run));
+  assert.equal(run.phase, 'held', JSON.stringify(run));
   assert.equal(run.usd.spentUsd, 0.08);
   for (const slot of [1, 2, 3]) assert.match(read(join(p.cwd, 'analysis-' + slot + '.prompt')), /design-brief\.md/);
   assert.equal(p.calls.filter(c => c.url.pathname.endsWith('/nodes')).length, 1);
@@ -386,7 +385,7 @@ test('pinned and separate files keep their own render version and never mix curr
   p.configure();
   const plan = p.plan(desktop + '&version-id=88 ' + mobile.replace('ExampleKey', 'SecondFile'));
   const result = await p.step(approve(plan));
-  assert.equal(result.phase, 'review');
+  assert.equal(result.phase, 'held');
   const manifest = json(join(p.change, 'assets/figma-nodes.json'));
   assert.equal(manifest.files.length, 2);
   assert.equal(manifest.files[0].pinned, true);
@@ -436,7 +435,7 @@ test('project style works offline and never falls through to Figma even if the t
   const plan = p.plan('Build this page ' + desktop, { designSource: 'project', files: 1 });
   assert.equal(plan.preview.tier, 'Standard');
   const result = await p.step(approve(plan));
-  assert.equal(result.phase, 'review');
+  assert.equal(result.phase, 'held');
   assert.equal(result.design.source, 'project');
   assert.match(read(join(p.change, 'design-brief.md')), /Existing project UI/);
   assert.deepEqual(readdirSync(join(p.change, 'assets')), []);

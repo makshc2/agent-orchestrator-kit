@@ -1,3 +1,4 @@
+import { projectionText } from './factory-projection.mjs';
 import { cliMessages } from './factory-cli-messages.mjs';
 import { randomUUID } from 'node:crypto';
 import {
@@ -9,7 +10,7 @@ const MAX_BYTES = 65536;
 const MAX_CALLS = 64;
 const ROLES = ['Architect', 'Implementer', 'Reviewer'];
 const CALL_PHASES = ['uncertain', 'planning', 'review', 'Implementer', 'Reviewer', 'budget', 'blocked', 'planning-blocked', 'verify'];
-const FINAL_PHASES = ['held', 'budget', 'review', 'verify', 'blocked', 'planning-blocked', 'uncertain', 'planning'];
+const FINAL_PHASES = ['human-pr', 'failed', 'exhausted', 'inspect', 'auth-blocked', 'held', 'budget', 'review', 'verify', 'blocked', 'planning-blocked', 'uncertain', 'planning'];
 const EXECUTORS = ['codex', 'adapter', 'claude', 'cursor', 'grok', 'grok-cursor'];
 const METERS = ['tokens', 'costMicros'];
 const NAME = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
@@ -102,10 +103,10 @@ function validCall(entry) {
 
 function validCheck(check) {
   return check === null || (exact(check, ['action', 'startedAt', 'lastEventAt', 'endedAt'])
-    && check.action === 'plan-check' && count(check.startedAt) && count(check.lastEventAt) && stamp(check.endedAt));
+    && ['plan-check', 'project-check', 'verify'].includes(check.action) && count(check.startedAt) && count(check.lastEventAt) && stamp(check.endedAt));
 }
 
-function validJournal(data) {
+export function validJournal(data) {
   return exact(data, ['version', 'runId', 'limits', 'calls', 'check', 'final'])
     && data.version === 1 && typeof data.runId === 'string' && data.runId.length > 0 && data.runId.length <= 128
     && validLimits(data.limits) && Array.isArray(data.calls) && data.calls.length <= MAX_CALLS && data.calls.every(validCall)
@@ -159,6 +160,24 @@ export function openJournal(cwd, name, runId) {
   let state = null;
   let executor = 'adapter';
   let seq = 0;
+  let observer;
+  let language;
+  let stage = 'planning';
+  let attempt = 1;
+  let retry = false;
+  let projection;
+  const send = parts => {
+    try {
+      observer(parts.filter(Boolean).join(' | '));
+    } catch {
+      observer = null;
+    }
+  };
+  const emit = (status, role) => {
+    if (!observer) return;
+    const m = cliMessages[language];
+    send([m.live, m[stage], role, retry && m.retry, m.attempt + ' ' + attempt, m[status]]);
+  };
   const flush = () => persist(cwd, name, state);
   const guard = action => (...args) => {
     try {
@@ -174,6 +193,16 @@ export function openJournal(cwd, name, runId) {
   };
 
   return {
+    observe: guard((callback, locale) => {
+      observer = callback;
+      language = locale;
+    }),
+    projection: guard(value => {
+      if (!observer || !state || !value) return;
+      const text = projectionText(value, language);
+      if (text !== projection) send([cliMessages[language].live, text]);
+      projection = text;
+    }),
     start: guard((limits, label) => {
       const copy = JSON.parse(JSON.stringify(limits));
       if (typeof runId !== 'string' || !runId || runId.length > 128 || !validLimits(copy)) return;
@@ -182,7 +211,7 @@ export function openJournal(cwd, name, runId) {
       state = { version: 1, runId, limits: copy, calls: [], check: null, final: null };
       flush();
     }),
-    callOpen: guard((role, phase, label = executor) => {
+    callOpen: guard((role, phase, label = executor, { attempt: number = 1, spec, repair } = {}) => {
       if (!state || !ROLES.includes(role) || !CALL_PHASES.includes(phase)) return;
       const at = Date.now();
       state.calls.push({
@@ -192,6 +221,10 @@ export function openJournal(cwd, name, runId) {
       });
       state.calls = state.calls.slice(-MAX_CALLS);
       flush();
+      stage = role === 'Architect' ? 'planning' : role === 'Implementer' ? 'implementation' : spec ? 'planReview' : 'codeReview';
+      attempt = count(number) && number > 0 ? number : 1;
+      retry = role === 'Architect' ? repair === true : attempt > 1;
+      emit('running', role);
       return seq;
     }),
     callClosed: guard(({ total, in: input, out, cached } = {}, id) => {
@@ -207,6 +240,7 @@ export function openJournal(cwd, name, runId) {
           ...(split && count(cached) && cached <= input && { cached }) }
         : { in: null, out: null, total: null, state: 'absent' };
       flush();
+      emit('finished', call.role);
     }),
     callUnknown: guard(id => {
       const call = pending(id);
@@ -215,22 +249,31 @@ export function openJournal(cwd, name, runId) {
       call.endedAt = call.lastEventAt = Date.now();
       call.tokens = { in: null, out: null, total: null, state: 'unknown' };
       flush();
+      emit('unrecorded', call.role);
     }),
-    checkOpen: guard(() => {
+    checkOpen: guard((action = 'plan-check', number = attempt) => {
       if (!state) return;
       const at = Date.now();
-      state.check = { action: 'plan-check', startedAt: at, lastEventAt: at, endedAt: null };
+      state.check = { action, startedAt: at, lastEventAt: at, endedAt: null };
       flush();
+      stage = action === 'verify' ? 'verification' : 'check';
+      attempt = count(number) && number > 0 ? number : 1;
+      retry = attempt > 1;
+      emit('running');
     }),
     checkClosed: guard(() => {
       if (!state?.check || state.check.endedAt !== null) return;
       state.check.endedAt = state.check.lastEventAt = Date.now();
       flush();
+      emit('finished');
     }),
     finish: guard(phase => {
       if (!state || !FINAL_PHASES.includes(phase)) return;
       state.final = { phase, at: Date.now() };
       flush();
+      stage = 'final';
+      retry = false;
+      emit(phase === 'human-pr' ? 'finished' : phase === 'held' ? 'paused' : 'failure');
     }),
   };
 }
@@ -332,7 +375,7 @@ export function liveView({ live, run = null, call, now, name, taskBudget, codexE
     view.lines.push(head + m.unavailable);
     return view;
   }
-  const parts = ['tokens', 'timeMs', 'repairs', 'verify'].map(key => {
+  const parts = ['tokens', 'timeMs', 'repairs', ...(taskBudget.completions ? ['completions'] : []), 'verify'].map(key => {
     const { cap, used, remaining } = taskBudget[key];
     return key + ': ' + (used ?? m.na) + '/' + cap + ' ' + m.used + ', ' + (remaining ?? m.na) + ' ' + m.left;
   });
@@ -393,7 +436,7 @@ function callView({ live, run, call, now, name, taskBudget, m }) {
     lines.push(head + parts.join(' | '));
   }
   if (journal.check !== null) {
-    lines.push(head + 'plan-check ' + (checkOpen ? (proven ? m.running : m.unproven) : m.finished));
+    lines.push(head + journal.check.action + ' ' + (checkOpen ? (proven ? m.running : m.unproven) : m.finished));
   }
   if (journal.final !== null) lines.push(head + m.final + ': ' + journal.final.phase);
   return {

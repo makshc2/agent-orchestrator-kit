@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { proofEnvelope, confirmedFailure } from '../bin/hooks/workflow/learning-proof.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
@@ -168,4 +170,62 @@ test('a mark at the byte limit never announces a digest which its own write will
   assert.deepEqual(saved.announced, [draft.digest]);
   assert.deepEqual((await scan()).drafts, [{ draft, comparison }]);
   assert.equal(run('resume', 'change-b').learningSuggestion, undefined);
+});
+
+function privateFailure(t, baseCommand) {
+  const { cwd, put, cache } = project(t);
+  const sha = value => createHash('sha256').update(value).digest('hex');
+  const config = { ok: true, baseCommand, baseDigest: sha(baseCommand) };
+  const key = 'a'.repeat(16);
+  const report = { change: 'change-a', inputDigest: sha('inputs'), reportFingerprint: sha('report'),
+    checks: [{ key, status: 'FAIL', scope: 'full', outcome: 'failed', accepted: false }] };
+  const proof = {
+    change: report.change, key, sessionDigest: sha('session'), mode: 'full',
+    baseDigest: config.baseDigest, actualDigest: config.baseDigest,
+    inputDigest: report.inputDigest, postDigest: report.inputDigest, status: 'failed',
+    spawned: true, closed: true, error: false, exitCode: 1, signal: null,
+    timedOut: false, reused: false, unstable: false, cases: [],
+  };
+  const receive = raw => confirmedFailure(cwd, report.change, 'session', { status: 0, output: [,,, raw] }, report, config);
+  return { cwd, put, cache, receive, proof, report, sha };
+}
+
+test('fd3-diagnostic-overflow preserves the entire TAP proof and its learning identity', t => {
+  const { cwd, put, cache, receive, proof, report, sha } = privateFailure(t, 'node --test');
+  put('a.test.js', '');
+  const location = { path: 'a.test.js', line: 17 };
+  proof.cases.push({ check: sha('check'), ...location });
+  const diagnostic = { check: 1, exitCode: 1, category: 'assertion', locations: [location], omitted: 0 };
+  const base = JSON.stringify(proof);
+  const exact = JSON.stringify({ ...proof, diagnostic }).padEnd(8192);
+  const overflow = exact + ' ';
+  const expected = { cases: proof.cases, reportFingerprint: report.reportFingerprint };
+  assert.deepEqual(receive(proofEnvelope(exact, base)), { ...expected, diagnostic });
+  assert.equal(proofEnvelope(overflow, base), base);
+  const accepted = receive(proofEnvelope(overflow, base));
+  assert.deepEqual(accepted, expected);
+  assert.ok(collectCheckFailures(cwd, proof.change, accepted.cases, accepted.reportFingerprint));
+  const [observation] = cache().observations;
+  assert.equal(observation.fingerprint, report.reportFingerprint);
+  assert.equal(observation.check, proof.cases[0].check);
+  assert.equal(receive(overflow), null);
+  assert.equal(receive(base.slice(0, -1)), null);
+  assert.equal(proofEnvelope(overflow, base.padEnd(8193)), null);
+  assert.equal(proofEnvelope('é'.repeat(4097), base), base);
+});
+
+test('full Playwright FAIL requires a separate closed proof matching the first location', t => {
+  const { receive, proof, put, sha } = privateFailure(t, 'node browser.cjs --reporter=json');
+  put('a.spec.ts', '');
+  const location = { path: 'a.spec.ts', line: 42 };
+  proof.diagnostic = { check: 1, exitCode: 1, category: 'browser', locations: [location], omitted: 0 };
+  const browserProof = { kind: 'playwright-assertion', ...location, retry: 0, unexpected: 1 };
+  const run = (overrides = {}) => receive(JSON.stringify({ ...proof, browserProof, ...overrides }));
+  assert.deepEqual(run().diagnostic, proof.diagnostic);
+  assert.equal(receive(JSON.stringify(proof)), null);
+  for (const change of [{ line: 5 }, { retry: -1 }, { unexpected: 0 }, { kind: 'other' }, { extra: true }]) {
+    assert.equal(run({ browserProof: { ...browserProof, ...change } }), null);
+  }
+  assert.equal(run({ cases: [{ check: sha('mixed'), ...location }] }), null);
+  assert.equal(run({ diagnostic: { ...proof.diagnostic, check: 2 } }), null);
 });

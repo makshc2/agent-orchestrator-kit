@@ -1,3 +1,5 @@
+import { retryCounts } from './factory-retries.mjs';
+import { checkProgress, currentApproval } from './factory-cycle.mjs';
 import { statusMessages } from './factory-status-messages.mjs';
 import { storedLanguage } from './factory-language.mjs';
 import { randomUUID } from 'node:crypto';
@@ -123,8 +125,34 @@ export function operatorStatus({
   const finishKey = reviewedStart ? WORKFLOW_PHASES.apply[0] : table[key][0];
   const finished = m[finishKey] ?? finishKey;
   const recoverable = useAgents && ['review', 'Implementer', 'Reviewer', 'verify'].includes(agents.budgetResume);
-  const row = reviewedStart ? rerun(c) + m.manual + by : table[key][1](c, { reason, role, manual: by, recoverable });
-  const phase = useAgents ? 'agents:' + (key === 'uncertain' && role !== 'role' ? role : key) : key;
+  const automatic = workflow.prompt?.cycle === 1;
+  const continuation = automatic && ((useAgents && ['review', 'verify'].includes(key)) || key === 'verified');
+  const incomplete = automatic && useAgents && key === 'blocked' && Array.isArray(agents.incomplete)
+    && agents.incomplete.length && agents.incomplete.every(id => typeof id === 'string' && /^\d+\.\d+$/.test(id));
+  const rejected = automatic && useAgents && key === 'blocked' && agents.reviewRejected === true;
+  // Older automatic releases discarded the final review at this boundary.
+  // Do not suggest direct verify, which requires a saved approval.
+  const priorStop = automatic && useAgents && key === 'budget' && !recoverable && workflow.phase === 'apply'
+    && agents.previous === 'Budget stop' && agents.taskBudget?.calls?.at?.(-1)?.role === 'Reviewer'
+    && Number.isSafeInteger(agents.repairs) && agents.repairs === workflow.prompt.limits?.repairs
+    && Number.isSafeInteger(agents.usage?.costMicros) && agents.usage.costMicros < workflow.prompt.limits.costMicros;
+  const stop = automatic && useAgents && key === 'blocked' && ({
+    stalled: ['No progress. Inspect the last implementation and review.', 'Немає прогресу. Перевірте останню реалізацію та рев’ю.'],
+    reserve: ['Insufficient funds for another fix and review.', 'Не вистачає коштів на виправлення та рев’ю.'],
+    checks: ['Project checks failed. Inspect the private checkpoint.', 'Перевірки проєкту не пройшли. Перегляньте локальний звіт.'],
+    unstable: ['Project check evidence is uncertain. Inspect before retrying.', 'Результат перевірки непевний. Перевірте його перед продовженням.'],
+  })[agents.stopReason];
+  const row = Array.isArray(stop) ? stop[m === statusMessages.uk ? 1 : 0] : priorStop ? (m === statusMessages.uk
+    ? 'Спроби виправлення вичерпано. Зауваження рев’юера не збережено. Потрібне незалежне рев’ю коду.'
+    : 'Repair allowance exhausted. No review feedback was retained. Independent code review required.')
+    : rejected ? (m === statusMessages.uk
+    ? 'Рев’юер запросив зміни. Спроби виправлення вичерпано. Зауваження в полі previous файла '
+    : 'Reviewer requested changes. Repair allowance exhausted. Inspect previous in ')
+    + '.agents/factory/agents/' + name + '.json'
+    : incomplete ? (m === statusMessages.uk ? 'Виправлення вичерпано. Відкриті пункти ' : 'Repair allowance exhausted. Open tasks ')
+    + agents.incomplete.join(', ') : continuation ? rerun(c) : reviewedStart ? rerun(c) + m.manual + by : table[key][1](c, { reason, role, manual: by, recoverable });
+  const reviewingPlan = automatic && role === 'Reviewer' && agents?.byRole?.Implementer?.attempts === 0;
+  const phase = reviewingPlan ? 'agents:Spec Reviewer' : useAgents ? 'agents:' + (key === 'uncertain' && role !== 'role' ? role : key) : key;
   const inFlight = key === (useAgents ? 'uncertain' : 'verifying');
   const pidText = Number.isSafeInteger(pid) ? ' (pid ' + pid + ')' : '';
   const stale = c.cmd('resume') + m.stale;
@@ -296,7 +324,10 @@ export function callInfo(cwd, name) {
 }
 
 function recordInfo(cwd, name) {
-  const mark = load(store(cwd, 'running', name));
+  return processInfo(load(store(cwd, 'running', name)));
+}
+
+export function processInfo(mark) {
   if (mark === null) return { state: 'unknown', open: false, pid: null };
   const pid = record(mark) && Number.isSafeInteger(mark.pid) && mark.pid > 0 ? mark.pid : null;
   if (record(mark) && mark.done === true) return { state: 'gone', open: false, pid };
@@ -376,15 +407,28 @@ export function markRunning(cwd, name, command, prefix = INSTALLED_PREFIX) {
   return close;
 }
 
+export function effectivePhase(cwd, name, workflow, agents) {
+  // Status is read-only. Withdraw stale readiness here even before a resume
+  // reconciles the persisted workflow with the full verification report.
+  if (workflow?.prompt?.cycle === 1 && workflow.phase === 'human-pr') {
+    try {
+      checkProgress(join(cwd, 'openspec/changes', name), true);
+      if (!currentApproval(cwd, name, agents, workflow.run)) workflow.phase = 'inspect';
+    } catch { workflow.phase = 'inspect'; }
+  }
+}
+
 function snapshot(cwd, name) {
   const workflowFile = store(cwd, 'workflows', name);
   const workflow = linked(cwd, 'workflows') || lstatSync(workflowFile, { throwIfNoEntry: false })?.isSymbolicLink()
     ? 'unreadable' : load(workflowFile);
+  const agents = load(store(cwd, 'agents', name));
+  effectivePhase(cwd, name, workflow, agents);
   const m = catalog(workflow);
   const blocked = obstacle(cwd, name, m !== statusMessages.en);
   const { state, open, pid } = callInfo(cwd, name);
   return {
-    workflow, agents: load(store(cwd, 'agents', name)),
+    workflow, agents,
     // A hold behind an obstacle is not read; the obstacle alone decides the line.
     hold: blocked === null ? readHold(cwd, name) : null, call: state, open, pid, obstacle: blocked,
   };
@@ -392,7 +436,10 @@ function snapshot(cwd, name) {
 
 // Read-only: never creates a directory or a file.
 export function factoryStatus(cwd, name, options = {}) {
-  const data = snapshot(cwd, name);
+  return renderSnapshot(name, snapshot(cwd, name), options);
+}
+
+function renderSnapshot(name, data, options) {
   const status = operatorStatus({ name, ...options, ...data });
   return { ...status, line: renderOperator(name, status, catalog(data.workflow)) };
 }
@@ -490,6 +537,7 @@ function taskBudgetStatus({ workflow, agents }, running, estimate) {
   const pending = outstanding && running;
   const state = !agents ? 'provisional' : pending ? 'pending' : outstanding ? 'unknown' : 'recorded';
   const advisory = advisoryBudget(snapshot);
+  const counts = retryCounts(agents ?? { repairs: 0, automation: workflow.prompt?.automation }, effective);
   const tokens = meter(advisory ? limits.tokens : effective.tokens, state === 'unknown' ? null : agents ? agents.usage.tokens : 0);
   const timeMs = meter(limits.timeMs, state === 'unknown' ? null : agents ? agents.timeMs : 0);
   return {
@@ -501,7 +549,8 @@ function taskBudgetStatus({ workflow, agents }, running, estimate) {
     }),
     ...(effective.initialCostMicros && { usd: spending(effective, state === 'unknown' ? null : agents.usage.costMicros, estimate) }),
     tokens, timeMs,
-    repairs: meter(effective.repairs, agents ? agents.repairs : 0),
+    repairs: meter(counts.maxRepairs, counts.repairs),
+    ...(counts.maxCompletions && { completions: meter(counts.maxCompletions, counts.completions) }),
     verify: meter(limits.verify, workflow.attempts),
   };
 }
@@ -514,8 +563,13 @@ export function statusReport(cwd, name, options = {}) {
   } catch {
     found = { workflow: 'unreadable', agents: null, hold: null };
   }
+  const command = found.call === 'alive' ? load(store(cwd, 'running', name))?.command : null;
+  return reportFromSnapshot(name, found, command, options);
+}
+
+export function reportFromSnapshot(name, found, command, options) {
   const { workflow, agents, hold } = found;
-  const running = found.call === 'alive' && load(store(cwd, 'running', name))?.command === 'run';
+  const running = found.call === 'alive' && command === 'run';
   const report = {
     name, workflow: record(workflow) ? pick(workflow, {
       tier: tier => ['Quick', 'Standard', 'Strict'].includes(tier),
@@ -523,10 +577,10 @@ export function statusReport(cwd, name, options = {}) {
       attempts: count, budget: count,
     }) : workflow,
     agents: agentStatus(agents),
-    hold, operator: operatorFor(cwd, name, options),
+    hold, operator: renderSnapshot(name, found, options),
   };
-  const language = storedLanguage(cwd, name);
-  if (language && record(report.workflow)) report.workflow.language = language;
+  const language = workflow?.triage?.language;
+  if (typeof language === 'string' && Object.hasOwn(statusMessages, language) && record(report.workflow)) report.workflow.language = language;
   if (workflow?.quickCall) report.quickCall = quickStatus(workflow, running);
   const design = workflow?.design;
   if (['figma', 'image', 'project'].includes(design?.source) && validName(name)
@@ -541,7 +595,10 @@ export function statusReport(cwd, name, options = {}) {
     try {
       report.taskBudget = taskBudgetStatus(found, running, estimate);
       if (agents?.analysis) report.agents.analysis = analysisReport(agents);
-      if (agents) report.agents.limits = agents.taskBudget.effectiveLimits;
+      if (agents) {
+        report.agents.limits = { ...agents.taskBudget.effectiveLimits, repairs: report.taskBudget.repairs.cap };
+        report.agents.repairs = report.taskBudget.repairs.used;
+      }
     } catch {
       report.workflow = report.agents = null;
       report.taskBudget = { state: 'unavailable' };

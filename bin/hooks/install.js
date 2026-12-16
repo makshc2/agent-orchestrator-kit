@@ -488,6 +488,7 @@ const POLICY_OPTION_KEYS = {
 };
 
 const TIMEOUT_RANGE = { min: 1, max: 300000 };
+const VERIFICATION_TIMEOUT_RANGE = { min: 1, max: 360000 };
 const DEBOUNCE_RANGE = { min: 0, max: 5000 };
 const DEDUP_RANGE = { min: 1, max: 300000 };
 const SYNC_TARGETS = new Set(['all', 'cursor', 'claude', 'amp', 'codex']);
@@ -553,8 +554,8 @@ export function validatePolicyOptions(id, options) {
     if (!allowed.has(key)) return { ok: false, message: `policy ${id} option ${key} is not supported` };
   }
   if (id === 'verification') {
-    if (options.timeoutMs !== undefined && !integerIn(options.timeoutMs, TIMEOUT_RANGE)) {
-      return { ok: false, message: 'verification timeoutMs must be an integer from 1 to 300000' };
+    if (options.timeoutMs !== undefined && !integerIn(options.timeoutMs, VERIFICATION_TIMEOUT_RANGE)) {
+      return { ok: false, message: 'verification timeoutMs must be an integer from 1 to 360000' };
     }
     for (const key of ['ignoredInputs', 'generatedOutputs']) {
       if (options[key] !== undefined && !isStringArray(options[key], true)) {

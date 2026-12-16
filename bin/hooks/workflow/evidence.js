@@ -88,7 +88,7 @@ function runProcess(command, cwd, timeoutMs, proof, env) {
     };
     child.stdout.on('data', push);
     child.stderr.on('data', push);
-    if (proof) child.stdout.on('data', proof.push);
+    if (proof) child.stdout.on('data', proof.start(command));
     child.once('spawn', () => { spawned = true; });
     const killGroup = (signal) => {
       try {

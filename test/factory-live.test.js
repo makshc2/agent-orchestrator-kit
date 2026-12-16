@@ -521,3 +521,26 @@ test('task language changes live prose and leaves event and budget data unchange
     assert.doesNotMatch(text(pl), /no live proof|awaiting data|budget tokens/);
   }
 });
+
+test('localized retries and projection changes stay outside the journal', t => {
+  const cwd = project(t);
+  const writer = live.openJournal(cwd, 'demo', 'run-1');
+  const lines = [];
+  writer.observe(line => lines.push(line), 'uk');
+  writer.start({ repairs: 2 }, 'codex');
+  const forecast = { spentMicros: 220, baseMicros: 5000000, retryMicros: 6000000, baseRisk: false, retryRisk: true, source: 'history' };
+  writer.projection(forecast);
+  writer.projection(forecast);
+  writer.callOpen('Implementer', 'uncertain', 'codex', { attempt: 2 });
+  writer.callUnknown();
+  writer.finish('uncertain');
+  assert.equal(lines.length, 4);
+  assert.match(lines[0], /0\.000220.*5\.000000.*6\.000000 \(вище стелі\)/);
+  assert.match(lines[1], /Реалізація.*повтор.*спроба 2.*виконується/);
+  assert.match(lines[2], /результат не записано/);
+  assert.match(lines[3], /Не вдалося/);
+  const { journal } = live.readLive(cwd, 'demo');
+  assert.deepEqual(keys(journal), TOP_KEYS);
+  assert.deepEqual(keys(journal.calls[0]), CALL_KEYS);
+  assert.doesNotMatch(JSON.stringify(journal), /повтор|6000000/);
+});

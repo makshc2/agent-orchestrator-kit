@@ -64,6 +64,18 @@ During a proven call, `pending` identifies the balance before that call. Time co
 
 **One call can exceed the remaining budget.** Factory checks between calls. Factory can [price a built-in Codex call from its token counts](factory-provider-routing.md#codex-token-estimates) when a USD cap is set. Other missing usage or cost stays `null`. An unknown capped amount, overspend or insufficient allowance stops further launches. Exact consumption can finish the current role. At `budget`, inspect status, completed work and provider records before deciding whether to continue manually. At `uncertain`, reconcile the reserved call first. Never delete the checkpoint to retry. Neither repeating run nor resuming replenishes the allocation. Exhausted verification attempts require a new change and intake.
 
+## Codex projections
+
+Check `preview.codexProjection` before approval and `codexProjection` on the final prompt result. Amounts are estimated USD millionths. In mixed routes they cover only Codex. This synthetic example shows a $5 ceiling, ten possible code repairs and two completion attempts.
+
+```json
+{"spentMicros":0,"baseMicros":800000,"retryMicros":6000000,"baseRisk":false,"retryRisk":true}
+```
+
+`baseMicros` includes recorded spending plus the calls still needed on a successful path. `retryMicros` also includes the remaining rounds of planning, repair, completion and review. They overlap. Do not add them. A risk flag means the corresponding amount strictly exceeds the ceiling. Unknown values are `null`. The original quote, confirmation and admission limits stay in force.
+
+With at least three compatible observations per phase, model and effort, Factory averages fresh input, cached input and output separately and applies the selected rates. Without enough history it uses a full call with no cache discount for retries. During a run the projection uses the higher of the estimate and the most recent matching call cost. For example, a synthetic 14-call run can reach $2.85 even with a much lower starting allocation. These estimates do not measure subscription billing.
+
 ## Increase a hard token limit
 
 If a task with `taskBudget` stops at a hard token limit and has a recorded result to continue from, specify a new **total** token cap. Keep the original provider map or adapter and limits file.

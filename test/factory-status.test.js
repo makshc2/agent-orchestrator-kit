@@ -15,6 +15,7 @@ import { workflow } from '../scripts/factory-workflow.mjs';
 import { phaseCharge, phasePlanFor, phaseRow } from '../scripts/factory-phase-models.mjs';
 // A namespace import keeps the earlier tests runnable before the role script gains its new export.
 import * as roles from '../scripts/factory-agents.mjs';
+import { statusReply } from './fixtures/factory-auth.js';
 
 const runAgents = (...args) => roles.runAgents(...args);
 const blockedRun = (...args) => roles.blockedRun(...args);
@@ -22,6 +23,15 @@ const blockedRun = (...args) => roles.blockedRun(...args);
 const root = fileURLToPath(new URL('../', import.meta.url));
 const K = 'npx agent-orchestrator-kit ';
 const P = INSTALLED_PREFIX;
+test('older automatic stops after the last repair do not suggest an unapproved verify', () => {
+  const workflow = { phase: 'apply', tier: 'Standard', triage: { language: 'uk' },
+    prompt: { cycle: 1, limits: { repairs: 1, costMicros: 10000000 } } };
+  const agents = { phase: 'budget', previous: 'Budget stop', repairs: 1, usage: { costMicros: 1272026 },
+    taskBudget: { calls: [{ role: 'Reviewer' }] } };
+  const status = operatorStatus({ name: 'demo', workflow, agents, call: 'gone' });
+  assert.match(status.operatorAction, /вичерпано.*не збережено.*рев’ю коду/);
+  assert.doesNotMatch(status.operatorAction, /factory verify/);
+});
 // Proof of a live process needs /proc; elsewhere a live pid is reported as unknown, never as running.
 const proof = existsSync('/proc/self/stat');
 const REPORT = K + 'factory report demo';
@@ -604,7 +614,7 @@ function agents(t, behavior = '') {
   f.intake();
   f.put('limits.json', { repairs: 1 });
   const adapter = join(f.cwd, 'adapter.mjs');
-  f.put('adapter.mjs', `
+  f.put('adapter.mjs', `${statusReply.adapter}
     import fs from 'node:fs';
     const req = JSON.parse(fs.readFileSync(0, 'utf8'));
     fs.appendFileSync('calls', JSON.stringify(req) + '\\n');
@@ -819,7 +829,7 @@ test('status, watch, pause, stop and run work from the command line and always e
   assert.equal(broken.status, 1);
   assert.match(broken.stderr, /^Invalid Factory JSON\nFactory third: STOPPED \(nothing is running\) \| phase: none [^\n]*\n$/);
   assert.doesNotMatch(broken.stdout + broken.stderr, /PRIVATE/);
-  put('adapter.mjs', "console.log(JSON.stringify({ agent: 'planner', summary: 'PRIVATE plan', tokens: 1, costMicros: 1 }))");
+  put('adapter.mjs', statusReply.adapter + "console.log(JSON.stringify({ agent: 'planner', summary: 'PRIVATE plan', tokens: 1, costMicros: 1 }))");
   put('limits.json', { repairs: 1 });
   cli('pause', 'other');
   const held = cli('run', 'other', '--adapter', 'adapter.mjs', '--limits', 'limits.json');
@@ -1157,4 +1167,73 @@ test('operator guidance and holds follow the saved language and preserve command
     }
     clearHold(cwd, 'demo');
   }
+});
+
+test('implicit-status: JSON selects a single effective workflow without writes', t => {
+  const { cwd, put } = project(t);
+  const file = name => '.agents/factory/workflows/' + name + '.json';
+  function query(args, code = 0) {
+    const result = kit(cwd, 'status', '--json', ...args);
+    assert.equal(result.status, code, result.stderr);
+    assert.equal(result.stderr, '');
+    return JSON.parse(result.stdout);
+  }
+  assert.deepEqual(query([], 1), { error: 'no-active-task' });
+  assert.deepEqual(readdirSync(cwd), []);
+  put(file('old'), w('exhausted'));
+  put(file('done'), w('human-pr'));
+  put(file('retired'), w('proposal'));
+  put('openspec/changes/archive/2026-04-01-retired/tasks.md', '');
+  for (const args of [[], ['--live']]) {
+    assert.deepEqual(query(args, 1), { error: 'no-active-task' });
+    assert.match(query(['old', ...args]).operator.operatorAction, /factory report old/);
+  }
+  put(file('demo'), { ...w('quick', 'Quick'), triage: { language: 'uk' } });
+  put('.agents/factory/holds/demo.json', { kind: 'pause' });
+  for (const args of [[], ['--live']]) assert.deepEqual(query(args), query(['demo', ...args]));
+  assert.equal(kit(cwd, 'status').status, 1);
+  put(file('alpha'), w('inspect'));
+  assert.deepEqual(query([], 1), { error: 'multiple-active-tasks', names: ['alpha', 'demo'] });
+  for (const invalid of ['{', {}, ' '.repeat(1048577)]) {
+    put(file('bad'), invalid);
+    assert.deepEqual(query([], 1), { error: 'state-unavailable' });
+  }
+  rmSync(join(cwd, file('bad')));
+  symlinkSync('demo.json', join(cwd, file('bad')));
+  assert.deepEqual(query([], 1), { error: 'state-unavailable' });
+  rmSync(join(cwd, file('bad')));
+  put('.agents/factory/events/demo.json', 'not JSON');
+  assert.deepEqual(query(['--live'], 1), { error: 'state-unavailable' });
+  assert.equal(query(['demo']).name, 'demo');
+});
+
+test('implicit-status discards a result on concurrent changes to process, journal or inventory', async t => {
+  const { implicitStatus } = await import('../scripts/factory-discovery.mjs');
+  for (const path of ['running/demo', 'events/demo', 'workflows/other', 'holds/demo']) {
+    const { cwd, put } = project(t);
+    put('.agents/factory/workflows/demo.json', w('apply'));
+    let rendered = false;
+    const result = implicitStatus(cwd, () => {
+      rendered = true;
+      put('.agents/factory/' + path + '.json', path.startsWith('holds') ? { kind: 'stop' }
+        : path.startsWith('running') ? { pid: process.pid, host: hostname(), command: 'run', id: 'new' }
+        : path.startsWith('events') ? { version: 1, runId: 'new', limits: null, calls: [], check: null, final: null }
+        : w('proposal'));
+      return { data: {} };
+    });
+    assert.ok(rendered);
+    assert.deepEqual(result, { error: 'state-unavailable' }, path);
+  }
+});
+
+test('implicit-status includes withdrawn readiness and rejects linked state directories', async t => {
+  const { implicitStatus } = await import('../scripts/factory-discovery.mjs');
+  const { cwd, put } = project(t);
+  const prompt = { cycle: 1, limits: { repairs: 1 }, binaryDigest: 'a'.repeat(64) };
+  put('.agents/factory/workflows/demo.json', { ...w('human-pr'), prompt: { ...prompt, cycle: '1' } });
+  assert.deepEqual(implicitStatus(cwd), { error: 'state-unavailable' });
+  put('.agents/factory/workflows/demo.json', { ...w('human-pr'), prompt });
+  assert.equal(implicitStatus(cwd).workflow.phase, 'inspect');
+  symlinkSync('workflows', join(cwd, '.agents/factory/holds'), 'dir');
+  assert.deepEqual(implicitStatus(cwd), { error: 'state-unavailable' });
 });

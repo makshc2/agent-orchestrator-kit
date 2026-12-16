@@ -1,3 +1,5 @@
+import { codexProjection, projectionText } from './factory-projection.mjs';
+import { retryPolicy } from './factory-retries.mjs';
 import { detectLanguage, validateLanguage } from './factory-language.mjs';
 import { promptText } from './factory-messages.mjs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -10,6 +12,7 @@ import { phasePlanFor, PhaseUnavailable, readCatalog } from './factory-phase-mod
 import { readCodexModel } from '../bin/session-client.js';
 import { inferredRisks, triage, tiers } from './factory-triage.mjs';
 import { cleanDesignInput, designFor, designReason, designTaskText } from './factory-design.mjs';
+import { providerAvailability } from './factory-auth.mjs';
 import { installedProviders, supportsAnalysis } from './factory-providers.mjs';
 import { AGENT_ROLES, validName } from './factory-status.mjs';
 import { createBudget } from './factory-task-budget.mjs';
@@ -73,13 +76,13 @@ export function forecast(executors, tokens, repairs, files, phasePlan, enhanced 
       if (!Number.isSafeInteger(micros)) return null;
       amount = Math.ceil(micros / 10000);
     } else {
-      // Other providers still quote a single rounded role line per planning call.
-      const extraPercent = ['Implementer', 'Reviewer'].includes(role) ? 25 * repairs : 0;
+      // Both initial reviews use the full share. Corrections and repeat reviews use one quarter.
+      const extraPercent = role === 'Reviewer' ? 150 + 25 * repairs
+        : role === 'Implementer' ? 25 * repairs : role === 'Architect' ? 50 + (enhanced ? 300 : 0) : 0;
       const volume = Math.ceil(tokens * shares[role] * (100 + extraPercent) / 10000);
       const outputTokens = Math.ceil(volume * 15 / 100);
       const usage = { tokens: volume, inputTokens: volume - outputTokens, outputTokens };
       amount = Math.ceil(Math.round(cost[provider](usage) * 1e6) / 10000);
-      if (enhanced && role === 'Architect') amount *= 4;
     }
     cents += amount;
     if (!(amount > 0) || !Number.isSafeInteger(cents * 10000)) return null;
@@ -210,13 +213,18 @@ export function planPrompt(input, cwd) {
   if (!allowed.includes(tier)) throw Error(t.minimum + ' ' + allowed[0] + '.');
   const quick = tier === 'Quick';
   const available = installedProviders();
-  const detected = available.codex && readCodexModel();
-  const choices = detected?.source === 'session'
-    ? ['codex', ...Object.keys(available).filter(provider => provider !== 'codex')]
-    : Object.keys(available);
-  if (!choices.length) return { phase: 'unavailable', request, message: t.unavailable + ' · PATH (claude, codex, cursor-agent)' };
+  const roles = quick ? ['Quick'] : AGENT_ROLES;
+  const { order, checks, choices, refusal, unavailable } = providerAvailability(cwd, language, roles, answers, available);
+  if (refusal) return { ...refusal, request, providerStatus: checks };
+  if (unavailable !== undefined || !choices.length) {
+    return { phase: 'unavailable', request, providerStatus: checks,
+      message: t.unavailable + ' · ' + (Object.hasOwn(checks, unavailable) ? unavailable + ' · ' + checks[unavailable] : 'factory providers') };
+  }
+  if (!order && choices.includes('codex') && readCodexModel()?.source === 'session') {
+    choices.unshift(choices.splice(choices.indexOf('codex'), 1)[0]);
+  }
   const executors = {};
-  for (const role of quick ? ['Quick'] : AGENT_ROLES) {
+  for (const role of roles) {
     if (guided && choices.length > 1 && answers[role] === undefined) {
       return ask(role, t.role + ' ' + role + '?', choices, choices[0]);
     }
@@ -236,6 +244,7 @@ export function planPrompt(input, cwd) {
   const cap = answers.ceilingUsd === undefined ? defaultCap : promptAmount(answers.ceilingUsd, t);
   const ticket = { ...scope, language, tier, budget: verify, ...(design && { design }) };
   let tokens = 25000 * scope.files;
+  const history = [];
   let samples = 0;
   let taskLimits;
   if (!quick) {
@@ -246,7 +255,7 @@ export function planPrompt(input, cwd) {
       profile: { executors, Standard: base(80000, 300000), Strict: base(180000, 600000) },
       global: { tokens: 250000000, timeMs: 3600000, repairs, verify }, mode: 'advisory',
     };
-    const { calculation } = createBudget(cwd, name, tier, ticket.taskBudget, verify);
+    const { calculation } = createBudget(cwd, name, tier, ticket.taskBudget, verify, history);
     taskLimits = calculation.limits;
     tokens = calculation.limits.tokens;
     samples = calculation.history.accepted;
@@ -256,7 +265,7 @@ export function planPrompt(input, cwd) {
     && words.every(word => ['це', 'будь', 'ласка', 'зроби', 'виправ', 'do', 'it', 'this', 'fix', 'help', 'please'].includes(word));
   const catalog = usesCodex && readCatalog();
   const select = enhanced => usesCodex ? phasePlanFor({
-    tier, assessment, executors, repairs, enhanced, tokens: unclear ? null : tokens,
+    tier, assessment, executors, repairs, cycle: quick ? undefined : 1, enhanced, tokens: unclear ? null : tokens,
   }, catalog) : undefined;
   let ordinary;
   let enhancedPlan;
@@ -279,10 +288,11 @@ export function planPrompt(input, cwd) {
       if (!(error instanceof PhaseUnavailable)) throw error;
     }
   }
+  const automation = quick ? undefined : retryPolicy(cwd, answers.repairs, name);
   const binaries = Object.values(executors).map(provider => available[provider]);
   const settings = {
     mode: answers.mode, description: request.description, files: scope.files, risk: answers.risk ?? (scope.highRisk ? 'high' : 'normal'),
-    tier, executors, repairs, verify, ceilingUsd: cap / 1e6,
+    tier, executors, repairs, verify, automation, cycle: quick ? 0 : 1, ceilingUsd: cap / 1e6,
   };
   const analysis = quoteAnalysis({ cwd, name, ticket, assessment, settings, baseline, combined,
     binaries, verifier, limits: taskLimits, ordinary, enhancedPlan });
@@ -306,19 +316,19 @@ export function planPrompt(input, cwd) {
     ...scopeReasons(scope, assessment, t),
     ...(!scope.knownCheck ? [t.noQuick] : []),
     ...(tier !== allowed[0] ? [t.raised] : []),
-    ...(choices[0] === 'claude' && Object.values(executors).includes('claude')
+    ...(!order && choices[0] === 'claude' && Object.values(executors).includes('claude')
       ? [t.preferClaude] : []),
     ...(analysis?.reason ? [analysis.reason] : []),
     ...(analysis?.offer ? [enhanced ? t.enhanced : t.base + ' · 1 × Architect'] : []),
-    quick ? '1 × Quick' : t.steps,
+    quick ? '1 × Quick' : t.steps + ' ' + t.automaticCycle,
     ...(samples ? [t.history + ' (' + samples + ').'] : []),
   ];
   const over = estimate ? Math.max(0, forecastMicros - cap) : null;
   const preview = {
     ...(design && { design }),
     ...(phasePlan && { phasePlan }),
-    tier, executors, reasons, repairs, verify, initialUsd: initial / 1e6, ceilingUsd: cap / 1e6,
-    forecast: estimate, overUsd: over === null ? null : over / 1e6, available: choices,
+    ...(!quick && { cycle: 1, automation }), tier, executors, reasons, repairs, verify, initialUsd: initial / 1e6, ceilingUsd: cap / 1e6,
+    forecast: estimate, overUsd: over === null ? null : over / 1e6, available: choices, providerStatus: checks,
   };
   const message = [
     t.language,
@@ -326,6 +336,12 @@ export function planPrompt(input, cwd) {
     tier + ' · ' + Object.entries(executors).map(([role, provider]) => role + ' → ' + provider).join(', '),
     ...reasons,
     t.limits + ' · ' + repairs + ' / ' + verify,
+    ...(automation ? [
+      (language === 'uk' ? 'У межах стелі з перевіркою прогресу. Максимум виправлень / завершень роботи'
+        : 'Within the ceiling while making progress. Maximum repairs / completions')
+        + ' · ' + automation.maxRepairs + ' / ' + automation.completions,
+      ...automation.checks.map(argv => 'Factory · ' + argv.join(' ')),
+    ] : []),
     t.initial + ' ' + dollars(initial) + ', ' + t.ceiling + ' ' + dollars(cap) + '.',
     estimate ? t.estimate + ' ' + dollars(forecastMicros) + '. ' +
       Object.entries(estimate.breakdown).map(([role, usd]) => role + ' ' + dollars(usdMicros(usd))).join(', ') + '.'
@@ -337,7 +353,10 @@ export function planPrompt(input, cwd) {
     t.warning,
   ].join('\n');
   const confirmation = digest(['factory-prompt-confirm-v1', cwd, name, ticket, preview, limits, verifier.baseDigest, binaries, request.analysisDecision]);
-  return { phase: over ? 'over-budget' : 'preview', request, preview, message, ticket, limits, confirmation };
+  const projection = codexProjection(phasePlan, limits, { history, automation });
+  if (projection) preview.codexProjection = projection;
+  return { phase: over ? 'over-budget' : 'preview', request, preview,
+    message: projection ? message + '\n' + projectionText(projection, language) : message, ticket, limits, confirmation, binaryDigest: digest(binaries) };
 }
 
 function tokenSummary(tokens, t) {
@@ -353,8 +372,8 @@ function codexDescription(plan, tokens, t) {
     'Codex — ' + (plan.source === 'catalog' ? t.catalog : t.bundled) + '. ' + t.rates + '. ' + t.perCall + '.',
     ...plan.rows.map(row => {
       const { phase, model, effort, reason, fallback, usdPerMillion: rates, inputTokens, outputTokens, occurrences } = row;
-      const allowance = ['correction', 'fix', 're-review'].includes(phase);
-      const label = t[reasons[reason]] ?? (reason === 'Рівень Strict' ? 'Strict' : 'Standard');
+      const allowance = ['correction', 'fix', 're-review', 'spec-re-review'].includes(phase);
+      const label = reason === 'Незалежна перевірка плану' ? 'Spec Reviewer' : t[reasons[reason]] ?? (reason === 'Рівень Strict' ? 'Strict' : 'Standard');
       return phase + (allowance ? ' (' + t.reserve + ' ' + occurrences + ')' : '') + ' → ' + model + ' · ' + effort
         + ' — ' + label + (fallback ? ', ' + t.fallback : '') + '. ' + t.input + ' $' + rates.input
         + ', ' + t.cache + ' $' + rates.cacheRead + ', ' + t.output + ' $' + rates.output + '.'

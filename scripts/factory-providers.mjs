@@ -1,13 +1,15 @@
-import { spawnSync } from 'node:child_process';
+import { spawnProvider } from './factory-timeout.mjs';
 import { createHash } from 'node:crypto';
-import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
-import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { readFileSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ratesForModel as cursorRates } from '../bin/cursor-cost-estimate.js';
 import { ratesForModel as claudeRates } from '../bin/claude-cost-estimate.js';
 import { closed } from '../bin/project-knowledge.js';
-import { buildAnalysisPrompt, buildPrompt, CODEX_RESPONSE_EXIT, executeCodexAnalysis } from './factory-codex-adapter.mjs';
+import { buildAnalysisPrompt, buildPrompt, reviewAnswer, CODEX_RESPONSE_EXIT, executeCodexAnalysis } from './factory-codex-adapter.mjs';
 import { adapterEnvironment, messagesForAgent } from './factory-agent-messages.mjs';
+import { providerExecutable } from './factory-auth.mjs';
+export { installedProviders } from './factory-auth.mjs';
 import { supportedPair } from './factory-phase-models.mjs';
 
 const codex = fileURLToPath(new URL('./factory-codex-adapter.mjs', import.meta.url));
@@ -54,31 +56,11 @@ export function loadProviders(absoluteMap) {
   }
 }
 
-const commands = { claude: 'claude', codex: 'codex', cursor: 'cursor-agent' };
-
-export function installedProviders() {
-  const found = {};
-  for (const [key, command] of Object.entries(commands)) {
-    for (const dir of (process.env.PATH ?? '').split(delimiter)) {
-      if (!isAbsolute(dir)) continue;
-      try {
-        const path = join(dir, command);
-        accessSync(path, constants.X_OK);
-        const stat = statSync(path);
-        if (!stat.isFile()) continue;
-        found[key] = [realpathSync(path), stat.dev, stat.ino, stat.size, stat.ctimeMs];
-        break;
-      } catch { /* No executable here. Never run a provider to preview a plan. */ }
-    }
-  }
-  return found;
-}
-
 export function supportsAnalysis(route) {
   return ['codex', 'claude', 'cursor'].includes(route?.provider) && closed(route, ['provider']);
 }
 
-function invocation(route, request, cwd, analysis) {
+function invocation(route, request, cwd, analysis, env) {
   const { provider } = route;
   if (provider === 'grok') {
     const { language, ...payload } = request;
@@ -100,9 +82,10 @@ function invocation(route, request, cwd, analysis) {
     if (provider === 'grok-cursor') args.push('--model', route.model);
   }
   const m = messagesForAgent(request.language);
-  const format = review ? m.verdict : m.json;
+  // Cursor concatenates progress messages and the final answer in result.
+  const format = (provider === 'claude' ? '' : m.silentTools + ' ') + (review ? m.verdict : m.json);
   const input = format + '\n' + (analysis ? buildAnalysisPrompt(request, cwd) : buildPrompt(request, cwd));
-  return { command: provider === 'claude' ? 'claude' : 'cursor-agent', args, input };
+  return { command: providerExecutable(provider, env), args, input };
 }
 
 // Decimal USD and per-million-token rates both need a single final ceiling.
@@ -217,7 +200,7 @@ function cliReply(result, review, provider, analysis) {
   const evidence = accounting(result, provider);
   evidence.fingerprint = createHash('sha256').update(agent.trim()).digest('hex');
   try {
-    const reply = JSON.parse(result.result);
+    const reply = review ? reviewAnswer(result.result) : JSON.parse(result.result);
     check(closed(reply, ['summary']) || (review && closed(reply, ['summary', 'verdict'])));
     check(text(reply.summary, 4096));
     return { ...reply, agent, ...evidence };
@@ -247,19 +230,52 @@ function validSplit({ tokens, inputTokens, outputTokens, cacheReadTokens = 0 }) 
     && inputTokens + outputTokens === tokens && cacheReadTokens <= inputTokens;
 }
 
-function dispatch(route, request, { cwd = process.cwd(), timeout = 300000, env = process.env, reviewEvidence }, analysis) {
+// Provider output can include prompts, credentials and paths. Only return
+// fixed categories and the OS exit status, never a matched substring.
+function failureDiagnostic(child) {
+  const exitCode = child?.status ?? null;
+  const code = child?.error?.code;
+  if (['ENOENT', 'EACCES', 'ETIMEDOUT', 'ENOBUFS'].includes(code)) return { reason: code, exitCode };
+  if (child?.signal) return { reason: 'SIGNAL', exitCode };
+  let reply;
+  try { reply = JSON.parse(child?.stdout); } catch { /* CLI may only emit stderr */ }
+  if (exitCode === 0 && reply?.is_error === false && typeof reply.result === 'string'
+      && !reply.permission_denials?.length && /^[^{]+\{\s*"summary"\s*:/.test(reply.result.trimStart())) {
+    return { reason: 'TEXT_BEFORE_JSON', exitCode };
+  }
+  const failed = reply?.is_error === true || exitCode !== 0;
+  const messages = [child?.stderr, failed && reply?.result, reply?.error?.message, reply?.error,
+    ...(Array.isArray(reply?.errors) ? reply.errors.slice(0, 4) : [])];
+  const text = messages.filter(value => typeof value === 'string').map(value => value.slice(0, 4096)).join('\n');
+  const categories = [
+    [/workspace trust required|workspace is not trusted/i, 'WORKSPACE_TRUST'],
+    [/unknown option|unrecognized (?:option|argument)|invalid (?:option|argument)/i, 'CLI_ARGUMENTS'],
+    [/not logged in|authentication (?:failed|required)|invalid api key|unauthorized|please (?:log|sign) in|\b401\b/i, 'AUTH'],
+    [/insufficient (?:credits|quota)|credit balance|billing|payment required/i, 'BILLING'],
+    [/rate.limit|usage limit|hit your limit|\b429\b/i, 'RATE_LIMIT'],
+    [/model (?:not found|is not available)|access to (?:this|the) model/i, 'MODEL_ACCESS'],
+    [/forbidden|permission denied|access denied|\b403\b/i, 'ACCESS_DENIED'],
+    [/connection (?:error|failed|refused)|ECONN|ENOTFOUND|EAI_AGAIN|fetch failed|certificate|timed? ?out/i, 'NETWORK'],
+  ];
+  const match = categories.find(([pattern]) => pattern.test(text));
+  const reason = reply?.permission_denials?.length ? 'PERMISSION_DENIED'
+    : match?.[1] ?? (reply?.is_error === true ? 'PROVIDER_ERROR' : exitCode === 0 ? 'INVALID_RESPONSE' : 'PROCESS_FAILED');
+  return { reason, exitCode };
+}
+
+function dispatch(route, request, { cwd = process.cwd(), timeout, env = process.env, reviewEvidence }, analysis) {
   let child;
   let invalidResponse;
   try {
-    const { command, args, input } = invocation(route, request, cwd, analysis);
+    const { command, args, input } = invocation(route, request, cwd, analysis, env);
     if (route.provider === 'grok') env = adapterEnvironment(env, request.language);
-    child = spawnSync(command, args, {
-      cwd, env, input, encoding: 'utf8', timeout, killSignal: 'SIGKILL', shell: false, maxBuffer: 4 * 1024 * 1024,
-    });
+    child = spawnProvider(command, args, {
+      cwd, env, input, encoding: 'utf8', timeout, maxBuffer: 4 * 1024 * 1024,
+    }, route.provider === 'codex');
     invalidResponse = route.provider === 'codex' && child.status === CODEX_RESPONSE_EXIT;
     if (child.error || (child.status !== 0 && !invalidResponse)) throw Error('Process failed');
-  } catch {
-    throw Object.assign(Error('Provider launch failed'), { code: 'PROVIDER_LAUNCH' });
+  } catch (error) {
+    throw Object.assign(Error('Provider launch failed'), { code: 'PROVIDER_LAUNCH', diagnostic: failureDiagnostic(child ?? { error }) });
   }
 
   try {
@@ -308,6 +324,6 @@ function dispatch(route, request, { cwd = process.cwd(), timeout = 300000, env =
     if (review && ['APPROVE', 'REQUEST CHANGES'].includes(verdict)) response.verdict = verdict;
     return response;
   } catch {
-    throw Error('Invalid provider response');
+    throw Object.assign(Error('Invalid provider response'), { diagnostic: failureDiagnostic(child) });
   }
 }

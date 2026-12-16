@@ -1,5 +1,6 @@
 import { validateLanguage } from './factory-language.mjs';
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { CLEANUP_MS, providerTimeout, spawnTimed } from './factory-timeout.mjs';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,8 +15,11 @@ const slots = [1, 2, 3];
 function worker(route, request, timeout) {
   return new Promise(resolveWorker => {
     const child = execFile(process.execPath, [coordinator, 'worker'], {
-      encoding: 'utf8', timeout: timeout + 5000, killSignal: 'SIGKILL', maxBuffer: 65536,
+      encoding: 'utf8', timeout: timeout + CLEANUP_MS, killSignal: 'SIGKILL', maxBuffer: 65536,
     }, (error, output) => {
+      if (error?.killed && error.code === null) {
+        return resolveWorker({ diagnostic: { reason: 'ETIMEDOUT', exitCode: null } });
+      }
       try {
         resolveWorker(error ? null : JSON.parse(output));
       } catch {
@@ -41,15 +45,21 @@ function requestsForSlots(route, request) {
   return slots.map((slot, i) => ({ ...request[i], slot }));
 }
 
-export function analyze(route, request, { cwd, timeout }) {
-  const child = spawnSync(process.execPath, [coordinator, 'batch'], {
+export function analyze(route, request, { cwd, timeout, onFailure }) {
+  timeout = providerTimeout(timeout);
+  const child = spawnTimed(process.execPath, [coordinator, 'batch'], {
     cwd, input: JSON.stringify({ route, request, timeout }), encoding: 'utf8',
-    timeout: timeout + 10000, killSignal: 'SIGKILL', maxBuffer: 3 * 65536,
+    timeout: timeout + 2 * CLEANUP_MS, maxBuffer: 3 * 65536,
   });
+  if (child.error?.code === 'ETIMEDOUT') onFailure?.({ reason: 'ETIMEDOUT', exitCode: null });
   if (child.error || child.status !== 0) return slots.map(() => null);
   const replies = JSON.parse(child.stdout);
   if (!Array.isArray(replies) || replies.length !== slots.length) throw Error('Invalid analysis result');
-  return replies;
+  return replies.map((reply, index) => {
+    if (!reply?.diagnostic) return reply;
+    onFailure?.({ slot: index + 1, ...reply.diagnostic });
+    return null;
+  });
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === coordinator) {
@@ -63,7 +73,9 @@ if (process.argv[1] && resolve(process.argv[1]) === coordinator) {
       const results = await Promise.allSettled(requests.map(item => worker(route, item, timeout)));
       process.stdout.write(JSON.stringify(results.map(result => result.status === 'fulfilled' ? result.value : null)));
     } else process.exitCode = 1;
-  } catch {
-    process.exitCode = 1;
+  } catch (error) {
+    if (process.argv[2] === 'worker' && error.diagnostic) {
+      process.stdout.write(JSON.stringify({ diagnostic: error.diagnostic }));
+    } else process.exitCode = 1;
   }
 }

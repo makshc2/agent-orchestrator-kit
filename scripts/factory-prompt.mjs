@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { lstatSync, mkdirSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, rmdirSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { detectLanguage, storedLanguage } from './factory-language.mjs';
@@ -10,10 +10,13 @@ import { captureDesign, checkDesignPath, saveDesign } from './factory-design.mjs
 import { FigmaError } from '../bin/figma.js';
 import { designChanged } from './factory.mjs';
 import { runAgents } from './factory-agents.mjs';
+import { providerTimeout } from './factory-timeout.mjs';
+import { preflight } from './factory-auth.mjs';
 import { dispatchProvider } from './factory-providers.mjs';
 import { recordQuickCall, workflow } from './factory-workflow.mjs';
 import { INSTALLED_PREFIX, markRunning, readHold, validName } from './factory-status.mjs';
 import { launchReport, quickEstimate, spending } from './factory-usd.mjs';
+import { codexProjection, projectionText } from './factory-projection.mjs';
 import { codexArgs, phaseCharge, phaseRow } from './factory-phase-models.mjs';
 
 const info = path => lstatSync(path, { throwIfNoEntry: false });
@@ -70,7 +73,8 @@ function quickRun(plan, paths, options) {
       call.usd = spending(plan.limits, costMicros, estimate);
       recordQuickCall(paths.workflow, call);
       const { phaseDigest, phaseCalls, ...output } = call;
-      return { ...output, ...(estimate && { codexEstimate: estimate }) };
+      return { ...output, ...(estimate && { codexEstimate: estimate }),
+        ...(row && { codexProjection: codexProjection(phasePlan, plan.limits, { run: call, finished: true, unknown: !reply }) }) };
     }
     const { language } = plan.request;
     if (language !== plan.ticket.language || language !== workflow.triage?.language
@@ -85,9 +89,11 @@ function quickRun(plan, paths, options) {
     };
     let reply;
     try {
-      reply = dispatchProvider({ provider: plan.preview.executors.Quick }, request, { cwd });
-    } catch {
-      return finish('uncertain');
+      reply = dispatchProvider({ provider: plan.preview.executors.Quick }, request, { cwd, timeout: options.timeout });
+    } catch (error) {
+      const output = finish('uncertain');
+      if (error.diagnostic) output.diagnostic = { provider: plan.preview.executors.Quick, role: 'Quick', ...error.diagnostic };
+      return output;
     }
     return finish('quick', reply);
   } finally {
@@ -98,7 +104,7 @@ function quickRun(plan, paths, options) {
 function launch(name, paths, options) {
   const result = runAgents(['run', name, paths.providers, paths.limits], {
     ...options, providers: true, commandPrefix: INSTALLED_PREFIX,
-    start: args => workflow(args, { ...options, commandPrefix: INSTALLED_PREFIX }),
+    start: (args, internal) => workflow(args, { ...options, ...internal, commandPrefix: INSTALLED_PREFIX }),
   });
   if (result.phase === 'review') {
     result.next = '/opsx:review ' + name + ' → ' + INSTALLED_PREFIX + 'prompt --continue ' + name;
@@ -121,7 +127,7 @@ export function promptStep(input, options) {
   const plan = planPrompt(input, cwd);
   if (!plan.preview) return plan;
   const t = promptText(plan.request.language);
-  const { ticket, limits, confirmation, ...publicPlan } = plan;
+  const { ticket, limits, confirmation, binaryDigest, ...publicPlan } = plan;
   if (plan.phase === 'over-budget') return publicPlan;
   if (input.confirm !== confirmation || (input.analysisDecision && !plan.request.analysisDecision)) {
     if (input.confirm !== undefined) publicPlan.message = t.changed + '\n' + plan.message;
@@ -131,10 +137,18 @@ export function promptStep(input, options) {
   if (ticket.design) checkDesignPath(cwd, ticket.language);
   const paths = freshPaths(cwd, name, t);
   if (ticket.design && readHold(cwd, name)) return { name, phase: 'held', message: INSTALLED_PREFIX + 'resume ' + name };
+  providerTimeout(options.timeout);
+  const blocked = checkAccess(plan, cwd);
+  if (blocked) return blocked;
   prepareStore(cwd);
   execFileSync('git', ['check-ignore', '--quiet', '--', paths.ticket], { cwd, stdio: 'ignore' });
   if (ticket.design) return withDesign(plan, options);
   return startApproved(plan, paths, options);
+}
+
+function checkAccess(plan, cwd) {
+  const routes = Object.fromEntries(Object.entries(plan.preview.executors).map(([role, provider]) => [role, { provider }]));
+  return preflight(routes, cwd, plan.request.language);
 }
 
 function freshPaths(cwd, name, t) {
@@ -161,7 +175,7 @@ async function withDesign(plan, options) {
   const refreshed = planPrompt(plan.request, cwd);
   if (refreshed.confirmation !== plan.confirmation) return promptStep(plan.request, options);
   if (readHold(cwd, name)) return { name, phase: 'held', message: INSTALLED_PREFIX + 'resume ' + name };
-  return startApproved(refreshed, freshPaths(cwd, name, t), options, capture);
+  return checkAccess(refreshed, cwd) ?? startApproved(refreshed, freshPaths(cwd, name, t), options, capture);
 }
 
 function startApproved(plan, paths, options, capture) {
@@ -184,12 +198,13 @@ function startApproved(plan, paths, options, capture) {
   const { analysisDecision } = plan.request;
   const enhanced = analysisDecision?.answer === 'yes';
   const { phasePlan } = plan.preview;
-  const prompt = phasePlan || enhanced
-    ? { limits, ...(phasePlan && { phasePlan }), ...(analysisDecision && { analysisDecision }) } : limits;
+  const cycle = plan.preview.cycle;
+  const prompt = phasePlan || enhanced || cycle
+    ? { limits, ...(cycle && { cycle, binaryDigest: plan.binaryDigest, automation: plan.preview.automation }), ...(phasePlan && { phasePlan }), ...(analysisDecision && { analysisDecision }) } : limits;
   const intake = workflow(['intake', name, paths.ticket], { cwd, commandPrefix: INSTALLED_PREFIX, prompt, design });
   if (intake.tier !== ticket.tier || intake.failed) throw Error(t.changed);
   const result = ticket.tier === 'Quick' ? quickRun(plan, paths, options)
-    : launch(name, paths, { ...options, confirmedPlan: phasePlan,
+    : launch(name, paths, { ...options, prechecked: true, confirmedPlan: phasePlan,
       ...(enhanced && { confirmedAnalysis: analysisDecision }) });
   const message = design ? [t.saved + ' ' + design.brief, ...design.warnings, guidance(result, t)].join('\n') : guidance(result, t);
   return { ...result, name, message, ...(design && { design }) };
@@ -233,7 +248,7 @@ async function interactive(description, options) {
     let request = { description: task, language };
     while (true) {
       const step = await promptStep(request, options);
-      if (step.phase === 'unavailable') return step;
+      if (['unavailable', 'auth-blocked'].includes(step.phase)) return step;
       request = step.request;
       if (step.phase === 'question') {
         const choices = step.choices?.map((item, i) => (i + 1) + ') ' + (t[item] ?? item)).join('  ') ?? '';
@@ -308,6 +323,21 @@ export async function promptCommand(description, opts, options) {
   if (description !== undefined && (opts.continue !== undefined || opts.json)) {
     throw Error(promptText(detectLanguage(description, options.cwd)).bad + ' · --json / --continue NAME');
   }
+  if (opts.progress && opts.json) {
+    // The cycle is synchronous. Keep pipe failures local to the optional journal observer.
+    options = { ...options, progress: line => writeSync(2, line + '\n') };
+  }
+  if (opts.reviewBaseline) {
+    if (!opts.continue || opts.adaptive) throw Error('Use --review-baseline with --continue NAME');
+    options = { ...options, reviewBaseline: opts.reviewBaseline };
+  }
+  if (opts.adaptive) {
+    if (!opts.continue || !opts.json) throw Error('Use --adaptive with --continue NAME --json');
+    const extension = JSON.parse(readFileSync(0, 'utf8'));
+    if (!extension || typeof extension.feedback !== 'string' || !extension.feedback.trim()
+        || extension.feedback.length > 4096 || !Number.isFinite(extension.ceilingUsd)) throw Error('Invalid adaptive continuation');
+    options = { ...options, extension };
+  }
   let input;
   if (opts.json && opts.continue === undefined) {
     try { input = JSON.parse(readFileSync(0, 'utf8')); }
@@ -319,11 +349,17 @@ export async function promptCommand(description, opts, options) {
   if (result.cancelled) return console.log(result.cancelled);
   if (opts.json) console.log(JSON.stringify(launchReport(result, options.cwd)));
   else {
-    const t = promptText(result.request?.language ?? storedLanguage(options.cwd, result.name) ?? detectLanguage(description, options.cwd));
+    const language = result.request?.language ?? storedLanguage(options.cwd, result.name) ?? detectLanguage(description, options.cwd);
+    const t = promptText(language);
     if (result.name) console.log(result.name);
     console.log(result.message);
+    if (result.diagnostic) {
+      const { provider, role, reason, exitCode } = result.diagnostic;
+      console.log([provider, role, reason, exitCode].filter(value => value != null).join(' · '));
+    }
     if (result.usd) console.log(t.spent + ' ' + (result.usd.spentUsd === null ? t.unknown : '$' + result.usd.spentUsd)
       + ', ' + t.ceiling + ' $' + result.usd.ceilingUsd + '.');
+    if (result.codexProjection) console.log(projectionText(result.codexProjection, language));
     if (result.usd?.codexEstimatedUsd != null) {
       console.log('Codex · ' + t.estimate + ' $' + result.usd.codexEstimatedUsd + '.');
     }
@@ -332,5 +368,5 @@ export async function promptCommand(description, opts, options) {
       printLearning(result, console.log);
     }
   }
-  if (!['question', 'analysis-decision', 'preview', 'over-budget', 'quick', 'review', 'verify'].includes(result.phase)) process.exitCode = 1;
+  if (!['question', 'analysis-decision', 'preview', 'over-budget', 'quick', 'review', 'verify', 'human-pr'].includes(result.phase)) process.exitCode = 1;
 }

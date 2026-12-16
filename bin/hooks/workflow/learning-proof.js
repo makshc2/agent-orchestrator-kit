@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { fstatSync, lstatSync, writeSync } from 'node:fs';
-import { join, relative, resolve, sep } from 'node:path';
-import { closed, validKnowledgePath } from '../../project-knowledge.js';
+import { fstatSync, writeSync } from 'node:fs';
+import { testPath, browserCommand, browserOutput, diagnosticBlock, validDiagnostic } from './check-diagnostics.js';
+import { closed } from '../../project-knowledge.js';
 
 export const PROOF_MARKER = 'AOK_FACTORY_VERIFY_SESSION';
 const MAX_BYTES = 8192;
@@ -11,23 +11,6 @@ const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value
 const positive = value => Number.isSafeInteger(value) && value > 0;
 // A shell can translate a signaled test into an ordinary exit of 128 + N.
 const testExit = code => positive(code) && code < 128;
-
-function testPath(root, file) {
-  if (typeof file !== 'string' || file.split(/[\\/]/).includes('..')) return null;
-  const absolute = resolve(root, file);
-  const path = relative(root, absolute).split(sep).join('/');
-  if (path.length > 180 || !validKnowledgePath(path)) return null;
-  try {
-    let dir = root;
-    for (const part of path.split('/')) {
-      if (!lstatSync(dir).isDirectory()) return null;
-      dir = join(dir, part);
-    }
-    const stat = lstatSync(absolute);
-    if (stat.isFile() && stat.nlink === 1) return path;
-  } catch { /* Missing or unreadable files cannot support a finding. */ }
-  return null;
-}
 
 // Only the current TAP record needs a title. Keep its hash for later duplicates,
 // including a second occurrence that passed or was skipped.
@@ -47,6 +30,41 @@ export function tapAssertions(root) {
   let awaitingResult = false;
   let diagnostic = null;
 
+  // Nested assertions inform the next local repair only. They never create
+  // learning identities or expand the set of full verification cases.
+  const assertions = [];
+  let nested, preceding;
+  function observe(text) {
+    if (nested) {
+      const { indent } = nested;
+      if (!nested.open) {
+        if (text === indent + '---') { nested.open = true; return; }
+      } else if (text === indent + '...') {
+        collect(nested);
+      } else if (text.startsWith(indent)) {
+        field(nested, text.slice(indent.length));
+        return;
+      }
+      nested = null;
+    }
+    const result = /^( +)not ok [1-9]\d* - (.+)$/.exec(text);
+    if (result && preceding === result[1] + '# Subtest: ' + result[2]) nested = { indent: result[1] + '  ' };
+    preceding = text;
+  }
+
+  function field(record, text) {
+    const match = /^(location|failureType|code):(.*)$/.exec(text);
+    if (!match) return;
+    const key = match[1];
+    record[key] = Object.hasOwn(record, key) ? null : match[2].trim();
+  }
+
+  function collect({ location, failureType, code }) {
+    if (failureType !== "'testCodeFailure'" || code !== "'ERR_ASSERTION'" || assertions.length > 8192) return;
+    const match = /^'(.+):([1-9]\d*):([1-9]\d*)'$/.exec(location);
+    assertions.push({ path: match?.[1], line: Number(match?.[2]) });
+  }
+
   function retain({ title, id, location, failureType, code }) {
     if (failureType !== "'testCodeFailure'" || code !== "'ERR_ASSERTION'") return;
     const match = /^'(.+):([1-9]\d*):([1-9]\d*)'$/.exec(location);
@@ -65,17 +83,15 @@ export function tapAssertions(root) {
       return;
     }
     if (!started) return;
+    if (!diagnostic) observe(text);
     if (diagnostic) {
       if (!diagnostic.open) {
         if (text === '  ---') { diagnostic.open = true; return; }
       } else if (text === '  ...') {
+        collect(diagnostic);
         retain(diagnostic);
       } else if (text.startsWith('  ') && text !== '  ---') {
-        const field = /^  (location|failureType|code):(.*)$/.exec(text);
-        if (field) {
-          const key = field[1];
-          diagnostic[key] = Object.hasOwn(diagnostic, key) ? null : field[2].trim();
-        }
+        field(diagnostic, text.slice(2));
         return;
       } else invalid = true;
       diagnostic = null;
@@ -129,7 +145,28 @@ export function tapAssertions(root) {
     if (invalid || size || !plan || !positive(failed) || failed < failures.length || failed > (tests ?? plan)) return [];
     return failures.filter(({ id }) => titles.get(id)).map(({ value }) => value);
   }
-  return { push, cases };
+  function locations() {
+    return !invalid && !size && plan && positive(failed) && failed >= assertions.length
+      && failed <= (tests ?? plan) && assertions.length <= 8192 ? assertions : [];
+  }
+  return { push, cases, locations };
+}
+
+export function checkOutput(root, command) {
+  const browser = browserCommand(command) ? browserOutput(root) : null;
+  const tap = browser ? null : tapAssertions(root);
+  return {
+    push: (browser ?? tap).push,
+    finish(ran, check = 1) {
+      const cases = testExit(ran.exitCode) && tap ? tap.cases() : [];
+      return { cases, ...diagnosticBlock(root, check, ran, tap?.locations(), browser) };
+    },
+  };
+}
+
+export function proofEnvelope(extended, base) {
+  if (Buffer.byteLength(extended) <= MAX_BYTES) return extended;
+  return Buffer.byteLength(base) <= MAX_BYTES ? base : null;
 }
 
 // The binding session is fresh for every reserved verification. Neither the
@@ -142,20 +179,25 @@ export function takeProofPipe(root, session) {
     const fd = fstatSync(3);
     if (!fd.isFIFO() && !fd.isSocket()) return null;
   } catch { return null; }
-  const tap = tapAssertions(root);
+  let output;
   return {
-    push: tap.push,
+    start(command) {
+      output = checkOutput(root, command);
+      return output.push;
+    },
     send(change, key, record, ran) {
       try {
-        const proof = JSON.stringify({
+        const { cases, ...extra } = output.finish(ran);
+        const base = {
           change, sessionDigest: marker, key, mode: record.scope.mode,
           baseDigest: record.baseDigest, actualDigest: record.actualDigest,
           inputDigest: record.inputDigest, postDigest: record.postDigest, status: record.status,
           spawned: ran.spawned, closed: ran.closed, error: ran.error, exitCode: ran.exitCode,
           signal: ran.signal, timedOut: ran.timedOut, reused: false, unstable: record.unstable,
-          cases: testExit(ran.exitCode) ? tap.cases() : [],
-        });
-        if (Buffer.byteLength(proof) <= MAX_BYTES) writeSync(3, proof);
+          cases,
+        };
+        const proof = proofEnvelope(JSON.stringify({ ...base, ...extra }), JSON.stringify(base));
+        if (proof) writeSync(3, proof);
       } catch { /* Optional evidence never changes verification. */ }
     },
   };
@@ -168,8 +210,12 @@ export function confirmedFailure(root, name, session, verification, report, conf
       || report?.change !== name || !digest(report.inputDigest) || !digest(report.reportFingerprint)
       || !Array.isArray(report.checks)) return null;
   let proof;
-  try { proof = JSON.parse(raw); } catch { return null; }
-  if (!closed(proof, ['change', 'sessionDigest', 'key', 'mode', 'baseDigest', 'actualDigest',
+  try {
+    proof = JSON.parse(typeof raw === 'string' ? raw : new TextDecoder('utf-8', { fatal: true }).decode(raw));
+  } catch { return null; }
+  if (!proof || typeof proof !== 'object') return null;
+  const optional = ['diagnostic', 'browserProof'].filter(key => Object.hasOwn(proof, key));
+  if (!closed(proof, [...optional, 'change', 'sessionDigest', 'key', 'mode', 'baseDigest', 'actualDigest',
     'inputDigest', 'postDigest', 'status', 'spawned', 'closed', 'error', 'exitCode', 'signal',
     'timedOut', 'reused', 'unstable', 'cases'])) return null;
   if (proof.change !== name || proof.sessionDigest !== sha256(session)
@@ -183,8 +229,20 @@ export function confirmedFailure(root, name, session, verification, report, conf
   const [check] = matches;
   if (matches.length !== 1 || check.status !== 'FAIL' || check.outcome !== 'failed'
       || check.scope !== 'full' || check.accepted !== false) return null;
-  if (!Array.isArray(proof.cases) || !proof.cases.length || proof.cases.length > MAX_CASES
+  if (!Array.isArray(proof.cases) || proof.cases.length > MAX_CASES
       || !proof.cases.every(item => closed(item, ['check', 'path', 'line']) && digest(item.check)
         && positive(item.line) && typeof item.path === 'string' && testPath(root, item.path) === item.path)) return null;
-  return { cases: proof.cases, reportFingerprint: report.reportFingerprint };
+  const { diagnostic, browserProof, cases } = proof;
+  const result = { cases, reportFingerprint: report.reportFingerprint };
+  const valid = validDiagnostic(root, diagnostic) && diagnostic.check === 1 && diagnostic.exitCode === proof.exitCode;
+  if (browserCommand(config.baseCommand)) {
+    if (cases.length || !valid || diagnostic.category !== 'browser'
+        || !closed(browserProof, ['kind', 'path', 'line', 'retry', 'unexpected'])
+        || browserProof.kind !== 'playwright-assertion' || !positive(browserProof.unexpected)
+        || !Number.isSafeInteger(browserProof.retry) || browserProof.retry < 0
+        || browserProof.path !== diagnostic.locations[0].path || browserProof.line !== diagnostic.locations[0].line) return null;
+    return { ...result, diagnostic };
+  }
+  if (!cases.length || optional.includes('browserProof') || diagnostic?.category === 'browser') return null;
+  return valid && diagnostic.category === 'assertion' ? { ...result, diagnostic } : result;
 }

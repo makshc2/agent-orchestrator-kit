@@ -15,7 +15,7 @@ You can now start with a message in a configured project.
 
 > Add email search to the user list and cover empty results with a test.
 
-Factory asks whether to set up the task **automatically** or **one question at a time**. It proposes a tier, assigns roles, estimates costs and shows the limits before any provider runs. You can change the plan, cancel or explicitly approve it. The default ceiling is **$10 per task**.
+Factory asks whether to set up the task **automatically** or **one question at a time**. It proposes a tier, assigns roles, estimates costs and shows the limits before any model call. You can change the plan, cancel or explicitly approve it. The default ceiling is **$10 per task**.
 
 The existing `/opsx:*` commands and manual ticket workflow remain available. Questions, follow-ups and work already in progress stay in their current workflow.
 
@@ -73,19 +73,19 @@ Use `auto` to let Factory propose the setup, or `guided` to answer one question 
 | Tier | Typical work | Default plan |
 | --- | --- | --- |
 | Quick | A small, local edit with a known check | One session with the project's checks and review policy |
-| Standard | A feature affecting several files | Architect, Implementer and Reviewer, one repair and two verification attempts |
-| Strict | Sensitive work such as a migration or access control change | The same three roles, two repairs and three verification attempts, with independent review before each verification |
+| Standard | A feature affecting several files | Architect, Implementer and Reviewer, one repair in the forecast and two verification attempts |
+| Strict | Sensitive work such as a migration or access control change | The same three roles, two repairs in the forecast and three verification attempts, with independent review before each verification |
 
 A higher risk can raise the minimum tier. The preview explains the choice. You can select a different provider per role or request more checks.
 
-**Example preview** for a four-file Standard task using Codex, with all preferred models available, no budget history and one possible repair. The forecast includes up to two plan corrections, a code fix and a repeated review.
+**Example preview** for a four-file Standard task using Codex, with all preferred models available, no budget history and one forecast repair. The forecast includes both independent reviews, up to two plan corrections with fresh reviews, a code fix and a repeated code review.
 
 | Role | Initial model and reasoning | Correction or retry | Forecast |
 | --- | --- | --- | ---: |
 | Architect | `gpt-6.1-terra` medium | `gpt-6.2-sol` high | $0.09 |
 | Implementer | `gpt-6.1-terra` medium | `gpt-6.2-sol` high | $0.14 |
-| Reviewer | `gpt-6.2-sol` high | `gpt-6.2-sol` high | $0.08 |
-| **Starting allocation** | **$10.00 ceiling** | | **$0.31** |
+| Reviewer | `gpt-6.2-sol` high | `gpt-6.2-sol` high | $0.18 |
+| **Starting allocation** | **$10.00 ceiling** | | **$0.41** |
 
 At the preview, enter `yes` to start, `usd` to change this task's ceiling, `scope` to revise the description, `edit` to adjust the setup or `cancel` to exit. An over-budget forecast shows the shortfall. Revise the scope or ceiling before launching. A changed plan requires fresh approval.
 
@@ -109,9 +109,11 @@ npx agent-orchestrator-kit factory ceiling
 npx agent-orchestrator-kit factory ceiling 15
 ```
 
-The starting allocation can grow automatically up to the approved ceiling. A one-task override leaves the shared default unchanged. Factory checks spending **between calls**. One call can overspend. If the balance is exhausted or a required cost is unknown, further calls stop. The total covers calls made by Factory. A separate chat or independent specification review can incur additional costs.
+The starting allocation can grow automatically up to the approved ceiling. A one-task override leaves the shared default unchanged. Factory checks spending **between calls**. One call can overspend. If the balance is exhausted or a required cost is unknown, further calls stop. The total covers calls made by Factory. Both reviews are included for new Standard and Strict prompts. Separate chats can incur additional costs.
 
-**Codex model selection.** Automatic setup prefers Codex when it detects your active Codex session and CLI. Factory then [selects a model and reasoning effort for each phase](docs/factory-provider-routing.md#codex-token-estimates) based on task size, risk and role. A one-file Quick task can use Luna at low effort. Strict planning and review prefer Astra at high effort.
+**Provider availability.** Factory checks CLI logins before recommending providers. Run `npx agent-orchestrator-kit factory providers` to see login status. Use `npx agent-orchestrator-kit factory providers codex,claude` to allow only those providers, in that order, across projects. Use `--reset` to restore automatic selection. See [provider preferences](docs/factory-provider-routing.md#provider-preferences).
+
+**Codex model selection.** Without a custom list, automatic setup prefers Codex when it detects your active Codex session and authenticated CLI. Factory then [selects a model and reasoning effort for each phase](docs/factory-provider-routing.md#codex-token-estimates) based on task size, risk and role. A one-file Quick task can use Luna at low effort. Strict planning and review prefer Astra at high effort.
 
 The preview explains each choice and shows its rates, token forecast and possible repeats. Approval fixes those choices for the task, including retries and continuations. Use `factory status NAME --live` to compare phase forecasts and incurred estimates.
 
@@ -119,7 +121,11 @@ After each call Factory uses reported token counts. It subtracts cached input fr
 
 ## Review and continue
 
-Quick runs once. Inspect its result and follow the returned verification instructions. Standard and Strict pause after planning for an independent specification review. In chat, run `/opsx:review NAME` using the task name Factory returned. After approval, continue the same task.
+Quick runs once. Inspect its result and follow the returned verification instructions. For a new Standard or Strict prompt, confirming the budget starts the whole cycle. Factory checks login for every selected provider before sending the task. If a check fails, sign in to that CLI in the same environment and submit the prompt again. See [provider checks and timeouts](docs/factory-provider-routing.md#login-checks).
+
+The Reviewer evaluates the plan in a fresh read-only session. Approval starts implementation, followed by independent code review and full verification. Factory handles corrections within the approved limits. A successful run returns `human-pr` for your final review. No commit, push or PR is created.
+
+Use the following command only when Factory reports a resumable checkpoint. The staged `factory run` interface retains its manual review and verification steps.
 
 ```sh
 npx agent-orchestrator-kit factory prompt --continue NAME
@@ -133,6 +139,16 @@ npx agent-orchestrator-kit factory watch NAME --live
 npx agent-orchestrator-kit factory status NAME --json
 npx agent-orchestrator-kit factory report NAME
 ```
+
+For a single active task, `npx agent-orchestrator-kit factory status --json --live` also works without a name. With multiple tasks, use a name from the returned `names` list. For automatic Standard and Strict launches, `factory prompt --json --progress` streams transitions on stderr while stdout keeps the final JSON. Cursor can relay those transitions while the command runs. Clients that buffer output can poll the named status instead.
+
+**Test failures.** Use Node’s TAP reporter or Playwright with `--reporter=json` for [bounded diagnostics](docs/factory-prompt-intake.md#діагностика-тестів). The Implementer receives the failure category and validated test locations when available. Use [Codex projections](docs/factory-task-budget.md#codex-projections) to compare the remaining work with a scenario that uses all available retries.
+
+**Retries.** New Standard and Strict prompts allow up to two extra passes to complete unfinished tasks. These are counted separately from code repairs. Automatic setup forecasts one repair for Standard or two for Strict. Factory can grant further repairs one at a time, up to ten, while the work changes and the remaining USD budget covers the estimated fix and review. An explicit repair limit stays fixed. Zero disables both kinds of retry. Verification attempts retain their own limit. The final checkbox stays open until verification succeeds.
+
+**Local checks.** In a trusted project, put an array of argument lists in `.agents/factory-checks.json`, for example `[["npm","test"],["npm","run","build"]]`. A JSON object keyed by task name scopes checks to individual tasks. Inspect these commands at preview. Factory executes them on the host before code review and supplies the results to the independent reviewer. A failed check returns the work to the Implementer while a repair is available. The normal full verification still follows code approval.
+
+Each accepted review is kept in the private task checkpoint under `reviewHistory`. Repeated rejected revisions, ambiguous execution, changed inputs or insufficient funds stop the cycle. [Continuation and check configuration](docs/factory-prompt-intake.md#автоматичні-виправлення) cover older tasks.
 
 If a call ends in an uncertain state, inspect the recorded result and provider history before taking further action. Factory keeps local run state under the Git-ignored `.agents/factory/` directory. Approved providers receive the task description and access to the checkout. Keep credentials out of prompts and review changes before merging.
 

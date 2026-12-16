@@ -1,3 +1,4 @@
+import { retryPlan, maxRounds } from './factory-retries.mjs';
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -67,6 +68,7 @@ function profileFor(phase, { tier, recommended, files, highRisk, sensitive }) {
   }
   if (phase === 'quick') return files === 1 ? [economy, 'Локальна зміна одного файлу'] : [balanced, 'Кілька файлів'];
   if (['correction', 'fix'].includes(phase)) return [strong, 'Виправлення за результатами перевірки'];
+  if (['spec-review', 'spec-re-review'].includes(phase)) return [strong, 'Незалежна перевірка плану'];
   if (['review', 're-review'].includes(phase)) return [strong, 'Незалежна перевірка коду'];
   return [balanced, 'Звичайна задача Standard'];
 }
@@ -93,7 +95,7 @@ function frozenPricing({ model, usdPerMillion }) {
 
 // Rebuild a saved schedule from its frozen choices, never from today's
 // catalog. This also checks ordering, coverage, fixed reasons and arithmetic.
-function schedule({ complexity, roles, repairs, enhanced, tokens }, catalog, frozen) {
+function schedule({ complexity, roles, repairs, enhanced, tokens, cycle }, catalog, frozen) {
   const { tier, recommended, files, highRisk, sensitive } = complexity;
   const availableRoles = tier === 'Quick' ? ['Quick'] : ['Architect', 'Implementer', 'Reviewer'];
   const tiers = ['Quick', 'Standard', 'Strict'];
@@ -135,19 +137,24 @@ function schedule({ complexity, roles, repairs, enhanced, tokens }, catalog, fro
     add('synthesis', 'Architect');
   } else add('architect', 'Architect');
   add('correction', 'Architect', 2, true);
+  if (cycle) {
+    check(cycle === 1 && tier !== 'Quick');
+    add('spec-review', 'Reviewer');
+    add('spec-re-review', 'Reviewer', 2, true);
+  }
   add('implementation', 'Implementer');
   add('review', 'Reviewer');
   add('fix', 'Implementer', repairs, true);
   add('re-review', 'Reviewer', repairs, true);
-  const data = { version: 1, complexity: { tier, recommended, files, highRisk, sensitive },
+  const data = { version: 1, ...(cycle && { cycle }), complexity: { tier, recommended, files, highRisk, sensitive },
     roles, repairs, enhanced, tokens, source: catalog.source, rows };
   return { ...data, digest: hash(data) };
 }
 
-export function phasePlanFor({ tier, assessment, executors, repairs, enhanced = false, tokens = null }, catalog = readCatalog()) {
+export function phasePlanFor({ tier, assessment, executors, repairs, cycle, enhanced = false, tokens = null }, catalog = readCatalog()) {
   const roles = Object.keys(shares).filter(role => executors[role] === 'codex');
   if (!roles.length) return undefined;
-  return schedule({ complexity: complexityFor(tier, assessment), roles, repairs, enhanced, tokens }, catalog);
+  return schedule({ complexity: complexityFor(tier, assessment), roles, cycle, repairs, enhanced, tokens }, catalog);
 }
 
 export function validatePhasePlan(plan, intake) {
@@ -163,7 +170,7 @@ export function validatePhasePlan(plan, intake) {
   return plan;
 }
 
-export function phaseRow(plan, role, attempt, slot) {
+export function phaseRow(plan, role, attempt, slot, spec = false) {
   if (!plan?.roles.includes(role)) return;
   let phase;
   if (role === 'Architect') {
@@ -171,11 +178,12 @@ export function phaseRow(plan, role, attempt, slot) {
     else if (attempt === (plan.enhanced ? 2 : 1)) phase = plan.enhanced ? 'synthesis' : 'architect';
     else phase = 'correction';
   } else if (role === 'Implementer') phase = attempt === 1 ? 'implementation' : 'fix';
+  else if (spec && role === 'Reviewer') phase = attempt === 1 ? 'spec-review' : 'spec-re-review';
   else if (role === 'Reviewer') phase = attempt === 1 ? 'review' : 're-review';
   else phase = 'quick';
   const row = plan.rows.find(item => item.phase === phase);
   const occurrence = phase === 'correction' ? attempt - (plan.enhanced ? 2 : 1)
-    : ['fix', 're-review'].includes(phase) ? attempt - 1 : 1;
+    : ['fix', 're-review', 'spec-re-review'].includes(phase) ? attempt - 1 : 1;
   check(row && occurrence > 0 && occurrence <= row.occurrences);
   return { ...row, occurrence };
 }
@@ -217,6 +225,46 @@ function verifyCall(row, call, meter, evidence) {
   }
 }
 
+// Each spec review records which Architect attempt produced its input.
+// Failed Tier 1 checks can skip review of a revision, but never repeat it.
+export function callOrder(run) {
+  const revisions = run.specRounds ?? [];
+  const a = run.byRole.Architect.attempts;
+  const first = run.analysis ? 2 : 1;
+  check(count(a) && a <= first + 2 && Array.isArray(revisions) && revisions.length <= 3);
+  let spec = 0;
+  const planning = [];
+  for (let attempt = 1; attempt <= a; attempt++) {
+    planning.push({ role: 'Architect', attempt });
+    if (attempt >= first && revisions[spec] === attempt) {
+      planning.push({ role: 'Reviewer', attempt: ++spec, spec: true });
+    }
+  }
+  check(spec === revisions.length && spec <= run.byRole.Reviewer.attempts);
+  // A partial implementation uses a repair but has no review call or charge.
+  // Keep review ordinals independent of the implementation round.
+  const skipped = run.unreviewed ?? [];
+  if (Object.hasOwn(run, 'unreviewed')) {
+    check(Array.isArray(run.specRounds) && Array.isArray(run.unreviewed)
+      && skipped.length > 0 && skipped.length <= run.repairs && skipped.length <= (run.automation ? 12 : 10)
+      && skipped.every((n, j) => count(n) && n > (skipped[j - 1] ?? 0)
+        && n <= run.byRole.Implementer.attempts && n <= run.repairs));
+  }
+  return index => {
+    if (index < planning.length) return planning[index];
+    const position = index - planning.length;
+    let offset = 0;
+    for (const n of skipped) {
+      if (position < 2 * n - 1 - offset) break;
+      offset++;
+    }
+    const round = Math.floor((position + offset) / 2) + 1;
+    return (position + offset) % 2
+      ? { role: 'Reviewer', attempt: round - offset, round }
+      : { role: 'Implementer', attempt: round, round };
+  };
+}
+
 // Derive the expected call order from role attempts rather than trusting a
 // stored phase label. A batch has one reservation but three metered calls.
 export function validatePhaseCalls(run, intake) {
@@ -227,8 +275,10 @@ export function validatePhaseCalls(run, intake) {
   const attempts = role => byRole[role].attempts;
   const a = attempts('Architect');
   const i = attempts('Implementer');
-  const r = attempts('Reviewer');
-  check([a, i, r].every(count) && a <= (plan.enhanced ? 4 : 3) && i <= plan.repairs + 1 && r <= i && i - r <= 1);
+  const r = attempts('Reviewer') - (run.specRounds?.length ?? 0) + (run.unreviewed?.length ?? 0);
+  const at = callOrder(run);
+  check([a, i, r].every(count) && a <= (plan.enhanced ? 4 : 3) && i <= maxRounds(run, plan) + 1 && r <= i && i - r <= 1);
+  const activePlan = retryPlan(run);
   const totals = Object.fromEntries(plan.roles.map(role => [role, []]));
   const pending = [];
   let seen = 0;
@@ -238,20 +288,18 @@ export function validatePhaseCalls(run, intake) {
   check(expected === phaseCalls.length || (run.phase === 'uncertain' && plan.roles.includes(run.reserved)
     && expected - phaseCalls.length === (plan.enhanced && a === 1 ? 3 : 1)));
   // Avoid iterating arbitrary direct-run repair counters on an unreadable record.
-  const steps = plan.roles.some(role => role !== 'Architect') ? a + i + r : a;
+  const steps = plan.roles.some(role => role !== 'Architect') ? a + i + attempts('Reviewer') : a + (run.specRounds?.length ?? 0);
   for (let index = 0; index < steps; index++) {
-    const position = index - a;
-    const role = index < a ? 'Architect' : position % 2 ? 'Reviewer' : 'Implementer';
-    const attempt = index < a ? index + 1 : Math.floor(position / 2) + 1;
+    const { role, attempt, spec } = at(index);
     const batch = plan.enhanced && !index;
     const meter = taskBudget?.charges[index];
     for (const slot of batch ? [1, 2, 3] : [null]) {
       const evidence = taskBudget?.calls?.[evidenceIndex++];
-      const row = phaseRow(plan, role, attempt, slot);
+      const row = phaseRow(activePlan, role, attempt, slot, spec);
       if (!row) continue;
       const call = phaseCalls[seen++];
       if (call === undefined) {
-        check(role === run.reserved && attempt === attempts(role) && !meter);
+        check(role === run.reserved && index === steps - 1 && !meter);
         pending.push(row.phase);
       } else {
         if (taskBudget) check(meter && (!taskBudget.calls || evidence));

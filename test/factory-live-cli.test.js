@@ -8,6 +8,7 @@ import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runAgents } from '../scripts/factory-agents.mjs';
+import { statusReply } from './fixtures/factory-auth.js';
 import { phaseCharge, phasePlanFor, phaseRow } from '../scripts/factory-phase-models.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -72,7 +73,7 @@ function fixture(t, { limits = { repairs: 1 }, behavior = '' } = {}) {
   const intake = kit(cwd, 'intake', 'demo', ticket);
   assert.equal(intake.status, 0, intake.stderr);
   writeFileSync(config, JSON.stringify(limits));
-  writeFileSync(adapter, `
+  writeFileSync(adapter, `${statusReply.adapter}
     import fs from 'node:fs';
     const req = JSON.parse(fs.readFileSync(0, 'utf8'));
     const reply = { agent: req.role, summary: 'PRIVATE ' + req.role, tokens: 3, costMicros: 5, inputTokens: 1, outputTokens: 2 };
@@ -511,4 +512,112 @@ test('recheck opens and closes a separate plan check after a hold during failed 
   assert.equal(after.runId, during.runId);
   assert.equal(after.check.startedAt, during.check.startedAt);
   assert.equal(typeof after.check.endedAt, 'number');
+});
+
+function progressProject(t) {
+  const home = mkdtempSync(join(tmpdir(), 'progress-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const cwd = join(home, 'project');
+  const bin = join(home, 'node_modules/.bin');
+  mkdirSync(bin, { recursive: true });
+  mkdirSync(join(cwd, '.agents'), { recursive: true });
+  for (const tool of ['npx', 'sh', 'git']) {
+    symlinkSync(process.env.PATH.split(':').map(dir => join(dir, tool)).find(existsSync), join(bin, tool));
+  }
+  symlinkSync(process.execPath, join(bin, 'node'));
+  symlinkSync(join(root, 'node_modules/.bin/openspec'), join(bin, 'openspec'));
+  writeFileSync(join(bin, 'claude'), '#!' + process.execPath + '\n' + statusReply.claude + `
+    const fs = require('node:fs');
+    const req = JSON.parse(fs.readFileSync(0, 'utf8').trim().split('\\n').pop());
+    const put = (file, data) => fs.writeFileSync(req.changeDir + '/' + file, data);
+    const step = req.operation ?? req.role;
+    if (step === 'plan') {
+      fs.mkdirSync(req.changeDir + '/specs/demo', { recursive: true });
+      put('proposal.md', '## Why\\nGreet users.\\n## What Changes\\nPrint hello.\\n## Capabilities\\nGreeting.\\n## Impact\\nCLI.\\n## Non-goals\\nFlags.\\n## Acceptance criteria\\nPrint hello.');
+      put('design.md', 'One greeting.');
+      put('specs/demo/spec.md', '## ADDED Requirements\\n### Requirement: Greeting\\nThe CLI SHALL print hello.\\n#### Scenario: Default\\n- **WHEN** invoked\\n- **THEN** hello appears\\n');
+      put('tasks.md', '- [ ] 1.1 Greeting\\n  Files: hello.js\\n  Do: Print hello.\\n  Done-when: Output is hello.\\n'
+        + '- [ ] 1.2 [factory-verify] Verify\\n  Files: hello.js\\n  Do: Run node hello.js.\\n  Done-when: Exit code is zero.\\n');
+    }
+    if (step === 'implement') {
+      fs.writeFileSync('../waiting', '');
+      for (let i = 0; i < 400 && !fs.existsSync('../release'); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      if (fs.existsSync('../fail')) process.exit(5);
+      fs.writeFileSync('hello.js', 'console.log("hello");');
+      put('tasks.md', fs.readFileSync(req.changeDir + '/tasks.md', 'utf8').replace('[ ]', '[x]'));
+    }
+    const summary = step === 'spec-review' ? '1.1 | ✓ | greeting\\n1.2 | ✓ | verify' : 'PRIVATE response';
+    const verdict = req.role === 'Reviewer' ? 'APPROVE' : undefined;
+    console.log(JSON.stringify({ type: 'result', is_error: false, session_id: step,
+      usage: { total_tokens: 12 }, total_cost_usd: 0.01, result: JSON.stringify({ summary, verdict }) }));
+  `, { mode: 0o700 });
+  writeFileSync(join(cwd, '.agents/orchestrator.yaml'), 'verifier:\n  test_command: node hello.js\n');
+  writeFileSync(join(cwd, 'hello.js'), '');
+  const env = { PATH: bin, HOME: home, npm_config_offline: 'true', DO_NOT_TRACK: '1', OPENSPEC_TELEMETRY: '0', GIT_CONFIG_NOSYSTEM: '1' };
+  for (const args of [['init', '-q'], ['add', '.'], ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture']]) {
+    assert.equal(spawnSync('git', args, { cwd, env }).status, 0);
+  }
+  const prompt = [entry, 'factory', 'prompt', '--json'];
+  const sync = (input, ...args) => spawnSync(process.execPath, [...prompt, ...args], {
+    cwd, env, input: JSON.stringify(input), encoding: 'utf8', timeout: 60000,
+  });
+  function preview(tier, ...args) {
+    const result = sync({ name: 'demo', description: tier === 'Quick' ? 'Fix typo' : 'Add a PRIVATE greeting', answers: { mode: 'auto', tier } }, ...args);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, '');
+    const plan = JSON.parse(result.stdout);
+    assert.equal(plan.preview.tier, tier);
+    return { ...plan.request, confirm: plan.confirmation };
+  }
+  return { cwd, env, home, prompt, sync, preview };
+}
+
+for (const tier of ['Standard', 'Strict']) test('progress-before-exit: ' + tier, async t => {
+  const { cwd, env, home, prompt, sync, preview } = progressProject(t);
+  const confirmed = preview(tier);
+  const child = spawn(process.execPath, [...prompt, '--progress'], { cwd, env, timeout: 60000 });
+  t.after(() => child.kill());
+  let err = '', out = '';
+  child.stderr.on('data', chunk => { err += chunk; });
+  child.stdout.on('data', chunk => { out += chunk; });
+  const done = new Promise(resolve => child.on('close', resolve));
+  child.stdin.end(JSON.stringify(confirmed));
+  await waitFor(() => child.exitCode !== null || existsSync(join(home, 'waiting')));
+  assert.equal(child.exitCode, null, err + out);
+  assert.match(err, /Planning.*Plan review.*Implementation.*attempt 1/s);
+  assert.equal(out, '');
+  assert.equal(kit(cwd, 'pause', 'demo').status, 0);
+  writeFileSync(join(home, 'release'), '');
+  assert.equal(await done, 1);
+  assert.equal(JSON.parse(out).phase, 'held');
+  assert.match(err, /paused/);
+  assert.doesNotMatch(err, /PRIVATE|hello\.js|greeting/);
+  assert.equal(kit(cwd, 'resume', 'demo').status, 0);
+  const resumed = sync(undefined, '--progress', '--continue', 'demo');
+  assert.equal(resumed.status, 0, resumed.stderr + resumed.stdout);
+  assert.equal(JSON.parse(resumed.stdout).phase, 'human-pr');
+  assert.match(resumed.stderr, /Code review.*Verification.*finished/s);
+});
+
+test('progress is silent for preview and Quick', t => {
+  const { preview, sync } = progressProject(t);
+  const quick = sync(preview('Quick', '--progress'), '--progress');
+  assert.equal(quick.status, 0, quick.stderr);
+  assert.equal(quick.stderr, '');
+  assert.equal(JSON.parse(quick.stdout).phase, 'quick');
+});
+
+test('a disconnected progress reader preserves the controlled error and sole JSON result', async t => {
+  const { cwd, env, home, prompt, preview } = progressProject(t);
+  const input = preview('Standard');
+  writeFileSync(join(home, 'release'), '');
+  writeFileSync(join(home, 'fail'), '');
+  const child = spawn(process.execPath, [...prompt, '--progress'], { cwd, env, timeout: 60000 });
+  child.stderr.destroy();
+  let out = '';
+  child.stdout.on('data', chunk => { out += chunk; });
+  const done = new Promise(resolve => child.on('close', resolve));
+  child.stdin.end(JSON.stringify(input));
+  assert.equal(await done, 1);
+  assert.equal(JSON.parse(out).phase, 'uncertain');
 });
