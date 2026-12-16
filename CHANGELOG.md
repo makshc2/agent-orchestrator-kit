@@ -4,10 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-16
+
 ### Added
 
 - Factory recognizes design tasks, asks for missing references and includes the design work in its preview. Approved Figma selections produce a local design brief, measured layer data, screenshots and reusable assets before planning. Implementation and review use the same snapshot.
 - `figma-setup` registers the local launcher in Codex while preserving existing custom Figma servers.
+- Localize Factory task intake and output across eight languages. Select Codex models and reasoning effort by phase, and pin selections on approval.
+- Run new Standard and Strict prompts from approval through independent plan review, implementation, code review, corrections and full verification. Check provider login before launching and allow users to set provider preferences.
+- Add live progress and unnamed status for a single active task. Forecast remaining spend as the run progresses and include failing check diagnostics in repair handoffs.
+- Capture user corrections and surface project learning suggestions for review.
+
+### Changed
+
+- Use affected and module checks during development and reuse matching full verification evidence across Factory and hooks. The kit's full verifier now runs up to eight test files concurrently with a 360-second timeout.
+
+### Fixed
+
+- Improve Browser MCP portability and provider budget diagnostics. Preserve independent review costs and retry usage in Factory accounting.
 
 ## [0.27.0] - 2026-12-15
 
