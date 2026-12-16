@@ -38,7 +38,7 @@ The conductor SHALL checkpoint each launch before execution, retain completed pr
 - **THEN** report its recorded verification handoff without relaunching agents
 
 ### Requirement: Automatic Tier 1 planning checks
-For new Standard and Strict runs the conductor SHALL run the local Node gate-check --review NAME after each valid Architect reply and automatically allow at most two additional Architect launches for actionable failures within budget.
+For new Standard and Strict runs the conductor SHALL run the local Node gate-check --review NAME after each valid plan-writing Architect reply and automatically allow at most two additional Architect launches for actionable failures within budget. Private read-only analyses MUST NOT count as Architect replies or repairs.
 
 #### Scenario: Recheck a repaired plan
 - **WHEN** two checks fail with usable findings and the third passes
@@ -47,6 +47,10 @@ For new Standard and Strict runs the conductor SHALL run the local Node gate-che
 #### Scenario: Exhaustion
 - **WHEN** the third check fails
 - **THEN** planning stops without entering review or implementation
+
+#### Scenario: Synthesis and repair
+- **WHEN** three private analyses precede a synthesis whose plan needs one repair
+- **THEN** the first Tier 1 check follows synthesis and the second follows the repair without repeating analysis
 
 ### Requirement: Private and complete planning feedback
 The conductor MUST pass every actionable error from the latest failed check together as inert previous data within 4096 characters, exclude unrelated warnings and keep raw logs out of CLI output and persisted state. It MUST stop when reliable complete feedback is unavailable.
@@ -75,7 +79,7 @@ The conductor SHALL charge all valid planning replies to shared token and cost t
 - **THEN** the recorded phase and binding protections apply without rerunning Architect
 
 ### Requirement: Independent approval boundary
-The conductor SHALL run Tier 1 after every valid Architect reply before applying completion checks. A green planning check MUST end the current invocation at independent specification review only when completion checks pass. Failed completion checks MUST persist a budget stop regardless of Tier 1 outcome. Code work SHALL remain subject to existing approved workflow start and plan identity checks on resume.
+The conductor SHALL run Tier 1 after every valid plan-writing Architect reply, including synthesis and repairs, before applying completion checks. Only a green check with passing completion checks SHALL end the invocation at independent specification review. Failed completion checks MUST persist a budget stop regardless of Tier 1 outcome. Code work SHALL remain subject to existing approved workflow start and plan identity checks on resume.
 
 #### Scenario: Missing approval
 - **WHEN** the operator resumes after green without an approved workflow start
@@ -84,6 +88,10 @@ The conductor SHALL run Tier 1 after every valid Architect reply before applying
 #### Scenario: Green plan with excess or unknown capped usage
 - **WHEN** Architect exceeds the allowance or reports unknown usage on a capped meter and Tier 1 passes
 - **THEN** the conductor persists budget instead of handing off to review and resume launches no agent
+
+#### Scenario: Analysis alone
+- **WHEN** the three read-only sessions finish before a valid synthesis reply
+- **THEN** none triggers Tier 1, plan approval or implementation
 
 ### Requirement: Role limits and review reserve
 

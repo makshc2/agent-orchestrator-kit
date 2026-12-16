@@ -52,29 +52,37 @@ The CLI SHALL preserve routing, review gates, bounded attempts, task completion 
 - **THEN** resume withdraws readiness without running tests
 
 ### Requirement: Read-only report
-Factory report SHALL match `hooks report --change NAME` in snapshot, optional input validation and exit behavior without requiring workflow state or writing files. Factory Markdown SHALL differ only by the current checks summary. Hooks output and both commands’ `--json` output MUST remain byte-for-byte unchanged for the same snapshot.
+Factory report SHALL зберігати знімок, перевірку входу й код виходу hooks report без запису та вимоги стану. Без збереженої мови Markdown відрізняється лише підсумком перевірок. Зі збереженою мовою Factory MUST також локалізувати власну прозу. Вивід hooks та JSON обох команд лишаються побайтово незмінними.
 
 #### Scenario: Standalone report
+- **GIVEN** мову задачі не збережено
 - **WHEN** an active change has no intake or evidence
 - **THEN** both commands export the same snapshot without launching checks
 - **AND** malformed input fails with no partial output
 
 #### Scenario: Output compatibility
+- **GIVEN** мову задачі не збережено
 - **WHEN** both commands export the same snapshot with or without valid `--input`
 - **THEN** their JSON bytes are identical including the final newline
 - **AND** removing the summary line and its following blank line from Factory Markdown yields the unchanged hooks Markdown including all detailed sections
 
 ### Requirement: Factory current checks summary
-Markdown from `factory report <name>` SHALL show exactly one line `Checks: N passed, N failed, N unavailable` as the first paragraph under `## Current checks`. It MUST count each resolved current check once by status, grouping PASS as passed, FAIL and TIMEOUT as failed, and SKIPPED, STALE and UNAVAILABLE as unavailable.
+Factory Markdown MUST починати розділ поточних перевірок одним рядком підсумку мовою задачі. Типово це `Checks: N passed, N failed, N unavailable` під `## Current checks`. Кожна поточна перевірка враховується раз. PASS означає успіх, FAIL і TIMEOUT означають невдачу, SKIPPED, STALE і UNAVAILABLE означають недоступність.
 
 #### Scenario: Mixed checks
+- **GIVEN** мову задачі не збережено
 - **WHEN** the current checks contain one each of PASS, FAIL, TIMEOUT, SKIPPED, STALE and UNAVAILABLE
 - **THEN** the line reads `Checks: 1 passed, 2 failed, 3 unavailable` before the unchanged six-row table
 - **AND** the detailed check counts and historical session summary remain intact
 
 #### Scenario: Empty checks
+- **GIVEN** мову задачі не збережено
 - **WHEN** the resolved checks array is empty
 - **THEN** the line reads `Checks: 0 passed, 0 failed, 0 unavailable` before the existing message `_No verification checks are configured or recorded._`
+
+#### Scenario: Збережено українську
+- **WHEN** звіт задачі uk має PASS і TIMEOUT
+- **THEN** український підсумок містить чисельності 1, 1, 0, таблиця зберігає статуси, JSON збігається з hooks
 
 ### Requirement: Factory run budget guidance
 

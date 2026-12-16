@@ -42,13 +42,11 @@
 - **AND** stdout містить зводку по всьому change
 
 ### Requirement: Next-session prompt follows agent_language
-
-Тіло промпта наступної сесії MUST бути мовою `project.agent_language` з `.agents/orchestrator.yaml`. Команди-ідентифікатори (`/opsx:review`, ключі Memory `Change:`, `Handoff:`, `Decision:`, шляхи файлів) SHALL лишатися як у протоколі (латиниця). Англійська мова тіла промпта не є вимогою якості і MUST NOT використовуватись, коли `agent_language` не `en`.
-
-Ім'я субагента фази у промпті (`Наступна роль / субагент фази`, `subagent-<name>`, `.cursor/agents/<name>.md`) SHALL братися лише з backtick-токена у `## Subagents to spawn` / `## Next role` або з карти канонічна роль → субагент (`Explorer`→`explorer`, `Architect`→`spec-architect`, `Spec Reviewer`→`spec-reviewer`, `Implementer`→порожньо, `Archiver`→порожньо); вільний текст Next role MUST NOT парситись на слова. Коли ім'я невідоме, промпт SHALL друкувати плейсхолдер `<phase-specialist>`.
+Тіло промпта MUST використовувати ефективну project.agent_language з .agents/orchestrator.yaml, яку лише для поточної задачі перекриває перевірена мова Factory. За коду крім en англійське тіло заборонено. Команди, ключі Memory й шляхи незмінні. Субагент береться лише з backtick у Subagents to spawn або Next role чи карти Explorer→explorer, Architect→spec-architect, Spec Reviewer→spec-reviewer, Implementer й Archiver→порожньо. Для невідомого імені вживати `<phase-specialist>`.
 
 #### Scenario: Ukrainian project gets Ukrainian prompt body
 
+- **GIVEN** немає мовного перекриття Factory
 - **WHEN** `.agents/orchestrator.yaml` має `project.agent_language: uk`
 - **AND** агент виводить промпт наступної сесії
 - **THEN** інструктивне тіло (починаю сесію, запусти restore, conductor, HARD STOP) написане українською
@@ -56,6 +54,7 @@
 
 #### Scenario: English project keeps English body
 
+- **GIVEN** немає мовного перекриття Factory
 - **WHEN** `project.agent_language` є `en` або відсутній
 - **THEN** тіло промпта MAY бути англійською; команда `/opsx:` не змінюється
 
@@ -78,6 +77,11 @@
 - **THEN** промпт містить `subagent-spec-architect`
 - **WHEN** `## Next role` містить лише `Spec Reviewer`
 - **THEN** промпт містить `subagent-spec-reviewer`
+
+#### Scenario: Відновлення іншою мовою
+- **WHEN** задача Factory має pl у проєкті uk
+- **THEN** restore навіть без повного handoff, секція Prompt і stdout використовують польську зі збереженням лімітів, протоколу батьківського агента й винятку archive
+- **AND** мова інших задач і конфігурація не змінюються
 
 ### Requirement: Handoff file template
 
@@ -620,3 +624,17 @@ The protocol SHALL state: pass `--model <llm-product-id>` (never a Closed role, 
 - **WHEN** the rule, the skill `agent-orchestration` and the subagent `session-handoff` are read
 - **THEN** all three describe the same `npx agent-orchestrator-kit handoff <name>` call
 - **AND** none requires the Cursor SDK, a Claude `/cost` parser or an Amp billing API
+
+### Requirement: Область дії мовного перекриття Factory
+У Handoff file template, CLI persist is the durable Memory writer і Next-session prompt follows the parent-driven protocol значення project.agent_language MUST означати ефективну мову поточного NAME. Буквальні приклади прози Prompt та stdout обов’язкові лише для відповідної ефективної мови. Для restore без перекриття зберігаються чинні рядки, з перекриттям локалізується проза до обмеження розміру.
+
+#### Scenario: Польський промпт у проєкті uk
+- **WHEN** persist для pl записує Prompt і друкує stdout
+- **THEN** обидва тексти містять польську рольову інструкцію замість обов’язкового лише для uk «Ти — conductor»
+- **AND** незмінні /opsx:, команди, шляхи, імена ролей, conductor, HARD STOP, Closed role, Change, Done, Blocked, Attach, Subagents for this session, Constraints і формальні заголовки
+
+#### Scenario: Неповний restore з багатобайтовими даними й понад десятьма рішеннями
+- **WHEN** Factory виконує restore з перекриттям ja
+- **THEN** пояснення, питання й тексти про пропуски японські, буквальні older entries і more omitted потрібні лише для en або без перекриття
+- **AND** незмінні attach:, decisions: none, Memory entities: N, Memory JSON empty or missing, UNPERSISTED SESSION, RECOVERY BRIEFING, FACTS, UNKNOWN, CONTRADICTIONS, GAPS, QUESTIONS FOR THE USER, - none, DETAILS:, [DETAILS] і джерела у дужках
+- **AND** після локалізації бриф обмежено 40 рядками, 4096 байтами UTF-8 і 200 символами на рядок без розриву символів, hooks без каталогу працюють як раніше

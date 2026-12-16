@@ -5,7 +5,7 @@ Requirements for factory-task-triage, introduced by change add-factory-task-tria
 ## Requirements
 
 ### Requirement: Детермінована рекомендація режиму
-Модуль triage SHALL повертати рекомендований режим Quick, Standard або Strict лише з полів запиту `files`, `quick`, `local`, `knownCheck`, `highRisk`, `description`, `paths`, `risks`, `dependencies`, без читання диска, мережі, дочірніх процесів чи викликів моделі. Режим MUST дорівнювати найвищому режиму серед причин, а запит лише зі старими полями MUST давати той самий режим, що й правило intake до цієї зміни.
+Модуль triage SHALL повертати рекомендований режим Quick, Standard або Strict лише з полів запиту `files`, `quick`, `local`, `knownCheck`, `highRisk`, `description`, `paths`, `risks`, `dependencies`, без читання диска, мережі, дочірніх процесів чи викликів моделі. Режим MUST дорівнювати найвищому режиму серед причин, а запит лише зі старими полями MUST давати той самий режим, що й правило intake до цієї зміни. Сигнали опису MUST враховувати всі підтримувані мови одночасно.
 
 #### Scenario: Старий запит
 - **WHEN** запит має `files: 2`, `quick`, `local`, `knownCheck` true, `highRisk` false і без нових полів
@@ -26,6 +26,10 @@ Requirements for factory-task-triage, introduced by change add-factory-task-tria
 #### Scenario: Оголошений ризик
 - **WHEN** `risks` містить `Security` і `files` дорівнює 1
 - **THEN** рекомендація Strict із причиною `risk-declared:security`, а ризик `perf` дає лише Standard із `risk-other:perf`
+
+#### Scenario: Змішаний опис
+- **WHEN** український опис містить також англійський відповідник того самого ризику
+- **THEN** прямий triage повертає один risk-keyword для категорії й зберігає пороги режимів
 
 ### Requirement: Причини та використані сигнали у виводі
 Вивід triage SHALL містити `recommended`, масив `reasons` з елементами `tier`, `code`, `detail` і об'єкт `signals`. Причини MUST йти за порядком Strict, Standard, Quick, у межах режиму за фіксованим порядком правил, а `recommended` MUST дорівнювати режиму першої причини. Вивід triage MUST NOT містити текст `description`, лише знайдені ключові слова.
