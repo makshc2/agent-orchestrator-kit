@@ -2,9 +2,30 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.27.2] - 2026-12-17 (`agentik-factory`)
 
-## [0.27.2] - 2026-12-17
+### Changed
+
+- The package is renamed `agentik-factory` (formerly `agent-orchestrator-kit`). `agent-orchestrator-kit` and `agent-orchestrator` stay as command aliases. Git hook markers, the managed `AGENTS.md` block, the `~/.config/agent-orchestrator-kit` state folder and the checkpoint binding label keep their old names so existing installs and saved data continue to work. The GitHub repository is unchanged.
+
+### Added
+
+- Factory asks once more for the plan review when its answer cannot be recorded, instead of stopping at `uncertain`. A second failure stops at `planning-blocked` with the reason in `diagnostic`. `prompt --continue` converts an `uncertain` spec review left by the previous release when the kit build is unchanged.
+- Factory asks once more for the code review when the reviewer's answer is no verdict. The failed call is charged but is not a review round. A second failure stops at the review with the reason in `diagnostic`, and `prompt --continue` asks again (at most 3 calls per implementation round, 6 per task). The passing local check result for the same code is reused.
+- Factory keeps a private failure log in `.agents/factory/failures/NAME.jsonl`. `factory status NAME --json` shows the latest rows as `failures`, without provider text.
+- A task can name files and folders outside the project by full path. Claude may read exactly those, never secret files, system folders or the home folder.
+- A Factory task is named from its subject and the planning date, day first, for example `kerberos-sso-17-12-2026`. The chat command now has the agent send a `name` of two or three main English words (translated when needed) plus the date. Without a `name`, Factory takes the most repeated Latin words of the description (`task-17-12-2026` when there are none) and adds `-2`, `-3` when the name is taken. The random `task-<hash>` names are gone.
+
+### Fixed
+
+- A verification no longer reports `concurrent-change` because the test runner wrote its own cache. The fingerprint walks `node_modules`, and Vitest rewrites `node_modules/.vite/vitest/…/results.json` on every run, so every Vitest project saw a concurrent write, got no evidence and stopped at `verify`. `node_modules/.cache`, `.vite` and `.vitest` are now ignored as caches, not inputs.
+- A verification that really sees a concurrent change adds a `CONCURRENT_CHANGE` row with up to 20 changed paths (`paths`) to `.agents/factory/failures/NAME.jsonl`, shown in `factory status NAME --json`.
+- A Factory checkpoint is bound to the kit release (its version), not to the bytes of the kit's provider files. A fix inside one release no longer ends a running task. `prompt --continue` on a task started with another release says so and logs `BINDING_CHANGED`.
+- The Claude Implementer can edit files and run shell commands. Safe mode drops the project's permission rules and nobody answers prompts, so every implementation call was denied `Edit` and `Bash` and ended `uncertain`. It now gets edits inside the project and `Bash`, without `git commit|push|reset|clean|stash|rebase|checkout|restore`, `sudo` and `rm -rf`. A denied call no longer discards a paid implementation reply.
+- A Claude reply with one sentence or a code fence before the summary JSON is accepted when the summary object closes the text and carries nothing else. Cursor stays strict. A paid Claude implementation whose closing message has no usable summary object keeps its accounting and goes on to the checks and the review, because the result is in the files. Before, such a call ended the task at `uncertain` with `TEXT_BEFORE_JSON` and the paid cost unrecorded.
+- A spec review reply with fences, blank lines or an overlong summary is accepted or cut to the limit instead of being lost. The reviewer answers through a structured schema.
+
+## [0.27.2] - 2026-12-17 (`agent-orchestrator-kit`, first release under the former name)
 
 ### Changed
 

@@ -145,7 +145,7 @@ export function serialize({ event, result, capabilities: caps }) {
       hookSpecificOutput: {
         hookEventName: eventName,
         permissionDecision: 'deny',
-        permissionDecisionReason: result.decision.reason || 'denied by agent-orchestrator-kit policy',
+        permissionDecisionReason: result.decision.reason || 'denied by agentik-factory policy',
       },
     };
   }

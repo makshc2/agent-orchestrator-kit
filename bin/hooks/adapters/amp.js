@@ -128,10 +128,10 @@ export function normalize({ payload, projectDir, nativeEvent = null }) {
 export function serialize({ event, result, capabilities: caps }) {
   const kindCap = caps.events[event.kind];
   if (event.kind === 'tool.before' && result.decision?.action === 'deny' && kindCap?.deny === true) {
-    return { action: 'reject-and-continue', message: result.decision.reason || 'denied by agent-orchestrator-kit policy' };
+    return { action: 'reject-and-continue', message: result.decision.reason || 'denied by agentik-factory policy' };
   }
   if (event.kind === 'agent.end' && result.decision?.action === 'followup' && kindCap?.followup === true) {
-    return { action: 'continue', userMessage: result.decision.reason || 'follow-up requested by agent-orchestrator-kit policy' };
+    return { action: 'continue', userMessage: result.decision.reason || 'follow-up requested by agentik-factory policy' };
   }
   if (event.kind === 'agent.start' && kindCap?.injectContext === true) {
     const text = contextText(result, echoContext(event.scope.sessionId, 'amp thread id'));

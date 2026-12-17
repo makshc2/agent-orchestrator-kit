@@ -1,5 +1,5 @@
 import { codexProjection } from './factory-projection.mjs';
-import { captureBaseline, reviewBoundary, retryPolicy, retryCounts, maxRounds, retryPlan, affordable, remember, projectChecks, evidenceNote } from './factory-retries.mjs';
+import { captureBaseline, reviewBoundary, retryPolicy, retryCounts, maxRounds, retryPlan, affordable, remember, projectChecks, evidenceNote, reviewFailures, MAX_REVIEW_FAILURES } from './factory-retries.mjs';
 import { providerTimeout, spawnProvider } from './factory-timeout.mjs';
 import { preflight } from './factory-auth.mjs';
 import { draft, recordReview, checkProgress, unfinishedTasks, handoffContext, bindDiagnostic, currentDiagnostic, codeSnapshot, currentApproval } from './factory-cycle.mjs';
@@ -13,16 +13,17 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import {
   advisoryBudget, allowance, analysisConsent, analysisReport, analysisShare, checkBudget, checkedAgents, effectiveLimits,
-  normalizeLimits, projectionHistory, raisedTokenLimits, synthesisMeasurement, validateAnalysis, validateCharges,
+  normalizeLimits, projectionHistory, raisedTokenLimits, synthesisMeasurement, unacceptedSpecReview, validateAnalysis, validateCharges,
 } from './factory-task-budget.mjs';
-import { analyze, coordinator } from './factory-analysis.mjs';
+import { analyze } from './factory-analysis.mjs';
+import { logFailure } from './factory-failure-log.mjs';
 import { analysisSummaryReason, validAnalysisReason } from './factory-analysis-reply.mjs';
 import { workflowLanguage } from './factory-language.mjs';
 import { adapterEnvironment } from './factory-agent-messages.mjs';
 import { workflow } from './factory-workflow.mjs';
 import { checkDesign, designChanged } from './factory.mjs';
 import { executorLabel, openJournal } from './factory-live.mjs';
-import { dispatchProvider, installedProviders, loadProviders, supportsAnalysis } from './factory-providers.mjs';
+import { dispatchProvider, installedProviders, kitVersion, loadProviders, supportsAnalysis } from './factory-providers.mjs';
 import { allocation, codexEstimate, launchReport, spending } from './factory-usd.mjs';
 import { collectReviewFindings, withLearning, printLearning } from '../bin/factory-learning.js';
 import { codexCostMicros, codexPricingFor } from '../bin/openai-cost-estimate.js';
@@ -66,7 +67,7 @@ function validateBreakdown(run, limits) {
     total = account(total, row);
   }
   const i = data.Implementer.attempts;
-  const r = data.Reviewer.attempts - (run.specRounds?.length ?? 0) + (run.unreviewed?.length ?? 0);
+  const r = data.Reviewer.attempts - (run.specRounds?.length ?? 0) - reviewFailures(run).length + (run.unreviewed?.length ?? 0);
   // A reserve can leave no allowance even for the first planning call.
   const beforeLaunch = run.phase === 'budget' && !i && run.planningRepairs === 0
     && (run.analysis ? !data.Architect.attempts && !analysisShare(allowance(limits, run, 'Architect'), limits)
@@ -135,6 +136,17 @@ function dispatch(cwd, adapter, { language, ...request }, timeout) {
     throw Error('Invalid reply');
   }
   return reply;
+}
+
+// An internal error is logged by its fixed code or, if it carries none, by a plain message that holds no data.
+function failureReason(error) {
+  if (typeof error?.diagnostic?.reason === 'string') return error.diagnostic.reason;
+  return typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(error.code) ? error.code : 'ERROR';
+}
+
+function safeMessage(error) {
+  const message = error?.message;
+  return typeof message === 'string' && /^[A-Za-z][A-Za-z0-9 .:,'()\/-]{0,100}$/.test(message) ? message : undefined;
 }
 
 function result(phase, run, next) {
@@ -361,7 +373,7 @@ function conduct(argv, {
       if (!supportsAnalysis(map.routes.Architect)) throw Error('Read-only analysis unavailable');
       const binary = installedProviders()[map.routes.Architect.provider];
       if (!binary) throw Error('Analysis provider missing');
-      parts.push('analysis-v1', decision.offerDigest, hash(readFileSync(coordinator)), binary);
+      parts.push('analysis-v1', decision.offerDigest, kitVersion(), binary);
     }
     const builtIn = roles.filter(role => map ? map.routes[role].provider === 'codex'
       : adapter === join(root, 'scripts/factory-codex-adapter.mjs'));
@@ -532,6 +544,18 @@ function conduct(argv, {
     return handoff(run, name, tier, commandPrefix);
   }
 
+  // Older releases ended a charged spec review without an accepted reply as `uncertain`, for good.
+  // Its cost is on record, so the reservation is closed and the review is asked once more.
+  if (state && automatic && resumeSynthesis === undefined && unacceptedSpecReview(run) && !readHold(cwd, name)) {
+    (run.specFailures ??= []).push({ attempt: run.specRounds.length, reason: 'REPLY_NOT_RECORDED' });
+    run.specRetry = run.byRole.Architect.attempts;
+    run.phase = 'review';
+    run.previous = 'Spec review reply was not accepted (REPLY_NOT_RECORDED). Asking once more.';
+    delete run.reserved;
+    save();
+    logFailure(cwd, name, { role: 'Reviewer', phase: 'spec-review', attempt: run.specRounds.length, reason: 'REPLY_NOT_RECORDED', retry: true });
+  }
+
   let synthesis;
   if (resumeSynthesis !== undefined) {
     const uk = context.language === 'uk';
@@ -627,8 +651,10 @@ function conduct(argv, {
     }));
     const started = now();
     let diagnostic;
-    const replies = analyze(route, requests, { cwd, timeout, onFailure(failure) {
+    const failures = [];
+    const replies = analyze(route, requests, { cwd, timeout, onFailure(failure, excerpt) {
       diagnostic ??= { provider: route.provider, role: 'Architect', ...failure };
+      failures.push({ ...failure, excerpt });
     } });
     rows.forEach((row, index) => {
       if (!row) return;
@@ -639,6 +665,12 @@ function conduct(argv, {
     const elapsed = now() - started;
     if (elapsed < 0 || !count(Math.ceil(elapsed))) throw Error('Invalid dispatch time');
     const { items, usage, over, sessions, proposals } = collectAnalysis(replies, share, pricing, journal, events);
+    for (const failure of failures) logFailure(cwd, name, { role: 'Architect', phase: 'analysis', ...failure });
+    for (const item of items) {
+      if (item.outcome === 'ok' || failures.some(failure => failure.slot === item.slot)) continue;
+      logFailure(cwd, name, { role: 'Architect', phase: 'analysis', slot: item.slot, tokens: item.tokens, costMicros: item.costMicros,
+        reason: item.invalidReason ?? (item.outcome === 'budget' ? 'OVER_SHARE' : 'NO_RESULT') });
+    }
     replies.forEach((reply, i) => recordCall(run, 'Architect', reply, i + 1));
     run.timeMs = Math.ceil(elapsed);
     run.taskBudget.charges.push({ role: 'Architect', ...usage, timeMs: run.timeMs, items });
@@ -738,7 +770,10 @@ function conduct(argv, {
     const spec = automatic && run.phase === 'review' && !run.approvedDigest;
     const role = spec ? 'Reviewer' : run.phase === 'review' ? 'Implementer' : run.phase;
     let code, progress, localEvidence, boundary;
-    if (spec && (draft(changeDir) !== run.revision || run.specRounds.at(-1) === run.byRole.Architect.attempts)) {
+    // One review per plan revision. A reply that could not be accepted earns exactly one more (`specRetry`).
+    const reviewedRevision = spec ? run.specRounds.filter(n => n === run.byRole.Architect.attempts).length : 0;
+    if (spec && (draft(changeDir) !== run.revision
+        || reviewedRevision > (run.specRetry === run.byRole.Architect.attempts ? 1 : 0))) {
       return result('blocked', run, 'Check plan revision');
     }
     if (automatic && role === 'Reviewer' && !spec) {
@@ -784,7 +819,12 @@ function conduct(argv, {
         continue;
       }
       progress = checkProgress(changeDir).text;
-      if (run.automation?.checks.length) {
+      // The reviewer is asked again about the same code: the passing evidence for exactly this code still holds.
+      const lastCheck = run.checkHistory?.at(-1);
+      const sameCode = run.reviewFailures?.at(-1) === round && lastCheck?.round === round && lastCheck.code === code
+        && !lastCheck.failed && !lastCheck.uncertain && Array.isArray(lastCheck.results);
+      if (sameCode && run.automation?.checks.length) localEvidence = evidenceNote(lastCheck.results);
+      if (run.automation?.checks.length && !sameCode) {
         if (inspect().binding !== binding) throw Error('Binding changed');
         const options = readVerifierConfig(cwd).options;
         let evidence;
@@ -953,11 +993,21 @@ function conduct(argv, {
             || code !== codeSnapshot(cwd, name);
         } catch { staleReview = true; }
       }
-      if (automatic && role === 'Reviewer' && !reply.usageOnly && text(reply.summary, 4096)) {
+      // A code review reply that names no verdict is no review. It must never stop a second review of the same code.
+      const noVerdict = providers && !spec && role === 'Reviewer' && !['APPROVE', 'REQUEST CHANGES'].includes(reply.verdict);
+      if (automatic && role === 'Reviewer' && !reply.usageOnly && !noVerdict && text(reply.summary, 4096)) {
         remember(run, spec ? 'spec-review' : 'review', reply.summary, code);
         run.reviewHistory.at(-1).verdict = reply.verdict;
         if (boundary) run.reviewHistory.at(-1).boundary = boundary;
       }
+      let specRejected;
+      let codeRejected;
+      // A charged code review without a usable reply may be asked for again: the automatic cycle only, never in a
+      // Codex phase schedule, at most 3 times for one implementation round and 6 times for the task.
+      const failedReviews = run.reviewFailures ?? [];
+      const codeRetryable = automatic && providers && !spec && role === 'Reviewer' && !run.phasePlan
+        && failedReviews.length < MAX_REVIEW_FAILURES
+        && failedReviews.filter(n => n === run.byRole.Implementer.attempts).length < 3;
       if (tokenStop || otherStop) {
         // A review stopped at the budget boundary has no accepted approval.
         const usable = !(automatic && role === 'Reviewer') && !reply.usageOnly && !overflow.size && (role !== 'Reviewer' || ['APPROVE', 'REQUEST CHANGES'].includes(reply.verdict));
@@ -969,27 +1019,44 @@ function conduct(argv, {
       } else if (staleReview) {
         run.phase = 'blocked';
         run.previous = 'Code or plan changed during review';
-      } else if (providers && reply.usageOnly) {
-        throw Error('Invalid reviewer response');
+      } else if (providers && reply.usageOnly && !spec) {
+        const invalid = Object.assign(Error('Invalid reviewer response'), { diagnostic: { reason: reply.invalidReason ?? 'INVALID_RESPONSE', exitCode: 0 } });
+        // The reviewer's own words go to the private failure log only: not enumerable, so they are never printed.
+        if (reply.excerpt) Object.defineProperty(invalid, 'excerpt', { value: reply.excerpt, enumerable: false });
+        if (!codeRetryable) throw invalid;
+        codeRejected = { reason: invalid.diagnostic.reason };
       } else if (overflow.size) {
         return handoff(run, name, tier, commandPrefix);
+      } else if (spec && (reply.usageOnly || !['APPROVE', 'REQUEST CHANGES'].includes(reply.verdict))) {
+        // The call is charged and on record, but its reply is no review. Keep the reason and decide below.
+        specRejected = { reason: reply.usageOnly ? reply.invalidReason ?? 'INVALID_RESPONSE' : 'INVALID_VERDICT', retry: true };
       } else if (providers && role === 'Reviewer' && !['APPROVE', 'REQUEST CHANGES'].includes(reply.verdict)) {
-        throw Error('Invalid reviewer verdict');
+        if (!codeRetryable) throw Object.assign(Error('Invalid reviewer verdict'), { diagnostic: { reason: 'INVALID_VERDICT', exitCode: 0 } });
+        codeRejected = { reason: 'INVALID_VERDICT' };
       } else if (automatic && role === 'Reviewer' && run.taskBudget.calls.slice(0, -1)
           .some(call => call.fingerprint === reply.agent)) {
         run.phase = spec ? 'planning-blocked' : 'blocked';
         run.previous = 'Independent review session required';
       } else if (spec) {
-        const digest = recordReview(cwd, name, changeDir, run.revision, reply, run.findings);
-        run.previous = reply.summary;
-        if (digest) {
-          run.approvedDigest = digest;
-          run.phase = 'review';
-        } else if (run.planningRepairs < 2) {
-          run.findings = reply.summary;
-          run.pendingFeedback = reply.summary;
-          run.phase = 'planning';
-        } else run.phase = 'planning-blocked';
+        let digest;
+        try {
+          digest = recordReview(cwd, name, changeDir, run.revision, reply, run.findings);
+        } catch (error) {
+          // The call is charged. Whatever went wrong while recording it, never leave it reserved.
+          const known = typeof error?.reason === 'string';
+          specRejected = { reason: known ? error.reason : 'REVIEW_RECORD_FAILED', retry: known && error.retry !== false };
+        }
+        if (!specRejected) {
+          run.previous = reply.summary;
+          if (digest) {
+            run.approvedDigest = digest;
+            run.phase = 'review';
+          } else if (run.planningRepairs < 2) {
+            run.findings = reply.summary;
+            run.pendingFeedback = reply.summary;
+            run.phase = 'planning';
+          } else run.phase = 'planning-blocked';
+        }
       } else if (role === 'Architect') {
         run.previous = feedback === '' ? reply.summary : 'Planning check failed';
         if (feedback && run.planningRepairs < 2) {
@@ -1008,6 +1075,46 @@ function conduct(argv, {
           run.approval = { plan: run.plan.digest, code, fingerprint: reply.agent, attempt: row.attempts };
         }
       }
+      if (specRejected) {
+        // The reviewer was paid and answered, but nothing can be recorded from the answer. Never leave the call
+        // reserved: keep the reason and the (bounded) answer, ask once more, then stop with the reason shown.
+        const retry = specRejected.retry && !run.phasePlan && run.specRetry === undefined;
+        (run.specFailures ??= []).push({ attempt: run.specRounds.length, reason: specRejected.reason,
+          ...(text(reply.summary, 4096) && { summary: reply.summary }) });
+        if (retry) {
+          run.specRetry = run.byRole.Architect.attempts;
+          run.phase = 'review';
+          run.previous = 'Spec review reply was not accepted (' + specRejected.reason + '). Asking once more.';
+        } else {
+          run.phase = 'planning-blocked';
+          run.previous = 'Spec review reply could not be accepted (' + specRejected.reason + ')';
+        }
+        delete run.reserved;
+        save();
+        logFailure(cwd, name, { role: 'Reviewer', phase: 'spec-review', attempt: run.specRounds.length, reason: specRejected.reason,
+          retry, tokens: reply.tokens, costMicros: reply.costMicros, excerpt: reply.excerpt ?? reply.summary });
+        if (retry) continue;
+        const stopped = handoff(run, name, tier, commandPrefix);
+        stopped.diagnostic = { provider: route.provider, role, reason: specRejected.reason, exitCode: 0 };
+        return stopped;
+      }
+      if (codeRejected) {
+        // The reviewer was paid and answered, but the answer is no verdict. The call stays on record as a failed
+        // review, not as a review round. Keep the reason and the (bounded) answer, ask once more for this round,
+        // then stop with the reason shown. The checkpoint rests at the review and never keeps the call reserved.
+        const round = run.byRole.Implementer.attempts;
+        (run.reviewFailures ??= []).push(round);
+        const retry = run.reviewFailures.filter(n => n === round).length === 1 && run.reviewFailures.length < MAX_REVIEW_FAILURES;
+        run.phase = 'Reviewer';
+        delete run.reserved;
+        save();
+        logFailure(cwd, name, { role: 'Reviewer', phase: 'review', attempt: row.attempts - priorReviews, reason: codeRejected.reason,
+          retry, tokens: reply.tokens, costMicros: reply.costMicros, excerpt: reply.excerpt ?? reply.summary });
+        if (retry) continue;
+        const stopped = result('blocked', run, 'The review reply could not be accepted (' + codeRejected.reason + ')');
+        stopped.diagnostic = { provider: route.provider, role, reason: codeRejected.reason, exitCode: 0 };
+        return stopped;
+      }
       delete run.reserved;
       save();
       // A final independent finding still counts when only the repair allowance ran out.
@@ -1017,6 +1124,9 @@ function conduct(argv, {
         if (!note(() => collectReviewFindings(cwd, name, reply.summary))) learning.recordingFailed = true;
       }
     } catch (error) {
+      logFailure(cwd, name, { role, phase: spec ? 'spec-review' : run.phase, attempt: run.byRole?.[role]?.attempts,
+        reason: failureReason(error), exitCode: error.diagnostic?.exitCode, deniedTools: error.diagnostic?.deniedTools,
+        excerpt: error.excerpt ?? safeMessage(error) });
       if (!recorded) note(() => journal?.callUnknown());
       if (synthesis && run.synthesisCheckpoint && error.synthesisUsage) {
         const measurement = { ...error.synthesisUsage, timeMs: Math.ceil(now() - started) };
@@ -1049,6 +1159,9 @@ export function runAgents(argv, options = {}) {
   const intakeFile = validName(name) && join(cwd, '.agents/factory/workflows', name + '.json');
   const known = intakeFile && existsSync(intakeFile);
   const invalid = 'Check provider map, adapter, intake, limits and checkpoint before continuing';
+  // The checkpoint is bound to the map, limits, intake and the kit's own provider code. Say which one is the likely cause.
+  const changed = 'The provider map, adapter files, limits, intake or the installed Factory release changed since this task started. '
+    + 'Restore them to continue this task, or start a new one. Installing a different kit release makes an unfinished task impossible to continue.';
   if (known) {
     try {
       const intake = read(intakeFile);
@@ -1078,8 +1191,11 @@ export function runAgents(argv, options = {}) {
   } catch (error) {
     learning.invalidStart = true;
     if (error instanceof PhaseUnavailable || error === designChanged) output = result('blocked', null, error.message);
-    else if (options.providers) output = result('blocked', null, invalid);
-    else throw error;
+    else if (options.providers) {
+      const binding = error?.message === 'Binding changed';
+      if (known) logFailure(cwd, name, { phase: 'continue', reason: binding ? 'BINDING_CHANGED' : 'CHECKPOINT_REFUSED' });
+      output = result('blocked', null, binding ? changed : invalid);
+    } else throw error;
   } finally {
     if (output) note(() => journal.finish(output.phase));
     end();

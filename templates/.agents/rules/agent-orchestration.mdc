@@ -4,7 +4,7 @@ alwaysApply: true
 ---
 
 New coding tasks use `.agents/commands/factory-prompt.md`.
-In ongoing or restored Standard/Strict chats, only the parent uses `.agents/commands/factory-prompt.md#ongoing-corrections` for user corrections (`npx agent-orchestrator-kit learning record-correction`) and suggestions. Skip Quick and delegated roles. Never restart intake or infer approval.
+In ongoing or restored Standard/Strict chats, only the parent uses `.agents/commands/factory-prompt.md#ongoing-corrections` for user corrections (`npx agentik-factory learning record-correction`) and suggestions. Skip Quick and delegated roles. Never restart intake or infer approval.
 
 Read `.agents/orchestrator.yaml`, skill `agent-orchestration` and sibling rules `session-handoff`, `cli-via-npm` (npx only).
 Explore read-only. Design brief+assets only. Apply needs Approve if `require_spec_review`. Small changes use `/opsx:quick <name>` (propose+light review+apply).
@@ -23,11 +23,11 @@ The parent `/opsx:*` session is the **conductor**. Delegation is differentiated 
 | Apply + design brief/Figma/image | `design-implementer` | mandatory on signal |
 | Apply: ≥ 2 independent tasks, no shared files, or explicit request | `code-writer` / `test-writer` | optional |
 | Apply pre-PR | `code-reviewer` | optional |
-| `/opsx:archive` (fallback) | — terminal/CI: `npx agent-orchestrator-kit archive <name>` | CLI; subagent forbidden (`spec-archiver` = CLI-failure fallback only) |
+| `/opsx:archive` (fallback) | — terminal/CI: `npx agentik-factory archive <name>` | CLI; subagent forbidden (`spec-archiver` = CLI-failure fallback only) |
 
 ## Session
-Start: honor pasted `/opsx:*` → `npx agent-orchestrator-kit handoff <name> --restore` (canonical briefing; `status` when you need gates). Read `handoff.md` only if the restore CLI failed; spawn `session-handoff` restore **only if** both are unavailable (Amp: isolated `subagent-session-handoff`). Then spawn the phase specialist isolated. Free-form continue → `Handoff.next_command`.
+Start: honor pasted `/opsx:*` → `npx agentik-factory handoff <name> --restore` (canonical briefing; `status` when you need gates). Read `handoff.md` only if the restore CLI failed; spawn `session-handoff` restore **only if** both are unavailable (Amp: isolated `subagent-session-handoff`). Then spawn the phase specialist isolated. Free-form continue → `Handoff.next_command`.
 
-Exit HARD STOP: parent writes `handoff.md` → `npx agent-orchestrator-kit handoff <name>` (exit 0) → paste CLI stdout as one fenced `/opsx:*` prompt (green apply: the single archive line for a terminal). `session-handoff` persist only if the CLI failed. Do not start the next phase here.
+Exit HARD STOP: parent writes `handoff.md` → `npx agentik-factory handoff <name>` (exit 0) → paste CLI stdout as one fenced `/opsx:*` prompt (green apply: the single archive line for a terminal). `session-handoff` persist only if the CLI failed. Do not start the next phase here.
 
 Never mix propose+apply (except `/opsx:quick`). No `src/` in explore/design/review. Skip live Figma during apply when a brief exists.

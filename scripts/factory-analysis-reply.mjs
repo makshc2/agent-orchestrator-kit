@@ -58,3 +58,24 @@ export function normalizeAnalysisReply(reply) {
   }
   return invalidReason ? { invalidReason } : { summary: reply.summary };
 }
+
+export const reviewReplySchema = {
+  type: 'object',
+  properties: {
+    summary: { type: 'string', description: 'One line per task. At most 4096 characters.' },
+    verdict: { type: 'string', enum: ['APPROVE', 'REQUEST CHANGES'] },
+  },
+  required: ['summary', 'verdict'],
+  additionalProperties: false,
+};
+
+// A reviewer answer has the same summary limits as an analysis answer plus a verdict.
+// The reason stays a fixed category; the raw answer is never kept.
+export function normalizeReviewReply(reply) {
+  if (!closed(reply, ['summary']) && !closed(reply, ['summary', 'verdict'])) return { invalidReason: 'INVALID_RESPONSE_FIELDS' };
+  const { verdict, ...rest } = reply;
+  const answer = normalizeAnalysisReply(rest);
+  if (answer.invalidReason) return answer;
+  // An unknown verdict is not a verdict: the conductor receives a summary without one and refuses it.
+  return ['APPROVE', 'REQUEST CHANGES'].includes(verdict) ? { ...answer, verdict } : answer;
+}

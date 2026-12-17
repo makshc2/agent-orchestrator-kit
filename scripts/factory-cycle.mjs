@@ -52,17 +52,40 @@ export function draft(dir) {
   return hash(JSON.stringify([designDigest(dir), inputs]));
 }
 
+// A reply that cannot become a review record. The reason is a fixed category and never quotes the reply.
+// A retryable reason means the reviewer may answer again; the plan itself is unchanged.
+export class SpecReviewRejected extends Error {
+  constructor(reason, retry = true) {
+    super('Spec review reply could not be accepted');
+    this.reason = reason;
+    this.retry = retry;
+  }
+}
+
+const TASK_LINE = /^(\d+\.\d+) \| (✓|✗) \| (.+)$/;
+
+// One line per task, in order. Harmless wrapping is dropped (a code fence, a bullet, blank lines,
+// control or format characters) but a missing, reordered or contradictory task verdict never passes.
+function reviewLines(summary, rows) {
+  const lines = summary.split(/\r?\n/)
+    .map(line => line.replace(/[\p{Cc}\p{Cf}]/gu, '').trim().replace(/^(?:[-*•]\s+)(?=\d+\.\d+ \|)/u, ''))
+    .filter(line => line && !line.startsWith('```'));
+  const tasksOnly = lines.filter(line => TASK_LINE.test(line));
+  if (lines.some(line => !TASK_LINE.test(line) && line.includes('✗'))) throw new SpecReviewRejected('REVIEW_FORMAT');
+  if (tasksOnly.length !== rows.length || !tasksOnly.every((line, index) => {
+    const match = TASK_LINE.exec(line);
+    return match[1] === rows[index][2] && match[3].trim();
+  })) throw new SpecReviewRejected('REVIEW_TASK_LINES');
+  return tasksOnly;
+}
+
 export function recordReview(cwd, name, dir, revision, reply, previous) {
-  check(draft(dir) === revision);
+  if (draft(dir) !== revision) throw new SpecReviewRejected('PLAN_CHANGED', false);
   const approved = reply.verdict === 'APPROVE';
   const { rows } = tasks(dir);
-  const lines = reply.summary.trim().split(/\r?\n/);
-  check(lines.length === rows.length && lines.every((line, index) => {
-    const match = /^(\d+\.\d+) \| (✓|✗) \| (.+)$/.exec(line);
-    return match && match[1] === rows[index][2] && match[3].trim() && !/[\p{Cc}\p{Cf}]/u.test(line);
-  }));
+  const lines = reviewLines(reply.summary, rows);
   const blockers = lines.filter(line => line.includes(' | ✗ | '));
-  check(approved === !blockers.length);
+  if (approved !== !blockers.length) throw new SpecReviewRejected('REVIEW_VERDICT_MISMATCH');
   const review = ['# Spec Review', '', '**Verdict:** ' + reply.verdict, '', '## Task verdicts', ...lines,
     '', '## Checklist', 'Consistency / main specs / scope / task contracts', ...lines,
     '', '## Previous findings', ...(previous ? previous.split('\n').map(line => '> ' + line) : ['none — first review cycle'])];
@@ -72,7 +95,9 @@ export function recordReview(cwd, name, dir, revision, reply, previous) {
     review.push('', '## Findings', '### Blocker', ...blockers, '### Major', '### Minor', '', '## Required Before Apply', ...blockers);
   }
   replace(join(dir, 'review.md'), review.join('\n') + '\n');
-  check(runKit(cwd, 'gate-check', '--review-md', name).status === 0 && draft(dir) === revision);
+  if (runKit(cwd, 'gate-check', '--review-md', name).status !== 0 || draft(dir) !== revision) {
+    throw new SpecReviewRejected('REVIEW_RECORD_REJECTED', false);
+  }
   return approved ? readPlan(dir).digest : null;
 }
 
@@ -130,7 +155,14 @@ export function currentDiagnostic(cwd, name, run) {
 // intact, omit already recorded approvals and never forward full transcripts.
 export function handoffContext(dir, run, role, previous, spec, diagnostic) {
   if (role === 'Architect') return previous;
-  if (spec) return run.findings ? 'Recheck prior findings in review.md against the revised plan.' : null;
+  if (spec) {
+    const attempt = run.byRole?.Architect?.attempts;
+    // The previous reply for this same plan revision could not be accepted. Name the format once more.
+    const again = run.specRetry === attempt && run.specRounds?.includes(attempt);
+    return [run.findings ? 'Recheck prior findings in review.md against the revised plan.' : null,
+      again ? 'Your previous reply could not be accepted. Answer with one line per task in tasks.md order, exactly N.N | ✓ | reason (✗ for a blocker), no other text. Use REQUEST CHANGES only when at least one line is ✗.' : null]
+      .filter(Boolean).join(' ') || null;
+  }
   const { rows, text } = tasks(dir);
   const open = rows.slice(0, -1).filter(row => row[1] === ' ');
   const focus = open.length ? open.map(row => row[2]).join(', ') : 'none';
@@ -177,7 +209,10 @@ export function handoffContext(dir, run, role, previous, spec, diagnostic) {
     }
   }
   const paths = [...files].join(', ');
-  const hint = [title, 'Open task IDs (excluding verification) ' + (focus.length <= 640 ? focus : 'see tasks.md'),
+  // The previous review reply for this same round could not be accepted. Name the format once more.
+  const again = !work && run.reviewFailures?.at(-1) === run.byRole.Implementer.attempts
+    ? 'Your previous review reply could not be accepted. Return the required result only: a summary and a verdict, APPROVE or REQUEST CHANGES.' : null;
+  const hint = [again, title, 'Open task IDs (excluding verification) ' + (focus.length <= 640 ? focus : 'see tasks.md'),
     ...(paths && paths.length <= 800 ? ['Relevant files ' + paths] : []),
     ...(hosted ? [work
       ? 'Factory runs project checks locally after handoff. Run focused unit tests if possible. Do not repeat browser, build or full suite in the sandbox. Address the supplied findings even if ordinary tasks are checked. Leave [factory-verify] unchecked.'

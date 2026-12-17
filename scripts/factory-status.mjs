@@ -9,11 +9,12 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { codexPricingFor } from '../bin/openai-cost-estimate.js';
 import {
-  advisoryBudget, analysisConsent, analysisReport, checkBudget, normalizeLimits, validateAnalysis, validateCharges,
+  advisoryBudget, analysisConsent, analysisReport, checkBudget, normalizeLimits, unacceptedSpecReview, validateAnalysis, validateCharges,
 } from './factory-task-budget.mjs';
 import { codexEstimate, quickEstimate, spending } from './factory-usd.mjs';
+import { readFailures } from './factory-failure-log.mjs';
 
-export const INSTALLED_PREFIX = 'npx agent-orchestrator-kit factory ';
+export const INSTALLED_PREFIX = 'npx agentik-factory factory ';
 export const SCRIPT_PREFIX = 'node scripts/factory-workflow.mjs ';
 export const HOLD_KINDS = ['pause', 'stop'];
 export const AGENT_ROLES = ['Architect', 'Implementer', 'Reviewer'];
@@ -27,7 +28,7 @@ export function validName(name) {
 // Every action names a literal command, so the direct scripts and the installed CLI each get their own spelling.
 function commands(name, prefix, tier, providers) {
   const script = prefix === SCRIPT_PREFIX;
-  const kit = script ? 'node bin/agent-orchestrator.js ' : 'npx agent-orchestrator-kit ';
+  const kit = script ? 'node bin/agent-orchestrator.js ' : 'npx agentik-factory ';
   return {
     name, cmd: action => prefix + action + ' ' + name,
     verify: prefix + 'verify ' + name + (tier === 'Strict' ? ' --reviewed' : ''),
@@ -126,7 +127,9 @@ export function operatorStatus({
   const finished = m[finishKey] ?? finishKey;
   const recoverable = useAgents && ['review', 'Implementer', 'Reviewer', 'verify'].includes(agents.budgetResume);
   const automatic = workflow.prompt?.cycle === 1;
-  const continuation = automatic && ((useAgents && ['review', 'verify'].includes(key)) || key === 'verified');
+  // A charged spec review without an accepted reply can be asked once more with the same command.
+  const continuation = automatic && ((useAgents && ['review', 'verify'].includes(key)) || key === 'verified'
+    || (useAgents && unacceptedSpecReview(agents)));
   const incomplete = automatic && useAgents && key === 'blocked' && Array.isArray(agents.incomplete)
     && agents.incomplete.length && agents.incomplete.every(id => typeof id === 'string' && /^\d+\.\d+$/.test(id));
   const rejected = automatic && useAgents && key === 'blocked' && agents.reviewRejected === true;
@@ -190,7 +193,9 @@ export function operatorStatus({
           + (c.english ? 'If one is running in another terminal, wait; if none is, ' : m.waitCheck) + stale,
     };
   }
-  if (workflow?.prompt?.analysisDecision?.answer === 'yes' && workflow.phase === 'proposal'
+  // Deep planning is already paid for when only the spec review reply was lost: that one call may be asked again.
+  const reviewRetry = useAgents && unacceptedSpecReview(agents);
+  if (workflow?.prompt?.analysisDecision?.answer === 'yes' && workflow.phase === 'proposal' && !reviewRetry
       && (!agents || key === 'uncertain' || key === 'planning-blocked' || (key === 'budget' && !recoverable))) {
     const recovery = agents?.synthesisCheckpoint && !hold && key !== 'budget';
     const continueSynthesis = c.cmd('prompt --continue') + ' --resume-synthesis --json';
@@ -568,7 +573,11 @@ export function statusReport(cwd, name, options = {}) {
     found = { workflow: 'unreadable', agents: null, hold: null };
   }
   const command = found.call === 'alive' ? load(store(cwd, 'running', name))?.command : null;
-  return reportFromSnapshot(name, found, command, options);
+  const report = reportFromSnapshot(name, found, command, options);
+  // The reasons Factory recorded for failed calls (no provider text): see .agents/factory/failures/NAME.jsonl.
+  const failures = validName(name) ? readFailures(cwd, name) : [];
+  if (failures.length) report.failures = failures;
+  return report;
 }
 
 export function reportFromSnapshot(name, found, command, options) {

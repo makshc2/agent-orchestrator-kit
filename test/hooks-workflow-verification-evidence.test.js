@@ -421,6 +421,38 @@ test('verification waits for a formatter lease and a concurrent write is not reu
   }
 });
 
+test('a test runner cache under node_modules is not a concurrent write, but other writes and source edits are named', async t => {
+  const plain = { ...options, environmentNames: [] };
+  const { dir, ids } = await makeProject(yaml({ command: 'node cache.cjs', options: plain }));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await writeFile(join(dir, '.gitignore'), 'node_modules/\nignored.txt\n');
+  const script = (name, body) => writeFile(join(dir, name), "const fs = require('node:fs');\n" + body);
+  await mkdir(join(dir, 'node_modules', 'demo'), { recursive: true });
+  await writeFile(join(dir, 'node_modules', 'demo', 'index.js'), 'one');
+  // Vitest keeps its results next to the dependencies and rewrites them on every run.
+  await script('cache.cjs', "fs.mkdirSync('node_modules/.vite/vitest/abc', { recursive: true });"
+    + "fs.writeFileSync('node_modules/.vite/vitest/abc/results.json', String(Date.now()));"
+    + "fs.mkdirSync('node_modules/.cache/x', { recursive: true }); fs.writeFileSync('node_modules/.cache/x/y', String(Date.now()));");
+  await script('other.cjs', "fs.writeFileSync('node_modules/demo/extra.txt', String(Date.now()));");
+  await script('source.cjs', "fs.appendFileSync('src/a.js', 'x');");
+  await git(dir, ['add', '.']);
+  await git(dir, ['commit', '-m', 'scripts', '--quiet']);
+  const first = await verify(dir, ids);
+  assert.equal(first.record.status, 'full', first.reason);
+  assert.equal(first.record.unstable, false);
+  assert.equal(first.drift, undefined);
+  assert.equal((await verify(dir, ids)).reused, true);
+  for (const [command, named] of [['node other.cjs', 'node_modules/demo/extra.txt'], ['node source.cjs', 'src/a.js']]) {
+    await writeFile(join(dir, '.agents', 'orchestrator.yaml'), yaml({ command, options: plain }));
+    const raced = await verify(dir, ids);
+    assert.equal(raced.record.unstable, true, command);
+    assert.equal(raced.record.reusable, false);
+    assert.ok(raced.drift.includes(named), command + ' ' + JSON.stringify(raced.drift));
+    assert.ok(raced.drift.length <= 20);
+    assert.ok(!('drift' in raced.record));
+  }
+});
+
 test('PR evidence pilot: real verification, Quick reuse, dirty edits and failure', async () => {
   const cli = fileURLToPath(new URL('../bin/agent-orchestrator.js', import.meta.url));
   const { dir, ids } = await makeProject(yaml({ command: 'node probe.cjs', options }));

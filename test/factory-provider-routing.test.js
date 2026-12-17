@@ -185,7 +185,8 @@ for (const change of ['model', 'adapter']) {
       return f.start();
     } });
     assert.equal(output.phase, 'blocked');
-    assert.match(output.next, /map.*checkpoint/);
+    // A changed map or adapter is named as the likely cause, not the generic refusal.
+    assert.match(output.next, /provider map, adapter files, limits, intake or the installed Factory release changed/);
     assert.equal(read(f.checkpoint).phase, 'Reviewer');
     assert.deepEqual(f.journal().calls.map(c => c.executor), ['grok']);
     assert.deepEqual(f.journal().calls[0].tokens, { state: 'reported', total: 7, in: 5, out: 2 });
@@ -615,9 +616,11 @@ for (const priced of [true, false]) {
     mkdirSync(join(f.state, 'agents'));
     f.approve();
     put(join(f.cwd, 'models_cache.json'), { models: [] });
-    for (const index of [1, 2]) {
+    // The map is bound by its bytes, the kit by its release only.
+    assert.deepEqual(original.map(entry => Object.keys(entry)), [['path', 'sha256'], ['path', 'version']]);
+    for (const index of [0, 1]) {
       const previous = structuredClone(original);
-      previous[index].sha256 = 'f'.repeat(64);
+      if (index) previous[index].version = '0.0.0'; else previous[index].sha256 = 'f'.repeat(64);
       put(f.checkpoint, { ...legacy, binding: signature(previous) });
       assert.equal(f.run().phase, 'blocked');
       assert.equal(statusReport(f.cwd, 'demo').agents.phase, 'review');

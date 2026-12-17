@@ -80,7 +80,7 @@ def setup(report):
         template = bundle.extractfile("package/templates/" + LAUNCHER).read()
     command("npm", "install", "--prefix", "/kit", "--ignore-scripts", "--offline", "--no-fund",
             "--no-audit", str(tgz), "/deps/commander", "/deps/picocolors")
-    cli = "/kit/node_modules/.bin/agent-orchestrator-kit"
+    cli = "/kit/node_modules/.bin/agentik-factory"
     project = WORK / "generated"
     project.mkdir()
     os.chdir(project)
@@ -416,7 +416,7 @@ def versions():
     return {**packages, "node": command("node", "--version").strip(),
             "npm": command("npm", "--version").strip(),
             "chrome": command("/opt/google/chrome/chrome", "--version").strip(),
-            "kit": read(Path("/kit/node_modules/agent-orchestrator-kit/package.json"))["version"]}
+            "kit": read(Path("/kit/node_modules/agentik-factory/package.json"))["version"]}
 
 
 def local_success(report):

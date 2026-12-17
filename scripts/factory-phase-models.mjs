@@ -1,4 +1,4 @@
-import { retryPlan, maxRounds } from './factory-retries.mjs';
+import { retryPlan, maxRounds, reviewFailures } from './factory-retries.mjs';
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -226,18 +226,22 @@ function verifyCall(row, call, meter, evidence) {
 }
 
 // Each spec review records which Architect attempt produced its input.
-// Failed Tier 1 checks can skip review of a revision, but never repeat it.
+// Failed Tier 1 checks can skip review of a revision, but never repeat it. The one exception is
+// `specRetry`: a reply that could not be accepted may be asked for once more for the same revision.
 export function callOrder(run) {
   const revisions = run.specRounds ?? [];
   const a = run.byRole.Architect.attempts;
   const first = run.analysis ? 2 : 1;
-  check(count(a) && a <= first + 2 && Array.isArray(revisions) && revisions.length <= 3);
+  const retry = run.specRetry;
+  check(retry === undefined || (count(retry) && retry >= first && retry <= a && !Object.hasOwn(run, 'phasePlan')));
+  check(count(a) && a <= first + 2 && Array.isArray(revisions) && revisions.length <= (retry === undefined ? 3 : 4));
   let spec = 0;
   const planning = [];
   for (let attempt = 1; attempt <= a; attempt++) {
     planning.push({ role: 'Architect', attempt });
     if (attempt >= first && revisions[spec] === attempt) {
       planning.push({ role: 'Reviewer', attempt: ++spec, spec: true });
+      if (retry === attempt && revisions[spec] === attempt) planning.push({ role: 'Reviewer', attempt: ++spec, spec: true });
     }
   }
   check(spec === revisions.length && spec <= run.byRole.Reviewer.attempts);
@@ -250,18 +254,21 @@ export function callOrder(run) {
       && skipped.every((n, j) => count(n) && n > (skipped[j - 1] ?? 0)
         && n <= run.byRole.Implementer.attempts && n <= run.repairs));
   }
+  // Each round is one implementation, then its code reviews: a call whose reply could not be used (`reviewFailures`)
+  // comes first, the review that counts last. A partial implementation has no counted review, only such failed calls.
+  const failed = reviewFailures(run);
   return index => {
     if (index < planning.length) return planning[index];
-    const position = index - planning.length;
-    let offset = 0;
-    for (const n of skipped) {
-      if (position < 2 * n - 1 - offset) break;
-      offset++;
+    let position = index - planning.length;
+    let ordinal = 0;
+    for (let round = 1; ; round++) {
+      if (position === 0) return { role: 'Implementer', attempt: round, round };
+      position--;
+      const calls = failed.filter(n => n === round).length + (skipped.includes(round) ? 0 : 1);
+      if (position < calls) return { role: 'Reviewer', attempt: ordinal + position + 1, round };
+      position -= calls;
+      ordinal += calls;
     }
-    const round = Math.floor((position + offset) / 2) + 1;
-    return (position + offset) % 2
-      ? { role: 'Reviewer', attempt: round - offset, round }
-      : { role: 'Implementer', attempt: round, round };
   };
 }
 
@@ -275,7 +282,7 @@ export function validatePhaseCalls(run, intake) {
   const attempts = role => byRole[role].attempts;
   const a = attempts('Architect');
   const i = attempts('Implementer');
-  const r = attempts('Reviewer') - (run.specRounds?.length ?? 0) + (run.unreviewed?.length ?? 0);
+  const r = attempts('Reviewer') - (run.specRounds?.length ?? 0) - reviewFailures(run).length + (run.unreviewed?.length ?? 0);
   const at = callOrder(run);
   check([a, i, r].every(count) && a <= (plan.enhanced ? 4 : 3) && i <= maxRounds(run, plan) + 1 && r <= i && i - r <= 1);
   const activePlan = retryPlan(run);

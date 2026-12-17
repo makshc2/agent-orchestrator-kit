@@ -10,7 +10,7 @@ import { listPrimaryRecords } from '../store.js';
 import { PROOF_MARKER } from './learning-proof.js';
 import { resolveBinding, taskFiles } from '../binding.js';
 import { resolvePolicyOptions } from '../install.js';
-import { fingerprint, narrowTools } from './fingerprint.js';
+import { changedPaths, fingerprint, narrowTools } from './fingerprint.js';
 import { withLease } from './jobs.js';
 import { recordOutcome } from './outcomes.js';
 import { changeStore } from './stores.js';
@@ -286,6 +286,9 @@ export async function runVerification({
     const post = await fingerprint(projectDir, changeId, options);
     const drifted = pre.digest !== post.digest || post.unstable || !await authorized()
       || !tool || (Boolean(narrowCommand) && tool !== (await narrowTools(actual, process.env, projectDir))?.digest);
+    // What moved while the command ran, so a `concurrent-change` result can name the files that caused it.
+    const changed = pre.digest !== post.digest ? changedPaths(pre, post) : post.unstable ? post.changed ?? [] : [];
+    const drift = !drifted ? [] : changed.length ? changed : [tool ? '(inputs)' : '(tools)'];
     const outcome = buildTestOutcome({
       command: base,
       narrowCommand: narrowCommand ? actual : null,
@@ -339,6 +342,6 @@ export async function runVerification({
       },
     });
     if (persisted) proof?.send(changeId, key, record, ran);
-    return { ok: true, key, reused: false, record, reportLines: ran.lines, head: headBefore };
+    return { ok: true, key, reused: false, record, reportLines: ran.lines, head: headBefore, ...(drift.length && { drift }) };
   });
 }

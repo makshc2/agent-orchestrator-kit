@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
@@ -899,14 +900,15 @@ test('overflow keeps Tier 1 and capped stops while reporting only representable 
   }
 });
 
-test('a changed analysis coordinator blocks a saved enhanced run without dispatch or checkpoint migration', t => {
+test('a changed kit release blocks a saved enhanced run without dispatch or checkpoint migration', t => {
   const f = enhanced(t);
   assert.equal(f.invoke().phase, 'review');
   const saved = f.read(f.file);
   const original = fs.readFileSync;
   try {
-    fs.readFileSync = (path, ...args) => String(path).endsWith('/scripts/factory-analysis.mjs')
-      ? Buffer.from('changed coordinator') : original(path, ...args);
+    const kitPackage = new URL('../package.json', import.meta.url);
+    fs.readFileSync = (path, ...args) => [kitPackage.href, fileURLToPath(kitPackage)].includes(String(path))
+      ? JSON.stringify({ version: '0.0.1' }) : original(path, ...args);
     syncBuiltinESMExports();
     assert.equal(f.status().agents.phase, 'review');
     assert.equal(f.invoke({ start: f.start }).phase, 'blocked');

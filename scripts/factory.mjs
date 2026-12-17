@@ -12,6 +12,7 @@ import { withLease } from '../bin/hooks/workflow/jobs.js';
 import { classifyChecks } from '../bin/hooks/workflow/pr-report.js';
 import { fingerprint } from '../bin/hooks/workflow/fingerprint.js';
 import { readVerifierConfig, runVerification } from '../bin/hooks/workflow/evidence.js';
+import { logFailure } from './factory-failure-log.mjs';
 import { confirmedFailure, PROOF_MARKER } from '../bin/hooks/workflow/learning-proof.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -166,11 +167,12 @@ export async function intermediate([stage, name, ...extra], cwd = root, runner, 
     const tests = selection();
     const scope = tests ? 'narrowed' : 'full';
     const command = tests ? kitCommand.replace('test/*.test.js', tests.join(' ')) : baseCommand;
-    const { ok, record } = await runVerification({
+    const { ok, record, drift } = await runVerification({
       projectDir: cwd, ids, changeId: name, sessionId: session, taskId: task,
       ownerToken, transient: true,
       ...(tests && { narrowCommand: command, reason: 'Factory ' + stage }),
     });
+    if (drift?.length) logFailure(cwd, name, { phase: 'verify', reason: 'CONCURRENT_CHANGE', paths: drift });
     const verifier = readVerifierConfig(cwd);
     let passed = false;
     if (ok && record?.exitCode === 0 && verifier.ok && isDeepStrictEqual(verifier, verifierBefore)

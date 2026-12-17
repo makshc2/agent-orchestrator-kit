@@ -1,5 +1,5 @@
 {
-  "name": "agent-orchestrator-kit",
+  "name": "agentik-factory",
   "version": "0.27.2",
   "description": "Describe a coding task in chat, preview agents and costs, then approve a local OpenSpec workflow for Codex, Claude Code, Cursor or Amp Code.",
   "keywords": [
@@ -32,6 +32,7 @@
   },
   "type": "module",
   "bin": {
+    "agentik-factory": "bin/agent-orchestrator.js",
     "agent-orchestrator-kit": "bin/agent-orchestrator.js",
     "agent-orchestrator": "bin/agent-orchestrator.js"
   },
@@ -58,6 +59,9 @@
     "scripts/factory-retries.mjs",
     "scripts/factory-analysis.mjs",
     "scripts/factory-analysis-reply.mjs",
+    "scripts/factory-explicit-files.mjs",
+    "scripts/factory-failure-log.mjs",
+    "scripts/factory-task-name.mjs",
     "scripts/factory-timeout.mjs",
     "scripts/factory-auth.mjs",
     "scripts/factory-providers.mjs",

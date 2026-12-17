@@ -1,20 +1,20 @@
 ---
-description: Always invoke OpenSpec and agent-orchestrator-kit via npx/npm (Amp + Cursor PATH)
+description: Always invoke OpenSpec and agentik-factory via npx/npm (Amp + Cursor PATH)
 alwaysApply: true
 ---
 
 # CLI via npx / npm (Cursor + Amp)
 
-Amp Code і багато агентських shell **не мають** глобальних `openspec`, `agent-orchestrator-kit`, `rg` у PATH → exit **127**.  
+Amp Code і багато агентських shell **не мають** глобальних `openspec`, `agentik-factory`, `rg` у PATH → exit **127**.  
 Не викликай голі бінарні імена. Завжди з кореня репо (де є `package.json` / `node_modules/`):
 
 ## Обов’язкові форми
 
 | Замість (ламає Amp) | Використовуй |
 |---------------------|--------------|
-| `agent-orchestrator-kit status` | `npx agent-orchestrator-kit status` (або `npm run agent:status`, якщо script є) |
-| `agent-orchestrator-kit handoff` | `npx agent-orchestrator-kit handoff <name>` |
-| `agent-orchestrator-kit memory-setup` | `npx agent-orchestrator-kit memory-setup` |
+| `agentik-factory status` | `npx agentik-factory status` (або `npm run agent:status`, якщо script є) |
+| `agentik-factory handoff` | `npx agentik-factory handoff <name>` |
+| `agentik-factory memory-setup` | `npx agentik-factory memory-setup` |
 | `openspec list` | `npx openspec list` (або `npm run openspec:list`) |
 | `openspec validate --strict` | **ніколи без цілі** → `npx openspec validate <name> --strict --type change` |
 | `openspec validate --all --strict` | `npx openspec validate --all --strict` (або `npm run openspec:validate` / `verify:openspec`) |
@@ -24,7 +24,7 @@ Amp Code і багато агентських shell **не мають** глоб
 ## Session start
 
 ```bash
-npx agent-orchestrator-kit status
+npx agentik-factory status
 npx openspec list
 ```
 

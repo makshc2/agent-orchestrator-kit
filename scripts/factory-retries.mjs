@@ -59,6 +59,19 @@ export function retryCounts(run, limits) {
   return { repairs, completions, maxRepairs: policy.maxRepairs, maxCompletions: policy.completions };
 }
 
+// A code review whose reply could not be used is charged, recorded here (the implementation round, once per call)
+// and asked again. Such a call is not a review round: every count that compares reviews with implementations
+// leaves it out. At most 3 per round and 6 per task, only in the automatic cycle without a Codex phase schedule.
+export const MAX_REVIEW_FAILURES = 6;
+export function reviewFailures(run) {
+  const failed = run.reviewFailures ?? [];
+  check(Array.isArray(failed) && failed.length <= MAX_REVIEW_FAILURES
+    && (failed.length === 0 || (Array.isArray(run.specRounds) && !Object.hasOwn(run, 'phasePlan')))
+    && failed.every((n, j) => Number.isSafeInteger(n) && n >= 1 && n >= (failed[j - 1] ?? 1)
+      && n <= run.byRole.Implementer.attempts && failed.filter(m => m === n).length <= 3));
+  return failed;
+}
+
 export function maxRounds(run, limits) {
   const counts = retryCounts(run, limits);
   return counts.maxRepairs + counts.maxCompletions;

@@ -49,8 +49,8 @@ function withBlock(text) {
 function withVersion(text, version) {
   // Only the two banner forms written by the templates; project prose is never rewritten.
   return text
-    .replace(/^(> agent-orchestrator-kit v)\d+\.\d+\.\d+/m, `$1${version}`)
-    .replace(/^(> Powered by \[agent-orchestrator-kit\]\([^)]*\) v)\d+\.\d+\.\d+/m, `$1${version}`);
+    .replace(/^(> (?:agentik-factory|agent-orchestrator-kit) v)\d+\.\d+\.\d+/m, `$1${version}`)
+    .replace(/^(> Powered by \[(?:agentik-factory|agent-orchestrator-kit)\]\([^)]*\) v)\d+\.\d+\.\d+/m, `$1${version}`);
 }
 
 export function refreshRootInstructions(projectDir, version) {

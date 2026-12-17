@@ -57,7 +57,7 @@ export function analyze(route, request, { cwd, timeout, onFailure }) {
   if (!Array.isArray(replies) || replies.length !== slots.length) throw Error('Invalid analysis result');
   return replies.map((reply, index) => {
     if (!reply?.diagnostic) return reply;
-    onFailure?.({ slot: index + 1, ...reply.diagnostic });
+    onFailure?.({ slot: index + 1, ...reply.diagnostic }, reply.excerpt);
     return null;
   });
 }
@@ -75,7 +75,7 @@ if (process.argv[1] && resolve(process.argv[1]) === coordinator) {
     } else process.exitCode = 1;
   } catch (error) {
     if (process.argv[2] === 'worker' && error.diagnostic) {
-      process.stdout.write(JSON.stringify({ diagnostic: error.diagnostic }));
+      process.stdout.write(JSON.stringify({ diagnostic: error.diagnostic, excerpt: error.excerpt }));
     } else process.exitCode = 1;
   }
 }

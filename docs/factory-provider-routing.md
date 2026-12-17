@@ -13,15 +13,15 @@ After Standard or Strict intake, save a trusted JSON file such as `providers.jso
 Before running, check the working directory, project configuration, PATH, credentials and access to each chosen model. Factory sends the ticket, role instructions, OpenSpec path, previous feedback and remaining limits to the selected executors. Keep secrets out of the ticket and map. A provider can read project files and may retain data under its own policies.
 
 ```sh
-npx agent-orchestrator-kit factory run NAME --providers providers.json --limits limits.json
-npx agent-orchestrator-kit factory status NAME --live
+npx agentik-factory factory run NAME --providers providers.json --limits limits.json
+npx agentik-factory factory status NAME --live
 ```
 
 Use the same files when continuing. The first run writes a plan and stops for independent specification review. Follow the operator line after review. Each role starts in a fresh process in the same checkout. The approved OpenSpec files carry context across providers. Factory checks the plan before code work and blocks approval if the Reviewer returns the Implementer's session ID. Separate IDs alone cannot establish independence.
 
 ## Provider preferences
 
-Run `npx agent-orchestrator-kit factory providers --json` for the user order and CLI status without a model call. The following settings apply across projects to new prompts.
+Run `npx agentik-factory factory providers --json` for the user order and CLI status without a model call. The following settings apply across projects to new prompts.
 
 | Command after `factory providers` | Selection |
 | --- | --- |
@@ -29,7 +29,7 @@ Run `npx agent-orchestrator-kit factory providers --json` for the user order and
 | `codex,claude` | Prefer Codex, allow Claude, skip Cursor entirely |
 | `--reset` | Restore session detection and the built-in order |
 
-The list lives in `$XDG_CONFIG_HOME/agent-orchestrator-kit/factory-providers.json` or `~/.config/agent-orchestrator-kit/factory-providers.json`. A role may explicitly select any permitted, authenticated CLI. Updating settings does not reroute existing tasks. The list does not configure the separate direct `factory run` command.
+The list lives in `$XDG_CONFIG_HOME/agentik-factory/factory-providers.json` or `~/.config/agentik-factory/factory-providers.json`. A role may explicitly select any permitted, authenticated CLI. Updating settings does not reroute existing tasks. The list does not configure the separate direct `factory run` command.
 
 ## Login checks
 
@@ -108,6 +108,10 @@ With `--providers`, a completed call can have trustworthy usage even if its answ
 - For a paired built-in Codex Reviewer, a successful CLI completion with validated input, output and optional cached input counters permits one estimate at the frozen rates even when the answer file is invalid. The adapter reports a null price and the conductor computes the estimate. A legacy total alone leaves cost unknown. Neither response can authorize a verdict or a repair.
 - Direct Grok and the single `--adapter` mode retain their existing response protocol.
 
+The plan check before implementation (the spec review) is the exception to "rejects the verdict and stops". Its answer is a recorded decision, so Factory asks once more for the same plan revision when the answer cannot be recorded: no usable summary, no `N.N | ✓ | reason` line for each task in order, or a verdict that contradicts the ✗ lines. Both calls are charged and counted. If the second answer fails too, the run stops at `planning-blocked` with the reason in `diagnostic`. It is never left `uncertain`. A checkpoint that older releases left `uncertain` after a charged spec review is converted on `prompt --continue NAME` (the checkpoint must belong to the installed kit build, see `blocked` below).
+
+The code review is asked again the same way when the reviewer's answer is no verdict: no usable result, a result without `APPROVE` or `REQUEST CHANGES`, or an answer that cannot be parsed. That call is charged and counted, but it is not a review round: the checkpoint lists it in `reviewFailures` and every comparison between implementations and reviews leaves it out. Factory asks once more about the same code, reuses the passing local check result for that code instead of running the checks again, and tells the reviewer that the previous reply could not be accepted. If the second answer fails too, the run stops with the reason in `diagnostic`. The checkpoint rests at the review, nothing stays reserved, and `prompt --continue NAME` asks again. At most 3 calls per implementation round and 6 per task can fail this way. After that an unusable answer ends as an `uncertain` call, as before. A Codex phase schedule keeps the stop described above.
+
 For example, suppose usage before review is 14 tokens and 18 costMicros. Cursor confirms 7 tokens and 9 costMicros but returns only the text `APPROVE` without a summary. Usage becomes 21 tokens and 27 costMicros. The Reviewer has one attempt and the event reports 7 tokens. Repeating the command cannot add another charge.
 
 If the recorded spend exceeds a cap or a capped metric is unknown, `budget` takes precedence. Otherwise the run stays `uncertain` for manual inspection, including when the reported amount exactly matches the remaining allowance. If neither counter is trustworthy and the answer is unusable, expect `uncertain` and an unknown event. Check provider records before reconciling the cost. Do not replay the call.
@@ -120,16 +124,35 @@ Check the immediate launch output. When available, `diagnostic` contains the pro
 |---|---|
 | `WORKSPACE_TRUST` | Open `cursor-agent` interactively in the exact working directory and inspect the project before deciding whether to trust it. Trust in a different checkout may not apply. |
 | `AUTH`, `ACCESS_DENIED`, `MODEL_ACCESS` | Check the active account, organization policy and model access. For Claude use `claude --safe-mode auth status`. |
-| `PERMISSION_DENIED` | Check the role's required actions and the allowed tools. |
+| `PERMISSION_DENIED` | Check the role's required actions and the allowed tools. A denied read-only call in an analysis slot or in the planning call does not discard the reply or its cost. `deniedTools` lists the tool names. To let a role read a file or folder outside the project, write its full path in the task (see [Files outside the project](#files-outside-the-project)). |
 | `BILLING`, `RATE_LIMIT` | Check the provider account and quota. |
 | `CLI_ARGUMENTS`, `ENOENT`, `EACCES` | Check the CLI version, executable, working directory and PATH. |
 | `NETWORK`, `ETIMEDOUT`, `SIGNAL`, `ENOBUFS` | Check connectivity, process limits, timeout and output size. |
 | `TEXT_BEFORE_JSON` | The result contains text before a summary object. Cursor can join progress updates and the final answer. Factory requests silent tool use and rejects mixed output. |
 | `PROCESS_FAILED`, `PROVIDER_ERROR`, `INVALID_RESPONSE` | No specific cause was recognized. Inspect local CLI logs and the response contract. |
 
+### Implementer permissions
+
+Claude runs in safe mode without answering prompts, so permissions come only from Factory. The Implementer gets `--permission-mode acceptEdits` (edits inside the project) and `Bash`, with `git commit|push|reset|clean|stash|rebase|checkout|restore`, `sudo` and `rm -rf` denied: commits and history stay with you. A denied call did not run, and the reply is still kept and checked from the files. The Reviewer reads only (`Read,Grep,Glob`).
+
+A Claude reply may open with a sentence or put the summary JSON in a code fence: Factory reads the summary object when it closes the text and holds nothing but `summary`. Cursor replies stay strict, because Cursor streams progress text into the same field. If a paid Claude implementation ends without any usable summary object, Factory keeps the call's tokens and cost, records the summary as missing and goes on to the checks and the code review: the result is judged from the files, not from the closing message. A call with no accounting at all still ends at `uncertain`.
+
+### Files outside the project
+
+Claude refuses reads outside the project when nobody can answer a prompt. A task can name such files: write the full path (`/home/me/Downloads/spec.pdf` or `~/Downloads/spec.pdf`) in the task text. For every Claude call of that task Factory then adds `--allowedTools Read(//path)`, so those files, and nothing else outside the project, become readable.
+
+- A file allows that file only. A folder allows everything below it (`Read(//dir/**)`), so write a folder only if the whole tree may be read.
+- The path must exist and is resolved through links first. Paths with spaces, commas or glob characters are skipped. At most 12 paths count.
+- Never allowed, even when named: system folders (`/etc`, `/proc`, `/sys`, `/dev`, `/boot`, `/root`, `/run`), `/`, your home folder or a parent of it, secret folders (`.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.config/gcloud|gh|op`, keyrings) and secret file names (`id_*`, `*.pem`, `*.key`, `.env*`, `.npmrc`, `credentials*` and similar).
+- Cursor, Grok and Codex keep their own sandbox rules. Writing outside the project is never granted.
+
+### Failure log
+
+Factory appends every failed or unusable call to `.agents/factory/failures/NAME.jsonl` (directory mode `0700`, file `0600`, 256 KiB cap, never followed through a link). A row has the time, role, slot, attempt, reason category, whether a retry follows, exit code, denied tool names, token and cost counters and a short excerpt (at most 1,500 characters) of what the provider printed or answered. The excerpt is the only place where provider output is kept. Factory never prints it, and `factory status NAME --json` shows the latest rows under `failures` without it. The file can hold fragments of the plan or of the reviewer's text, so treat it as private and delete it with the task. Writing the log never changes the outcome of a run.
+
 ### Recovery by phase
 
-- **blocked** — Check access, the map, adapter files, limits and checkpoint. Restore the original paths and contents before retrying a resumable step. The binding includes the map and adapter code. New automatic prompts also pin the selected CLI executable identities. For a reviewer identity collision or exhausted repairs, inspect the work manually.
+- **blocked** — Check access, the map, adapter files, limits and checkpoint. Restore the original paths and contents before retrying a resumable step. The binding includes the map, your own adapter files and the kit release (the version in its `package.json`), not the bytes of the kit's files. A fix inside one release does not end a running task. Installing a different release does, so finish or stop an unfinished task before running `update` to a new version. New automatic prompts also pin the selected CLI executable identities. For a reviewer identity collision or exhausted repairs, inspect the work manually.
 - **uncertain** — Inspect the reserved role, running processes, OpenSpec files and worktree changes. Reconcile any provider usage manually. Factory keeps the reservation and will not repeat the call or switch providers. Use the manual step from `factory status NAME`.
 - **verify** — Check the independent review and follow the verification command shown by Factory.
 

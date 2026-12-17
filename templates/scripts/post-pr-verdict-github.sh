@@ -2,7 +2,7 @@
 # ──────────────────────────────────────────────────────────────
 # Posts spec verifier verdict as a GitHub PR comment via gh CLI.
 #
-# Installed by agent-orchestrator-kit (init --ci github --spec-verify).
+# Installed by agentik-factory (init --ci github --spec-verify).
 #
 # Usage:  ./scripts/post-pr-verdict-github.sh
 # Env:    GH_TOKEN / GITHUB_TOKEN — provided by GitHub Actions
@@ -161,7 +161,7 @@ ${MISSING_TABLE}
 ${SCOPE_CREEP_TABLE}
 
 ---
-_AI Spec Verifier • agent-orchestrator-kit • Run: ${GITHUB_RUN_ID:-local}_"
+_AI Spec Verifier • agentik-factory • Run: ${GITHUB_RUN_ID:-local}_"
 
 TMP_BODY_FILE=$(mktemp)
 trap 'rm -f "$TMP_BODY_FILE"' EXIT

@@ -199,6 +199,15 @@ test('guided answers narrow later choices and cannot lower the risk floor', t =>
   assert.deepEqual(p.log(), []);
 });
 
+test('a request without a name gets one from the description and today\'s date, kept on later steps', t => {
+  const p = project(t);
+  const today = new Date();
+  const stamp = [today.getDate(), today.getMonth() + 1].map(n => String(n).padStart(2, '0')).join('-') + '-' + today.getFullYear();
+  const first = p.step({ description: 'Add Kerberos auth' });
+  assert.equal(first.request.name, 'kerberos-auth-' + stamp);
+  assert.equal(p.step(first.request).request.name, first.request.name);
+});
+
 test('JSON quotes each eligible task, ignores generic approval and requires a closed, explicit decision', t => {
   const p = project(t);
   const json = value => JSON.parse(p.run(['prompt', '--json'], JSON.stringify(value)));
@@ -852,7 +861,7 @@ test('localized launch reports retain runnable commands and replace blocked prov
   const report = { phase: 'planning-blocked', next: 'Inspect incomplete analysis', name: 'demo',
     operator: { operatorAction: 'Sprawdź analizę' } };
   assert.equal(launchReport(report, p.cwd).next, 'Sprawdź analizę');
-  const next = 'npx agent-orchestrator-kit factory resume demo';
+  const next = 'npx agentik-factory factory resume demo';
   assert.equal(launchReport({ ...report, next }, p.cwd).next, next);
 });
 

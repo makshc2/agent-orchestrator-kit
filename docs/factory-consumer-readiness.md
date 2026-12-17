@@ -19,7 +19,7 @@
 | Читання першого рішення з HEAD | Успіх | Успіх |
 | Тестовий запис у decisions і локальному Memory JSON | Знайдено для обох runtime | Знайдено для обох runtime |
 
-Пакет отримано з kit на базі `4ec7cfb` через `npm pack` із вимкненими lifecycle-скриптами. SHA-256 архіву `agent-orchestrator-kit-0.26.0.tgz` у цьому запуску — `c7d0d8591422108af7c90f1b73bac7a757c86dfb8b4d0353f52cb7801a38e2e3`. Це локальний архів, публікацію в реєстрі не перевіряли. Пакет і дві залежності встановлено окремо над кожним клоном, поза його маніфестами. Поточний каталог CLI — корінь відповідного клону. Перевірено шлях `node_modules/agent-orchestrator-kit/bin/agent-orchestrator.js` у кожному префіксі, зокрема в дочірньому процесі `npx` під час коміту. Залежності застосунків не встановлювали.
+Пакет отримано з kit на базі `4ec7cfb` через `npm pack` із вимкненими lifecycle-скриптами. SHA-256 архіву `agentik-factory-0.26.0.tgz` у цьому запуску — `c7d0d8591422108af7c90f1b73bac7a757c86dfb8b4d0353f52cb7801a38e2e3`. Це локальний архів, публікацію в реєстрі не перевіряли. Пакет і дві залежності встановлено окремо над кожним клоном, поза його маніфестами. Поточний каталог CLI — корінь відповідного клону. Перевірено шлях `node_modules/agentik-factory/bin/agent-orchestrator.js` у кожному префіксі, зокрема в дочірньому процесі `npx` під час коміту. Залежності застосунків не встановлювали.
 
 ## Фаза 1 · Git і MCP
 
@@ -130,7 +130,7 @@ probe() (
   cd "$tmp/$name"
   npm install --no-save --prefix "$PWD" "$pkg" "$tmp"/{commander-12.1.0,picocolors-1.1.1}.tgz
   export PATH="$PWD/node_modules/.bin:$PATH"
-  cli="$PWD/node_modules/agent-orchestrator-kit/bin/agent-orchestrator.js"
+  cli="$PWD/node_modules/agentik-factory/bin/agent-orchestrator.js"
   git clone -q --no-local --no-checkout "$src" project
   cd project
   git switch -q -c pilot "$base"
@@ -139,8 +139,8 @@ probe() (
   git remote set-url origin "https://$host/example/pilot.git"
   git rev-parse --short HEAD
   test "$(git rev-parse --show-toplevel)" = "$PWD"
-  test "$(realpath "$(command -v agent-orchestrator-kit)")" = "$cli"
-  kit() { agent-orchestrator-kit "$@"; }
+  test "$(realpath "$(command -v agentik-factory)")" = "$cli"
+  kit() { agentik-factory "$@"; }
   kit --version
   kit --help > ../help
   kit hooks --help > ../hooks
@@ -305,14 +305,14 @@ trial() (
   cp -R "$src/openspec/changes/$name" openspec/changes/
   npm install --offline --no-save --ignore-scripts --no-audit --no-fund "$pkg"
   git diff --exit-code -- package.json package-lock.json
-  test "$(realpath node_modules/.bin/agent-orchestrator-kit)" = "$PWD/node_modules/agent-orchestrator-kit/bin/agent-orchestrator.js"
-  npx --offline agent-orchestrator-kit --version
+  test "$(realpath node_modules/.bin/agentik-factory)" = "$PWD/node_modules/agentik-factory/bin/agent-orchestrator.js"
+  npx --offline agentik-factory --version
   npm test > "../$repo.log" 2>&1
   grep -E 'Test Files|Tests  ' "../$repo.log"
   tasks="openspec/changes/$name/tasks.md"
   sed -i "/^- \[x\] $last /s/\[x\]/[ ]/" "$tasks"
   printf '{"ticket":"pilot","files":%s,"quick":false,"local":true,"knownCheck":true,"highRisk":false}\n' "$files" > "../$repo.json"
-  factory() { npx --offline agent-orchestrator-kit factory "$1" "$name" "${@:2}"; }
+  factory() { npx --offline agentik-factory factory "$1" "$name" "${@:2}"; }
   factory intake "../$repo.json"
   factory start
   factory verify

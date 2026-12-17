@@ -18,7 +18,7 @@ Implement tasks from an OpenSpec change.
 <!-- aok-hooks:parent-delivery -->
 **Skill delivery (parent and writers):** after task selection, resolve the tech skills for the task's `Files:` (same lists as `code-writer`/`test-writer`).
 - Agent hooks disabled, or the native session id is unavailable → mandatory manual Read of every resolved skill path.
-- Agent hooks enabled → before implementing run `npx agent-orchestrator-kit hooks bind --change <name> --role implementer --task <id> --session <native-id>`. Take `<native-id>` from the `[aok-hooks] native session id:` line in the injected start context (authoritative); `hooks status --json` is advisory when several sessions share a worktree. Pass the printed single-use binding token in every child spawn prompt. Injected skill content counts only with a current same-context receipt (full contents, same session/agent, current digest); otherwise manually Read the path.
+- Agent hooks enabled → before implementing run `npx agentik-factory hooks bind --change <name> --role implementer --task <id> --session <native-id>`. Take `<native-id>` from the `[aok-hooks] native session id:` line in the injected start context (authoritative); `hooks status --json` is advisory when several sessions share a worktree. Pass the printed single-use binding token in every child spawn prompt. Injected skill content counts only with a current same-context receipt (full contents, same session/agent, current digest); otherwise manually Read the path.
 - The platform has no context-capable event → manual Read fallback.
 Report `Skills:` immediately after `Status:` as read (paths), injected (paths), or missing (paths). Delivery never proves compliance.
 <!-- /aok-hooks:parent-delivery -->
@@ -87,7 +87,7 @@ Report `Skills:` immediately after `Status:` as read (paths), injected (paths), 
    - Implement it in the parent session from its Files/Do/Done-when contract (subagent rules: see "Parent-driven apply" above)
    - Verify the task's Done-when condition actually holds
    - Mark the task complete in the tasks file: `- [ ]` → `- [x]` (the last pending task only after step 6.5)
-   - After each ticked box, each important decision and each `code-reviewer` verdict, save progress with `npx agent-orchestrator-kit checkpoint <name> --task <id> --done "<what finished>" --next "<next step>"`; add `--blocked "<blocker>"` or `--decision "<topic>: <text>"` when they apply (a decision is kept in `checkpoint.json` only: also list it under `## Decisions` at Session Exit). A failed checkpoint is reported and never blocks the session.
+   - After each ticked box, each important decision and each `code-reviewer` verdict, save progress with `npx agentik-factory checkpoint <name> --task <id> --done "<what finished>" --next "<next step>"`; add `--blocked "<blocker>"` or `--decision "<topic>: <text>"` when they apply (a decision is kept in `checkpoint.json` only: also list it under `## Decisions` at Session Exit). A failed checkpoint is reported and never blocks the session.
    - Continue to next task
 
    **STOP if:** the escape valve triggers (see above), an error or blocker is encountered (report and wait), or the user interrupts.
@@ -109,7 +109,7 @@ Report `Skills:` immediately after `Status:` as read (paths), injected (paths), 
    Display:
    - Tasks completed this session
    - Overall progress: "N/M tasks complete"
-   - If all done: show the archive command line `npx agent-orchestrator-kit archive <name> --sync` (terminal, after merge)
+   - If all done: show the archive command line `npx agentik-factory archive <name> --sync` (terminal, after merge)
    - If paused: explain why and wait for guidance
 
 **Output During Implementation**
@@ -136,7 +136,7 @@ Working on task 3/7: <task description>
 - [x] Task 2
 ...
 
-All tasks complete! After the PR is merged, archive from a terminal: `npx agent-orchestrator-kit archive <name> --sync`.
+All tasks complete! After the PR is merged, archive from a terminal: `npx agentik-factory archive <name> --sync`.
 ```
 
 **Output On Pause (Issue Encountered)**
@@ -163,7 +163,7 @@ What would you like to do?
 
 Close via the canonical Session Exit protocol in `.agents/rules/session-handoff.mdc`. Include task, build/lint and test status in Done (the `tests:` line from step 6.5). Never start archive in this apply chat.
 
-**Green apply** (every task `[x]`, build/lint green): write `## Blocked` as `none`, `## Next command` as the literal line `npx agent-orchestrator-kit archive <name> --sync` and `## Next role` as `none`. `handoff <name>` then prints only that line instead of a prompt — paste it as the one fenced block; it is run in a terminal after the PR is merged, so no new chat is needed. Otherwise keep `/opsx:apply <name>` (tasks remain) or `/opsx:propose <name>` (escape valve — record the gap in `## Blocked`).
+**Green apply** (every task `[x]`, build/lint green): write `## Blocked` as `none`, `## Next command` as the literal line `npx agentik-factory archive <name> --sync` and `## Next role` as `none`. `handoff <name>` then prints only that line instead of a prompt — paste it as the one fenced block; it is run in a terminal after the PR is merged, so no new chat is needed. Otherwise keep `/opsx:apply <name>` (tasks remain) or `/opsx:propose <name>` (escape valve — record the gap in `## Blocked`).
 
 **Guardrails**
 - Keep going through tasks until done or blocked

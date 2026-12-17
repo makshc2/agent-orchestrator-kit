@@ -21,7 +21,7 @@ const runAgents = (...args) => roles.runAgents(...args);
 const blockedRun = (...args) => roles.blockedRun(...args);
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const K = 'npx agent-orchestrator-kit ';
+const K = 'npx agentik-factory ';
 const P = INSTALLED_PREFIX;
 test('older automatic stops after the last repair do not suggest an unapproved verify', () => {
   const workflow = { phase: 'apply', tier: 'Standard', triage: { language: 'uk' },
@@ -162,7 +162,7 @@ test('operator status fixture table covers every state', () => {
     assert.equal(JSON.stringify(input), frozen, label);
     assert.doesNotMatch(JSON.stringify(status), /PRIVATE/, label);
     // Every action names a literal command or the private state directory, or says that nothing is left to run.
-    assert.match(operatorAction, /npx agent-orchestrator-kit \S|node (scripts|bin)\/\S|\.agents\/factory\/|nothing left to run/, label);
+    assert.match(operatorAction, /npx agentik-factory \S|node (scripts|bin)\/\S|\.agents\/factory\/|nothing left to run/, label);
     if (running === true) assert.ok(!required && operatorAction.startsWith('none: '), label);
     // An unclosed record is never shown as stopped, and its way out is always the literal resume command.
     if (input.open === true || input.call === 'orphaned' || input.call === 'unproven') {
@@ -254,6 +254,23 @@ test('only an approved enhanced schedule triggers interrupted analysis guidance'
     workflow: { ...w('proposal', 'Strict'), prompt: { analysisDecision: { answer } } } });
   assert.match(step('yes').finished, /3\+1/);
   assert.equal(step('no').finished, 'intake');
+});
+
+test('a Deep planning task that lost only its spec review reply offers the same continue command', () => {
+  const workflow = { ...w('proposal', 'Strict'), triage: { language: 'en' },
+    prompt: { cycle: 1, analysisDecision: { answer: 'yes' }, limits: { repairs: 2, costMicros: 10000000 } } };
+  const stuck = () => ({ ...a('uncertain', 'Reviewer'), specRounds: [2],
+    byRole: { Architect: { attempts: 2 }, Implementer: { attempts: 0 }, Reviewer: { attempts: 1 } },
+    taskBudget: { charges: [{ role: 'Architect' }, { role: 'Architect' }, { role: 'Reviewer' }] },
+    usage: { tokens: 1000, costMicros: 326000 } });
+  const action = agents => operatorStatus({ name: 'demo', workflow, agents, call: 'gone' }).operatorAction;
+  assert.match(action(stuck()), /prompt --continue demo/);
+  assert.doesNotMatch(action(stuck()), /new task|new consent/i);
+  // Without a recorded charge the call may have been paid for twice, so the paid analysis is not asked again.
+  const unpaid = stuck();
+  unpaid.taskBudget.charges.pop();
+  assert.doesNotMatch(action(unpaid), /prompt --continue demo/);
+  assert.match(action({ ...stuck(), phase: 'planning-blocked', reserved: undefined }), /new task|new consent/i);
 });
 
 test('status reads without writing and reports unreadable state as unknown', t => {
@@ -817,7 +834,7 @@ test('status, watch, pause, stop and run work from the command line and always e
   assert.equal(stopped.status, 0);
   assert.equal(JSON.parse(stopped.stdout).hold, 'stop');
   assert.equal(stopped.stderr, JSON.parse(stopped.stdout).operator.line + '\n');
-  assert.match(stopped.stderr, /Operator stop is active \(pause and stop differ only in this label\): npx agent-orchestrator-kit factory resume demo lifts it\n$/);
+  assert.match(stopped.stderr, /Operator stop is active \(pause and stop differ only in this label\): npx agentik-factory factory resume demo lifts it\n$/);
   assert.equal(JSON.parse(cli('pause', 'demo').stdout).operator.operatorAction, HOLD('pause'));
   put('ticket.json', { ticket: 'PRIVATE-9', files: 4, quick: false, local: true, knownCheck: true, highRisk: false });
   const intake = cli('intake', 'other', 'ticket.json');
@@ -846,11 +863,11 @@ test('status, watch, pause, stop and run work from the command line and always e
     assert.deepEqual([shown.status, shown.stderr], [0, ''], JSON.stringify(mark));
     assert.match(shown.stdout, new RegExp('^Factory other: UNKNOWN \\(cannot tell whether a call is running\\) \\| phase: agents:review \\| .*'
       + ' An unclosed Factory call record \\(pid ' + dead + '\\) blocks run and verify for other, .* if none is, '
-      + 'npx agent-orchestrator-kit factory resume other closes the stale record and names the next step\n$'));
+      + 'npx agentik-factory factory resume other closes the stale record and names the next step\n$'));
     const stale = cli('run', 'other', '--adapter', 'adapter.mjs', '--limits', 'limits.json');
     assert.equal(stale.status, 1);
     assert.equal(JSON.parse(stale.stdout).next, 'An unclosed Factory call record exists for other and nothing proves that call has ended.'
-      + ' Nothing was changed. If no Factory command for it is running, npx agent-orchestrator-kit factory resume other closes the stale record');
+      + ' Nothing was changed. If no Factory command for it is running, npx agentik-factory factory resume other closes the stale record');
     assert.equal(stale.stderr, shown.stdout);
     assert.deepEqual(JSON.parse(readFileSync(join(cwd, OTHER), 'utf8')), mark);
     const resumed = cli('resume', 'other');
@@ -861,7 +878,7 @@ test('status, watch, pause, stop and run work from the command line and always e
   }
   const refused = cli('start', 'demo');
   assert.equal(refused.status, 1);
-  assert.match(refused.stderr, /^Operator pause is active; npx agent-orchestrator-kit factory resume demo lifts it\nFactory demo: STOPPED [^\n]*\n$/);
+  assert.match(refused.stderr, /^Operator pause is active; npx agentik-factory factory resume demo lifts it\nFactory demo: STOPPED [^\n]*\n$/);
 });
 
 test('direct scripts end every exit path with an operator line that names a runnable command', t => {

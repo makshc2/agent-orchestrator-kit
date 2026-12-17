@@ -11,7 +11,8 @@ import { adapterEnvironment, messagesForAgent } from './factory-agent-messages.m
 import { providerExecutable } from './factory-auth.mjs';
 export { installedProviders } from './factory-auth.mjs';
 import { supportedPair } from './factory-phase-models.mjs';
-import { analysisReplySchema, normalizeAnalysisReply, parseAnalysisReply } from './factory-analysis-reply.mjs';
+import { explicitReadRules } from './factory-explicit-files.mjs';
+import { analysisReplySchema, normalizeAnalysisReply, normalizeReviewReply, parseAnalysisReply, reviewReplySchema } from './factory-analysis-reply.mjs';
 
 const codex = fileURLToPath(new URL('./factory-codex-adapter.mjs', import.meta.url));
 const roles = ['Architect', 'Implementer', 'Reviewer'];
@@ -22,6 +23,14 @@ const meter = value => value === null || count(value);
 
 function check(ok) {
   if (!ok) throw Error('Invalid provider data');
+}
+
+// A checkpoint is bound to the kit release, not to the bytes of its files: a fix inside one release must not
+// end the tasks that are already running. Only the map and the user's own adapters stay bound byte for byte.
+export function kitVersion() {
+  const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  check(text(version, 64));
+  return version;
 }
 
 export function loadProviders(absoluteMap) {
@@ -37,9 +46,7 @@ export function loadProviders(absoluteMap) {
     check(isAbsolute(absoluteMap));
     const routes = JSON.parse(bind(absoluteMap));
     check(closed(routes, roles));
-    bind(fileURLToPath(import.meta.url));
-    bind(codex);
-    bind(fileURLToPath(new URL('./factory-analysis-reply.mjs', import.meta.url)));
+    binding.push({ path: 'agent-orchestrator-kit', version: kitVersion() });
     for (const role of roles) {
       const route = routes[role];
       if (route?.provider === 'grok') {
@@ -79,12 +86,28 @@ function invocation(route, request, cwd, analysis, env) {
     args.push('--no-session-persistence', '--safe-mode', '--permission-prompts', 'none');
     if (review || analysis) args.push('--tools', 'Read,Grep,Glob');
     if (analysis) args.push('--json-schema', JSON.stringify(analysisReplySchema));
+    if (review && !analysis) args.push('--json-schema', JSON.stringify(reviewReplySchema));
+    const allowed = [];
     if (request.role === 'Architect' && (request.operation === 'plan' || request.proposals !== undefined)) {
       const change = './openspec/changes/' + request.name;
       const planFiles = ['proposal.md', 'design.md', 'tasks.md', 'specs/*/spec.md'];
-      args.push('--tools', 'Read,Grep,Glob,Write,Edit', '--permission-mode', 'dontAsk',
-        '--allowedTools', ...planFiles.map(file => 'Edit(' + change + '/' + file + ')'));
+      args.push('--tools', 'Read,Grep,Glob,Write,Edit', '--permission-mode', 'dontAsk');
+      allowed.push(...planFiles.map(file => 'Edit(' + change + '/' + file + ')'));
     }
+    // Safe mode drops the project's own permission rules and nobody answers a prompt, so the one role that must write
+    // code and run tests is granted that explicitly: edits inside the project and shell commands, but never the
+    // commits, pushes and history rewrites that stay with the user.
+    const disallowed = [];
+    if (request.role === 'Implementer') {
+      args.push('--permission-mode', 'acceptEdits');
+      allowed.push('Bash');
+      disallowed.push(...['commit', 'push', 'reset', 'clean', 'stash', 'rebase', 'checkout', 'restore'].map(verb => 'Bash(git ' + verb + ' *)'),
+        'Bash(sudo *)', 'Bash(rm -rf *)');
+    }
+    // Files the task text names outside the project are readable by every role; nothing else is added.
+    allowed.push(...explicitReadRules(request.identity, { cwd, home: env?.HOME }));
+    if (allowed.length) args.push('--allowedTools', ...allowed);
+    if (disallowed.length) args.push('--disallowedTools', ...disallowed);
   } else {
     check(provider === 'cursor' || provider === 'grok-cursor');
     if (review || analysis) args.push('--mode', 'ask');
@@ -199,9 +222,34 @@ function accounting(result, provider) {
   return { ...parts, costMicros, costSource: costMicros === null ? null : costSource };
 }
 
-// `planning` replies come from a write-capable Architect call. A denied tool call did not run,
-// and Factory checks the plan files after the reply, so denials alone do not discard a measured reply.
-function cliReply(result, review, provider, analysis, planning = false) {
+// The reviewer's own words for a reply that could not be used, for the private failure log only. Not enumerable,
+// so serializing or printing the reply never carries provider output.
+function keepText(reply, value) {
+  let raw = '';
+  try { raw = typeof value === 'string' ? value : value === undefined ? '' : JSON.stringify(value) ?? ''; } catch { /* Nothing to keep. */ }
+  const excerpt = raw.replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, 1500);
+  return excerpt ? Object.defineProperty(reply, 'excerpt', { value: excerpt, enumerable: false }) : reply;
+}
+
+// After a long tool session Claude often says one sentence before the JSON, or fences it, and its `result` is the
+// final message alone. Only the summary object itself is read: it must close the text and carry nothing but `summary`.
+// Cursor streams progress text into the same field, so it stays strict and is only diagnosed as TEXT_BEFORE_JSON.
+function summaryObject(raw, lenient) {
+  try { return JSON.parse(raw); } catch (error) { if (!lenient) throw error; }
+  const body = raw.trim().replace(/\s*```\s*$/, '');
+  for (const start of body.matchAll(/\{\s*"summary"\s*:/g)) {
+    try {
+      const value = JSON.parse(body.slice(start.index));
+      if (closed(value, ['summary'])) return value;
+    } catch { /* try the next candidate */ }
+  }
+  throw Error('No summary object');
+}
+
+// `planning` replies come from a write-capable Architect call or an analysis slot. A denied tool call did not run;
+// Factory checks the plan files after the reply and validates the analysis answer itself, so denials alone
+// do not discard a measured reply and its cost.
+function cliReply(result, review, provider, analysis, planning = false, implementation = false) {
   check(result?.type === 'result' && result.is_error === false);
   check(result.subtype === undefined || result.subtype === 'success');
   const denials = result.permission_denials;
@@ -218,14 +266,34 @@ function cliReply(result, review, provider, analysis, planning = false) {
     check(evidence.tokens !== null || evidence.costMicros !== null);
     return { usageOnly: true, invalidReason: answer.invalidReason, ...evidence };
   }
+  if (review) {
+    let answer;
+    if (provider === 'claude' && Object.hasOwn(result, 'structured_output')) {
+      answer = normalizeReviewReply(result.structured_output);
+    } else {
+      try {
+        const raw = result.result.trim();
+        answer = normalizeReviewReply(reviewAnswer(/^```(?:json)?[^\S\r\n]*\r?\n([\s\S]*?)\r?\n```$/i.exec(raw)?.[1] ?? raw));
+      } catch { answer = { invalidReason: 'INVALID_JSON' }; }
+    }
+    if (!answer.invalidReason) return { ...answer, agent, ...evidence };
+    check(evidence.tokens !== null || evidence.costMicros !== null);
+    return keepText({ usageOnly: true, invalidReason: answer.invalidReason, ...evidence },
+      Object.hasOwn(result, 'structured_output') ? result.structured_output : result.result);
+  }
   try {
-    const reply = review ? reviewAnswer(result.result) : JSON.parse(result.result);
-    check(closed(reply, ['summary']) || (review && closed(reply, ['summary', 'verdict'])));
+    const reply = summaryObject(result.result, provider === 'claude');
+    check(closed(reply, ['summary']));
     check(text(reply.summary, 4096));
     return { ...reply, agent, ...evidence };
   } catch {
     if (planning && denials?.length && evidence.tokens !== null && evidence.costMicros !== null) {
       return { summary: 'Plan call finished with denied tool calls', agent, ...evidence };
+    }
+    // The implementation itself is in the files and is checked and reviewed from them. A paid call whose closing
+    // message is not the summary object keeps its accounting instead of ending the task as uncertain.
+    if (implementation && provider === 'claude' && (evidence.tokens !== null || evidence.costMicros !== null)) {
+      return { summary: 'Implementation call finished without the required summary', agent, ...evidence };
     }
     check(review && (evidence.tokens !== null || evidence.costMicros !== null));
     return { usageOnly: true, ...evidence };
@@ -250,6 +318,21 @@ export function dispatchAnalysis(route, request, options = {}) {
 function validSplit({ tokens, inputTokens, outputTokens, cacheReadTokens = 0 }) {
   return [tokens, inputTokens, outputTokens, cacheReadTokens].every(count)
     && inputTokens + outputTokens === tokens && cacheReadTokens <= inputTokens;
+}
+
+// A short piece of the provider's own output, for the private failure log only. It is never part of the
+// diagnostic that is printed or returned, because provider output can include prompts, credentials and paths.
+function excerptOf(child) {
+  const text = value => typeof value === 'string' ? value.replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim() : '';
+  const err = text(child?.stderr);
+  const out = text(child?.stdout);
+  return [err && 'stderr: ' + err.slice(-500), out && 'stdout: ' + out.slice(0, 900)].filter(Boolean).join(' | ') || undefined;
+}
+
+// Not enumerable: serializing or printing the error never carries provider output. Only the failure log reads it.
+function withExcerpt(error, child) {
+  const excerpt = excerptOf(child);
+  return excerpt === undefined ? error : Object.defineProperty(error, 'excerpt', { value: excerpt, enumerable: false });
 }
 
 // Provider output can include prompts, credentials and paths. Only return
@@ -300,7 +383,7 @@ function dispatch(route, request, { cwd = process.cwd(), timeout, env = process.
     invalidResponse = route.provider === 'codex' && child.status === CODEX_RESPONSE_EXIT;
     if (child.error || (child.status !== 0 && !invalidResponse)) throw Error('Process failed');
   } catch (error) {
-    throw Object.assign(Error('Provider launch failed'), { code: 'PROVIDER_LAUNCH', diagnostic: failureDiagnostic(child ?? { error }) });
+    throw withExcerpt(Object.assign(Error('Provider launch failed'), { code: 'PROVIDER_LAUNCH', diagnostic: failureDiagnostic(child ?? { error }) }), child);
   }
 
   try {
@@ -324,8 +407,12 @@ function dispatch(route, request, { cwd = process.cwd(), timeout, env = process.
     if (route.provider === 'codex' || route.provider === 'grok') {
       check(text(reply.agent, 128) && text(reply.summary, 4096) && meter(reply.tokens) && meter(reply.costMicros));
     } else {
-      reply = cliReply(result, review, route.provider, analysis, route.provider === 'claude' && !analysis
-        && request.role === 'Architect' && (request.operation === 'plan' || request.proposals !== undefined));
+      // A denied read-only call in an analysis slot did not run either (for example Glob outside the project).
+      // A denied call did not run. Planning, analysis and implementation are checked from their files afterwards.
+      reply = cliReply(result, review, route.provider, analysis, route.provider === 'claude'
+        && (analysis || request.role === 'Implementer'
+          || (request.role === 'Architect' && (request.operation === 'plan' || request.proposals !== undefined))),
+      request.role === 'Implementer');
       if (review && !['APPROVE', 'REQUEST CHANGES'].includes(reply.verdict)) {
         check(reply.tokens !== null || reply.costMicros !== null);
         delete reply.verdict;
@@ -351,7 +438,7 @@ function dispatch(route, request, { cwd = process.cwd(), timeout, env = process.
     return response;
   } catch {
     const diagnostic = failureDiagnostic(child);
-    const error = Object.assign(Error('Invalid provider response'), { diagnostic });
+    const error = withExcerpt(Object.assign(Error('Invalid provider response'), { diagnostic }), child);
     if (request.proposals !== undefined && diagnostic.reason === 'PERMISSION_DENIED' && child.status === 0) {
       try {
         const reply = JSON.parse(child.stdout);

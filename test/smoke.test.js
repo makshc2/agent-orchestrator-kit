@@ -758,7 +758,7 @@ test('propose runs Tier 1 pre-gate before review handoff', () => {
   assert.match(proposeToReview, /## Blocked/);
   assert.match(skill, /Spec review discovery loops: ≤ 2/);
   assert.match(agents, /propose runs it as a pre-gate/);
-  assert.match(guide, /no `review\.md` → run `npx agent-orchestrator-kit gate-check --review <name>`/);
+  assert.match(guide, /no `review\.md` → run `npx agentik-factory gate-check --review <name>`/);
   assert.match(guide, /exit ≠ 0 → `\/opsx:propose <name>`/);
   assert.doesNotMatch(guide, /no `review\.md` → `\/opsx:review/);
 });
@@ -3411,7 +3411,7 @@ test('init installs the lean archive command and apply/config defaults', () => {
     assert.ok(statSync(archiveCmd).size <= 1536, `opsx-archive.md is ${statSync(archiveCmd).size} bytes; keep <= 1536`);
     const archiveText = readFileSync(archiveCmd, 'utf-8');
     assert.doesNotMatch(archiveText, /spec-archiver/);
-    assert.match(archiveText, /agent-orchestrator-kit archive/);
+    assert.match(archiveText, /agentik-factory archive/);
 
     const applyText = readFileSync(join(dir, '.agents/commands/opsx-apply.md'), 'utf-8');
     assert.doesNotMatch(applyText, /delegation is mandatory/i);

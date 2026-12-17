@@ -15,7 +15,7 @@ const KIT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = join(KIT_ROOT, 'bin', 'agent-orchestrator.js');
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\x1B\[[0-9;]*m/g;
-const ARCHIVE_LINE = (name) => `npx agent-orchestrator-kit archive ${name} --sync`;
+const ARCHIVE_LINE = (name) => `npx agentik-factory archive ${name} --sync`;
 
 function isolatedEnv(dir) {
   const env = {
@@ -614,8 +614,8 @@ test('templates: opsx-archive is a thin fallback within 1024 bytes and never nam
   assert.ok(!/^## /m.test(text), 'no "## " heading lines');
   for (const phrase of [
     'Fallback',
-    'Normal path: run `npx agent-orchestrator-kit archive <name> --sync` in a terminal',
-    'npx agent-orchestrator-kit archive <name> [--sync | --no-sync --force]',
+    'Normal path: run `npx agentik-factory archive <name> --sync` in a terminal',
+    'npx agentik-factory archive <name> [--sync | --no-sync --force]',
     'On exit ≠ 0, print the refusal from stderr and STOP',
     'no manual merge/move',
   ]) {
@@ -624,13 +624,13 @@ test('templates: opsx-archive is a thin fallback within 1024 bytes and never nam
 });
 
 test('templates: apply command and skill name the archive line and Next role none', () => {
-  const archiveLiteral = '`npx agent-orchestrator-kit archive <name> --sync`';
+  const archiveLiteral = '`npx agentik-factory archive <name> --sync`';
   const occurrences = (text, needle) => text.split(needle).length - 1;
 
   const applyCommand = readKit('templates/.agents/commands/opsx-apply.md');
   assert.ok(
     applyCommand.includes(
-      '**Green apply** (every task `[x]`, build/lint green): write `## Blocked` as `none`, `## Next command` as the literal line `npx agent-orchestrator-kit archive <name> --sync` and `## Next role` as `none`',
+      '**Green apply** (every task `[x]`, build/lint green): write `## Blocked` as `none`, `## Next command` as the literal line `npx agentik-factory archive <name> --sync` and `## Next role` as `none`',
     ),
     'green-apply sentence',
   );
@@ -653,7 +653,7 @@ test('templates: rules and AGENTS.md keep their budgets and describe terminal-fi
   const orchestration = readKit('templates/.agents/rules/agent-orchestration.mdc');
   assert.ok(
     orchestration.includes(
-      '| `/opsx:archive` (fallback) | — terminal/CI: `npx agent-orchestrator-kit archive <name>` | CLI; subagent forbidden (`spec-archiver` = CLI-failure fallback only) |',
+      '| `/opsx:archive` (fallback) | — terminal/CI: `npx agentik-factory archive <name>` | CLI; subagent forbidden (`spec-archiver` = CLI-failure fallback only) |',
     ),
     'routing-table row',
   );
@@ -672,8 +672,8 @@ test('templates: rules and AGENTS.md keep their budgets and describe terminal-fi
   const agents = readKit('templates/AGENTS.md');
   assert.ok(agents.length < 4000, `AGENTS.md is ${agents.length} chars (budget 4000)`);
   for (const phrase of [
-    '**archive is a CLI** run from a terminal or opted-in CI (`npx agent-orchestrator-kit archive <name> --sync`; `/opsx:archive` is the fallback), no subagent.',
-    '| Archive | terminal/CI: `npx agent-orchestrator-kit archive <name> --sync` (fallback `/opsx:archive`) |',
+    '**archive is a CLI** run from a terminal or opted-in CI (`npx agentik-factory archive <name> --sync`; `/opsx:archive` is the fallback), no subagent.',
+    '| Archive | terminal/CI: `npx agentik-factory archive <name> --sync` (fallback `/opsx:archive`) |',
     'after a green apply the CLI prints one archive line for a terminal instead',
     '- Archive after merge — from a terminal or CI (`/opsx:archive` is the fallback). Build/lint before PR.',
   ]) {
@@ -682,7 +682,7 @@ test('templates: rules and AGENTS.md keep their budgets and describe terminal-fi
 
   assert.ok(
     readKit('templates/CLAUDE.md').includes(
-      'archive runs from a terminal or opted-in CI as `npx agent-orchestrator-kit archive <name> --sync` (`/opsx:archive` is the fallback)',
+      'archive runs from a terminal or opted-in CI as `npx agentik-factory archive <name> --sync` (`/opsx:archive` is the fallback)',
     ),
   );
 });
@@ -693,27 +693,27 @@ test('templates: skills and subagents tell the same terminal-first story', () =>
   const end = skill.indexOf('## Session Rules');
   assert.ok(start >= 0 && end > start, 'verify → archive section is present');
   const section = skill.slice(start, end);
-  assert.ok(section.includes('run it from a terminal — no chat needed:\n```\nnpx agent-orchestrator-kit archive <name> --sync\n```'), section);
+  assert.ok(section.includes('run it from a terminal — no chat needed:\n```\nnpx agentik-factory archive <name> --sync\n```'), section);
   assert.ok(section.includes('Gate 0'));
   assert.ok(section.includes('--if-ready'));
   assert.ok(section.includes('`/opsx:archive <name>` in chat is only the fallback'));
 
   assert.ok(skill.includes('| `/opsx:archive` (fallback) | — terminal/CI:'));
   assert.ok(skill.includes('green apply: the CLI prints one archive line for a terminal'));
-  assert.ok(/^- \[ \] `npx agent-orchestrator-kit archive <name> --sync` run after merge/m.test(skill), 'checklist item');
+  assert.ok(/^- \[ \] `npx agentik-factory archive <name> --sync` run after merge/m.test(skill), 'checklist item');
   assert.ok(!/^- \[ \] `\/opsx:archive` run after merge/m.test(skill), 'old checklist item is gone');
 
   const guide = readKit('templates/.agents/subagents/openspec-guide.md');
-  assert.ok(guide.includes('suggest the terminal command `npx agent-orchestrator-kit archive <name> --sync` after the PR is merged'));
+  assert.ok(guide.includes('suggest the terminal command `npx agentik-factory archive <name> --sync` after the PR is merged'));
   assert.ok(guide.includes('AOK_ARCHIVE_ON_MERGE=true'));
   assert.ok(!guide.includes('CI auto-archives after merge if'));
 
-  assert.ok(readKit('templates/.agents/subagents/session-handoff.md').includes('or the single `npx agent-orchestrator-kit archive <name> --sync` line after a green apply'));
+  assert.ok(readKit('templates/.agents/subagents/session-handoff.md').includes('or the single `npx agentik-factory archive <name> --sync` line after a green apply'));
 
   const archiveSkill = readKit('templates/.agents/skills/openspec-archive-change/SKILL.md');
   assert.ok(archiveSkill.includes('The normal path is a terminal after the PR is merged'));
   assert.ok(archiveSkill.includes('Gate 0: `archivedAt` in `metrics.json` or `Next command: none`'));
-  assert.ok(archiveSkill.includes('npx agent-orchestrator-kit archive <name> [--sync | --no-sync --force]'));
+  assert.ok(archiveSkill.includes('npx agentik-factory archive <name> [--sync | --no-sync --force]'));
 });
 
 test('ci: GitHub workflow keeps the verify job and adds an opt-in archive job', async () => {
@@ -746,7 +746,7 @@ test('ci: GitHub workflow keeps the verify job and adds an opt-in archive job', 
 
   const runs = archive.steps.map((step) => step.run || '').join('\n');
   for (const command of [
-    'npx agent-orchestrator-kit archive "$name" --sync --if-ready',
+    'npx agentik-factory archive "$name" --sync --if-ready',
     'git add -A openspec',
     'git diff --cached --quiet',
     'git commit -m "chore(openspec): archive merged change [skip ci]"',
@@ -789,7 +789,7 @@ test('ci: GitLab fragment keeps the base and agent-verify jobs and adds an opt-i
   assert.deepEqual(archive.rules, [{ if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $AOK_ARCHIVE_ON_MERGE == "true"' }]);
   const script = scriptText(archive);
   for (const command of [
-    'npx agent-orchestrator-kit archive "$name" --sync --if-ready',
+    'npx agentik-factory archive "$name" --sync --if-ready',
     'git commit -m "chore(openspec): archive merged change [skip ci]"',
     'git push "https://oauth2:${AOK_ARCHIVE_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git" "HEAD:${CI_DEFAULT_BRANCH}"',
   ]) {

@@ -137,7 +137,7 @@ Chat language: Ukrainian. OpenSpec artifacts: prose in Ukrainian, headings and k
 ## Start
 1. First command: `date -u +%Y-%m-%dT%H:%M:%SZ` — remember it as STARTED_AT (the change does not exist yet, so there is no restore).
 2. Read ONLY `docs/cost-lean-envelope-2026-10-02.md` (Parts I–II) and `node bin/agent-orchestrator.js status`.
-3. Spawn the architect within your first 5 tool calls, passing the brief PATH and the change name — do not paste its content. Use `node bin/agent-orchestrator.js …`, never `npx agent-orchestrator-kit` (cached published copy at the kit root).
+3. Spawn the architect within your first 5 tool calls, passing the brief PATH and the change name — do not paste its content. Use `node bin/agent-orchestrator.js …`, never `npx agentik-factory` (cached published copy at the kit root).
 
 ## Context
 - Closed role: Explorer (explore session 2026-10-02; no change directory yet)

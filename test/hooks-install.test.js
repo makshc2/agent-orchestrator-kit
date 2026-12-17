@@ -269,7 +269,7 @@ test('enable installs the amp plugin and launcher as owned assets', async () => 
   const result = enableHooksClient({ projectDir: dir, kitRoot: KIT_ROOT, client: 'amp', env: {}, probeVersion: false, log: silent });
   assert.equal(result.ok, true);
   const plugin = await readFile(join(dir, ...AMP_PLUGIN_REL.split('/')), 'utf8');
-  assert.ok(plugin.includes('agent-orchestrator-kit'));
+  assert.ok(plugin.includes('agentik-factory'));
   assert.ok(plugin.includes('session.start'));
   const manifest = await readJson(dir, MANIFEST);
   assert.deepEqual(manifest.clients.amp.entries, []);

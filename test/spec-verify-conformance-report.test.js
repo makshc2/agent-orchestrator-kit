@@ -598,7 +598,7 @@ test('comment: full verdict renders groups identically on GitHub and GitLab', ()
     `${GROUP_TABLE}\n| ${SPEC_PATH} | Lockout | Lockout counter is never reset | src/app.js:3 |`,
     `${GROUP_TABLE}\n| ${SPEC_PATH} | No plaintext | Password is logged | src/app.js |`,
   ]);
-  assert.ok(gl.body.endsWith('---\n_AI Spec Verifier • agent-orchestrator-kit • Pipeline: 42_\n'));
+  assert.ok(gl.body.endsWith('---\n_AI Spec Verifier • agentik-factory • Pipeline: 42_\n'));
 }));
 
 test('comment: warning-only verdict with missing items stays PASS, error verdict stays BLOCKED', () => withProject((p) => {
@@ -698,7 +698,7 @@ test('comment: headings come in order before the footer even when the summary ha
   assert.ok(order.every((index, i) => index >= 0 && (i === 0 || index > order[i - 1])), order.join(','));
   assert.ok(order[4] < footer);
   for (const index of [...order.slice(1), footer]) assert.equal(lines[index - 1], '', `blank line before ${lines[index]}`);
-  assert.match(lines[footer + 1], /^_AI Spec Verifier • agent-orchestrator-kit • Run: 42_$/);
+  assert.match(lines[footer + 1], /^_AI Spec Verifier • agentik-factory • Run: 42_$/);
 }));
 
 test('comment: verdict is read from the project root, not from a decoy in cwd', () => withProject((p) => {
@@ -728,7 +728,7 @@ test('comment: GitLab payload above 131072 bytes is sent from a file, GitHub use
   const { gh, gl } = renderBoth(p, verdict);
   assert.ok(Buffer.byteLength(gl.payload) > 131_072, `payload ${Buffer.byteLength(gl.payload)} bytes`);
   assert.ok(gl.body.includes(letters));
-  assert.ok(gl.body.endsWith('---\n_AI Spec Verifier • agent-orchestrator-kit • Pipeline: 42_\n'));
+  assert.ok(gl.body.endsWith('---\n_AI Spec Verifier • agentik-factory • Pipeline: 42_\n'));
   assert.ok(!gl.argv.includes('яяя') && !gl.argv.includes('\\u044f'), 'payload content in curl argv');
   assert.ok(gl.argv.split('\n').includes('--data-binary'));
   assert.ok(gh.argv.split('\n').includes('--body-file'));

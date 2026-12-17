@@ -38,6 +38,10 @@ const consumers = {
   analysis: ['agents'],
   providers: ['analysis', 'agents', 'prompt', 'prompt-plan', ':providers', ':codex-adapter'],
   'codex-adapter': ['providers', 'agents', ':codex-adapter'],
+  'analysis-reply': ['providers', 'agents', 'codex-adapter', 'task-budget', ':providers'],
+  'explicit-files': ['providers', ':explicit-files'],
+  'failure-log': ['agents', 'status', ':failure-log'],
+  'task-name': ['prompt-plan', ':task-name'],
   'task-budget': ['discovery', 'status', 'workflow', 'prompt-plan', 'agents', ':task-budget'],
   usd: ['status', 'agents', 'prompt', 'prompt-plan', ':spend-attribution'],
   // learning-store.makeObservation calls validName from factory-status.

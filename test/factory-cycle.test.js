@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { browserReport } from './fixtures/factory-cycle.js';
 import { statusReply } from './fixtures/factory-auth.js';
-import { captureBaseline, reviewBoundary, projectChecks } from '../scripts/factory-retries.mjs';
+import { captureBaseline, reviewBoundary, projectChecks, reviewFailures } from '../scripts/factory-retries.mjs';
 import { readPlan } from '../scripts/factory.mjs';
 import { bindDiagnostic, codeSnapshot, currentDiagnostic, handoffContext } from '../scripts/factory-cycle.mjs';
 import { callOrder } from '../scripts/factory-phase-models.mjs';
@@ -41,6 +41,54 @@ test('consecutive incomplete rounds preserve review numbers and focus on the rem
   ]);
 });
 
+test('a code review whose reply could not be used keeps its place in the call order and is no review round', () => {
+  const run = { specRounds: [1], unreviewed: [1], reviewFailures: [1, 2, 2], repairs: 2,
+    byRole: { Architect: { attempts: 1 }, Implementer: { attempts: 2 }, Reviewer: { attempts: 5 } } };
+  const at = callOrder(run);
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 7].map(at), [
+    { role: 'Architect', attempt: 1 },
+    { role: 'Reviewer', attempt: 1, spec: true },
+    { role: 'Implementer', attempt: 1, round: 1 },
+    { role: 'Reviewer', attempt: 1, round: 1 },
+    { role: 'Implementer', attempt: 2, round: 2 },
+    { role: 'Reviewer', attempt: 2, round: 2 },
+    { role: 'Reviewer', attempt: 3, round: 2 },
+    { role: 'Reviewer', attempt: 4, round: 2 },
+  ]);
+  // Without any failure the order is the one earlier releases wrote.
+  const plain = { ...run, reviewFailures: undefined };
+  assert.deepEqual([2, 3, 4, 5].map(callOrder(plain)), [
+    { role: 'Implementer', attempt: 1, round: 1 },
+    { role: 'Implementer', attempt: 2, round: 2 },
+    { role: 'Reviewer', attempt: 1, round: 2 },
+    { role: 'Implementer', attempt: 3, round: 3 },
+  ]);
+});
+
+test('the list of failed code reviews is validated before any count uses it', () => {
+  const base = { specRounds: [1], byRole: { Implementer: { attempts: 3 } } };
+  assert.deepEqual(reviewFailures(base), []);
+  assert.deepEqual(reviewFailures({ ...base, reviewFailures: [1, 1, 3] }), [1, 1, 3]);
+  for (const bad of ['1', [0], [1.5], [4], [2, 1], [1, 1, 1, 1], [1, 1, 2, 2, 3, 3, 3], { length: 1 }]) {
+    assert.throws(() => reviewFailures({ ...base, reviewFailures: bad }), /Invalid Factory retry policy/, JSON.stringify(bad));
+  }
+  // Only the automatic cycle without a Codex phase schedule has such calls.
+  assert.throws(() => reviewFailures({ ...base, specRounds: undefined, reviewFailures: [1] }), /Invalid Factory retry policy/);
+  assert.throws(() => reviewFailures({ ...base, phasePlan: {}, reviewFailures: [1] }), /Invalid Factory retry policy/);
+});
+
+test('a reviewer asked again is told that the previous reply could not be accepted', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'factory-handoff-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'tasks.md'), ['- [x] 1.1 Done', '  Files: src/done.js', '- [ ] 1.2 [factory-verify] Verify', '  Files: package.json'].join('\n'));
+  const run = { specRounds: [1], reviewFailures: [1], byRole: { Architect: { attempts: 1 }, Implementer: { attempts: 1 }, Reviewer: { attempts: 2 } } };
+  const again = /previous review reply could not be accepted/;
+  assert.match(handoffContext(dir, run, 'Reviewer', 'Done', false), again);
+  assert.doesNotMatch(handoffContext(dir, { ...run, reviewFailures: [] }, 'Reviewer', 'Done', false), again);
+  assert.doesNotMatch(handoffContext(dir, { ...run, byRole: { ...run.byRole, Implementer: { attempts: 2 } } }, 'Reviewer', 'Done', false), again);
+  assert.doesNotMatch(handoffContext(dir, run, 'Implementer', 'Done', false), again);
+});
+
 // Runs in the fake Claude executable. Only the provider is simulated.
 function claude(scenario) {
   const fs = require('node:fs');
@@ -63,10 +111,17 @@ function claude(scenario) {
     const revise = previous?.includes(finding) && read('review.md').includes('REQUEST CHANGES');
     put('design.md', scenario === 'repair' && !revise ? 'Export a greeting.' : 'Export the string "hello".');
   } else if (step === 'spec-review') {
+    const seen = calls.filter(call => call === 'spec-review').length;
+    if (seen) fs.writeFileSync('../spec-previous-' + seen, previous ?? '');
     const reject = !read('design.md').includes('"hello"');
     answer.verdict = reject ? 'REQUEST CHANGES' : 'APPROVE';
     answer.summary = (reject ? '1.1 | ✗ | ' + finding : '1.1 | ✓ | Clear export contract.')
       + '\n1.2 | ✓ | Full check covers export.';
+    // A reply that cannot be recorded: no task lines, or no JSON at all.
+    if (scenario === 'spec-retry-twice' || (['spec-retry', 'spec-prose'].includes(scenario) && !seen)) {
+      answer.summary = 'PRIVATE_REVIEW Looks fine overall.';
+      if (scenario === 'spec-prose') answer.prose = 'The plan looks good to me. PRIVATE_PROSE';
+    }
   } else if (step === 'implement') {
     const attempt = calls.filter(call => call === 'implement').length;
     if (scenario === 'partial-rejected' && attempt === 2 && !previous.includes('instead of the audience')) process.exit(6);
@@ -82,7 +137,9 @@ function claude(scenario) {
       }
     } else put('tasks.md', read('tasks.md').replace('[ ] 1.1', '[x] 1.1'));
   } else if (step === 'Reviewer') {
-    if (scenario === 'checks' && !previous.includes('Check 1 exit 0')) process.exit(7);
+    const asked = calls.filter(call => call === 'Reviewer').length;
+    if (asked) fs.writeFileSync('../review-previous-' + asked, previous ?? '');
+    if (['checks', 'code-checks'].includes(scenario) && !previous.includes('Check 1 exit 0')) process.exit(7);
     if (scenario === 'drift') fs.appendFileSync('hello.cjs', '// changed during review');
     if (['drift', 'partial-rejected', 'reserve', 'unchanged'].includes(scenario)
         || (scenario === 'adaptive' && calls.filter(c => c === 'Reviewer').length < 2)
@@ -90,12 +147,18 @@ function claude(scenario) {
       answer.verdict = 'REQUEST CHANGES';
       answer.summary = 'Return the greeting instead of the audience.';
     } else answer.verdict = 'APPROVE';
+    // A reply that is no verdict: prose without any result, or a verdict nobody defined.
+    const unusable = scenario === 'code-always' || (scenario === 'code-twice' ? asked < 2
+      : ['code-prose', 'code-verdict', 'code-checks'].includes(scenario) && !asked);
+    if (unusable && scenario === 'code-verdict') answer.verdict = 'MAYBE';
+    else if (unusable) answer.prose = 'PRIVATE_PROSE The code looks fine to me.';
   } else process.exit(2);
   const reused = scenario === 'reuse' && step === 'Reviewer';
   console.log(JSON.stringify({
     type: 'result', is_error: false,
     session_id: 'session-' + (reused ? calls.indexOf('spec-review') : calls.length),
-    usage: { total_tokens: 12 }, total_cost_usd: scenario === 'reserve' && step === 'Reviewer' ? 8 : 0.01, result: JSON.stringify(answer),
+    usage: { total_tokens: 12 }, total_cost_usd: scenario === 'reserve' && step === 'Reviewer' ? 8 : 0.01,
+    result: answer.prose ?? JSON.stringify(answer),
   }));
 }
 
@@ -127,7 +190,7 @@ function project(t, scenario, tier = 'Standard') {
     const assert = require('node:assert/strict');
     require('node:test')('greeting', () => assert.equal(require('./hello.cjs'), 'hello'));
     assert.match(fs.readFileSync('openspec/changes/demo/tasks.md', 'utf8'), /- \\[ \\] 1.2/);`);
-  if (scenario === 'checks') put('.agents/factory-checks.json', '[["node","check.cjs"]]');
+  if (['checks', 'code-checks'].includes(scenario)) put('.agents/factory-checks.json', '[["node","check.cjs"]]');
   if (scenario.includes('nested') || scenario === 'full-tap') {
     mkdirSync(join(cwd, 'test'));
     const file = scenario === 'full-tap' ? 'test/red.cjs' : 'test/a.test.cjs';
@@ -172,7 +235,8 @@ function project(t, scenario, tier = 'Standard') {
   assert.deepEqual(calls(), []);
   const approve = code => run(prompt, { ...preview.request, confirm: preview.confirmation }, code);
   const resume = code => run([...prompt, '--continue', 'demo'], undefined, code);
-  return { approve, calls, read, run, resume, put, cwd, previous: () => readFileSync(join(dir, 'previous'), 'utf8') };
+  return { approve, calls, read, run, resume, put, cwd, previous: () => readFileSync(join(dir, 'previous'), 'utf8'),
+    outside: file => readFileSync(join(dir, file), 'utf8') };
 }
 
 test('one confirmation runs both reviews and full verification, then resumes without replay', t => {
@@ -203,6 +267,150 @@ test('one confirmation runs both reviews and full verification, then resumes wit
   assert.notEqual(stale.operator.phase, 'human-pr');
   assert.notEqual(p.run(['status', 'demo', '--json']).workflow.phase, 'human-pr');
   assert.deepEqual(p.calls(), expected);
+});
+
+const failureRows = p => readFileSync(join(p.cwd, '.agents/factory/failures/demo.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+
+test('a spec review reply that cannot be recorded is asked for once more and its reason is kept', t => {
+  for (const [scenario, reason, words] of [['spec-retry', 'REVIEW_TASK_LINES', /PRIVATE_REVIEW/], ['spec-prose', 'INVALID_JSON', /PRIVATE_PROSE/]]) {
+    const p = project(t, scenario);
+    const result = p.approve();
+    assert.equal(result.phase, 'human-pr', scenario);
+    assert.deepEqual(p.calls(), ['plan', 'spec-review', 'spec-review', 'implement', 'Reviewer', 'verify'], scenario);
+    assert.match(p.outside('spec-previous-1'), /previous reply could not be accepted.*N\.N \| ✓ \| reason/s, scenario);
+    assert.match(p.read('review.md'), /APPROVE/);
+    assert.deepEqual(result.usage, { tokens: 60, costMicros: 50000 }, scenario);
+    assert.equal(result.byRole.Reviewer.attempts, 3, scenario);
+    // The reason and the reviewer's own words are on record, privately. Nothing a chat reads carries them.
+    const [row, ...rest] = failureRows(p);
+    assert.deepEqual(rest, [], scenario);
+    assert.equal(row.reason, reason, scenario);
+    assert.equal(row.role, 'Reviewer');
+    assert.equal(row.phase, 'spec-review');
+    assert.equal(row.retry, true);
+    assert.deepEqual([row.tokens, row.costMicros], [12, 10000]);
+    assert.match(row.excerpt, words, scenario);
+    assert.equal(statSync(join(p.cwd, '.agents/factory/failures/demo.jsonl')).mode & 0o077, 0);
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE_/, scenario);
+    const status = p.run(['status', 'demo', '--json']);
+    assert.deepEqual(status.failures.map(({ reason, retry }) => ({ reason, retry })), [{ reason, retry: true }], scenario);
+    assert.doesNotMatch(JSON.stringify(status), /PRIVATE_/, scenario);
+  }
+});
+
+test('two unusable spec review replies stop the run with the reason instead of an uncertain call', t => {
+  const p = project(t, 'spec-retry-twice');
+  const result = p.approve(1);
+  assert.equal(result.phase, 'planning-blocked');
+  assert.equal(result.diagnostic.reason, 'REVIEW_TASK_LINES');
+  assert.deepEqual(p.calls(), ['plan', 'spec-review', 'spec-review']);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_|uncertain/);
+  assert.deepEqual(failureRows(p).map(row => [row.reason, row.retry]), [['REVIEW_TASK_LINES', true], ['REVIEW_TASK_LINES', false]]);
+  // Both calls are paid and on record; nothing stays reserved and nothing is replayed.
+  const checkpoint = JSON.parse(readFileSync(join(p.cwd, '.agents/factory/agents/demo.json'), 'utf8'));
+  assert.equal(checkpoint.phase, 'planning-blocked');
+  assert.equal(checkpoint.reserved, undefined);
+  assert.equal(checkpoint.byRole.Reviewer.attempts, 2);
+  assert.deepEqual(result.usage, { tokens: 36, costMicros: 30000 });
+  assert.equal(p.resume(1).phase, 'planning-blocked');
+  assert.deepEqual(p.calls(), ['plan', 'spec-review', 'spec-review']);
+});
+
+test('a task whose bound files changed is refused with the likely cause and the refusal is logged', t => {
+  const p = project(t, 'spec-retry-twice');
+  assert.equal(p.approve(1).phase, 'planning-blocked');
+  const map = join(p.cwd, '.agents/factory/prompts/demo/providers.json');
+  writeFileSync(map, readFileSync(map, 'utf8') + '\n');
+  const refused = p.resume(1);
+  assert.equal(refused.phase, 'blocked');
+  assert.match(refused.next, /installed Factory release changed.*start a new one/s);
+  assert.deepEqual(failureRows(p).map(row => row.reason).slice(-1), ['BINDING_CHANGED']);
+  assert.deepEqual(p.calls(), ['plan', 'spec-review', 'spec-review']);
+});
+
+const checkpointOf = p => JSON.parse(readFileSync(join(p.cwd, '.agents/factory/agents/demo.json'), 'utf8'));
+
+test('a code review reply that is no verdict is asked for once more and its reason is kept', t => {
+  for (const [scenario, reason, words] of [['code-prose', 'INVALID_JSON', /PRIVATE_PROSE/], ['code-verdict', 'INVALID_VERDICT', undefined]]) {
+    const p = project(t, scenario);
+    const result = p.approve();
+    assert.equal(result.phase, 'human-pr', scenario);
+    assert.deepEqual(p.calls(), ['plan', 'spec-review', 'implement', 'Reviewer', 'Reviewer', 'verify'], scenario);
+    assert.match(p.outside('review-previous-1'), /previous review reply could not be accepted.*a summary and a verdict/s, scenario);
+    assert.deepEqual(result.usage, { tokens: 60, costMicros: 50000 }, scenario);
+    // One spec review, one failed code review and the review that counts.
+    assert.equal(result.byRole.Reviewer.attempts, 3, scenario);
+    assert.deepEqual(checkpointOf(p).reviewFailures, [1], scenario);
+    assert.equal(checkpointOf(p).reserved, undefined, scenario);
+    assert.match(p.read('tasks.md'), /- \[x\] 1\.1[\s\S]*- \[x\] 1\.2/, scenario);
+    const [row, ...rest] = failureRows(p);
+    assert.deepEqual(rest, [], scenario);
+    assert.equal(row.role, 'Reviewer', scenario);
+    assert.equal(row.phase, 'review', scenario);
+    assert.equal(row.retry, true, scenario);
+    assert.equal(row.attempt, 1, scenario);
+    assert.deepEqual([row.tokens, row.costMicros], [12, 10000], scenario);
+    if (reason) assert.equal(row.reason, reason, scenario);
+    if (words) assert.match(row.excerpt, words, scenario);
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE_|uncertain/, scenario);
+    const status = p.run(['status', 'demo', '--json']);
+    assert.deepEqual(status.failures.map(item => item.retry), [true], scenario);
+    assert.doesNotMatch(JSON.stringify(status), /PRIVATE_/, scenario);
+  }
+});
+
+test('a code review asked again reuses the passing local check of the same code', t => {
+  const p = project(t, 'code-checks');
+  assert.equal(p.approve().phase, 'human-pr');
+  // The first verify is the local project check, the last one the full verification. The check is not run twice.
+  assert.deepEqual(p.calls(), ['plan', 'spec-review', 'implement', 'verify', 'Reviewer', 'Reviewer', 'verify']);
+  assert.match(p.outside('review-previous-1'), /Check 1 exit 0/);
+  assert.equal(checkpointOf(p).checkHistory.length, 1);
+});
+
+test('two unusable code review replies stop the run at the review and the same command asks again', t => {
+  const p = project(t, 'code-twice');
+  const result = p.approve(1);
+  assert.equal(result.phase, 'blocked');
+  assert.equal(result.diagnostic.reason, 'INVALID_JSON');
+  assert.deepEqual(p.calls(), ['plan', 'spec-review', 'implement', 'Reviewer', 'Reviewer']);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_|uncertain/);
+  assert.deepEqual(failureRows(p).map(row => [row.reason, row.retry]), [['INVALID_JSON', true], ['INVALID_JSON', false]]);
+  // Both calls are paid and on record. Nothing stays reserved and the review is not marked as done.
+  const stopped = checkpointOf(p);
+  assert.equal(stopped.phase, 'Reviewer');
+  assert.equal(stopped.reserved, undefined);
+  assert.deepEqual(stopped.reviewFailures, [1, 1]);
+  assert.equal(stopped.byRole.Reviewer.attempts, 3);
+  assert.deepEqual(result.usage, { tokens: 60, costMicros: 50000 });
+  const status = p.run(['status', 'demo', '--json']);
+  assert.equal(status.operator.phase, 'agents:Reviewer');
+  assert.equal(status.operator.running, false);
+  assert.match(status.operator.operatorAction, /factory prompt --continue demo/);
+  assert.deepEqual(status.failures.map(row => row.reason), ['INVALID_JSON', 'INVALID_JSON']);
+  // The operator asks again with the same command: the third answer is a verdict and the cycle goes on.
+  const done = p.resume();
+  assert.equal(done.phase, 'human-pr');
+  assert.deepEqual(p.calls(), ['plan', 'spec-review', 'implement', 'Reviewer', 'Reviewer', 'Reviewer', 'verify']);
+  assert.deepEqual(done.usage, { tokens: 72, costMicros: 60000 });
+  assert.deepEqual(checkpointOf(p).reviewFailures, [1, 1]);
+});
+
+test('a reviewer that never answers with a verdict is asked a bounded number of times', t => {
+  const p = project(t, 'code-always');
+  assert.equal(p.approve(1).phase, 'blocked');
+  assert.equal(p.resume(1).phase, 'blocked');
+  assert.deepEqual(p.calls(), ['plan', 'spec-review', 'implement', 'Reviewer', 'Reviewer', 'Reviewer']);
+  assert.deepEqual(checkpointOf(p).reviewFailures, [1, 1, 1]);
+  // The fourth call for the same round has no retry left: it ends as the reserved call that is never replayed.
+  const last = p.resume(1);
+  assert.equal(last.phase, 'uncertain');
+  assert.deepEqual(p.calls().filter(call => call === 'Reviewer').length, 4);
+  assert.equal(checkpointOf(p).phase, 'uncertain');
+  assert.equal(checkpointOf(p).reserved, 'Reviewer');
+  assert.equal(p.resume(1).phase, 'uncertain');
+  assert.deepEqual(p.calls().filter(call => call === 'Reviewer').length, 4);
+  assert.deepEqual(failureRows(p).map(row => row.reason), ['INVALID_JSON', 'INVALID_JSON', 'INVALID_JSON', 'INVALID_JSON']);
 });
 
 test('Strict repairs a rejected plan, a code finding and a confirmed test failure with fresh reviews', t => {

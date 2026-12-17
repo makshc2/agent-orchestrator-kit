@@ -21,7 +21,7 @@ Key: `FIGMA_ACCESS_TOKEN=`
 ```bash
 cp .agents/figma.local.env.example .agents/figma.local.env
 # edit .agents/figma.local.env in the IDE and paste the token
-npx agent-orchestrator-kit figma-status
+npx agentik-factory figma-status
 ```
 
 For MCP, restart Codex / Cursor / Amp after saving. MCP starts via `scripts/figma-mcp-launcher.cjs` (no secret in `.mcp.json`). Factory prompt uses REST directly after explicit approval. Use the selected frame links in the task and keep the generated brief and assets for all later roles.
@@ -29,7 +29,7 @@ For MCP, restart Codex / Cursor / Amp after saving. MCP starts via `scripts/figm
 ## Agent rules
 
 - **NEVER** ask the user to paste a Figma token into chat
-- Check with `npx agent-orchestrator-kit figma-status` (yes/no only)
+- Check with `npx agentik-factory figma-status` (yes/no only)
 - If missing → point to `.agents/figma.local.env` + README “Figma token” section
 - Use live Figma only in design-intake; apply uses `design-brief.md`
-- Optional REST dump: `npx agent-orchestrator-kit figma-fetch --file <key> --nodes <id> --out openspec/changes/<name>/assets/figma-nodes.json`
+- Optional REST dump: `npx agentik-factory figma-fetch --file <key> --nodes <id> --out openspec/changes/<name>/assets/figma-nodes.json`

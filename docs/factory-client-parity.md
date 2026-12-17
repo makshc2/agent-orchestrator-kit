@@ -4,7 +4,7 @@
 
 **Обидва дефекти генерації виправлено.** Cursor Agent знаходить сервери через створений пакетом файл, Amp бачить абсолютні шляхи з кореня й підтеки. Повний паритет виконання залишається непідтвердженим.
 
-Перевірено локальний архів `agent-orchestrator-kit-0.26.0.tgz` із SHA-256 `8b66d0085d8ae56d1eb3cd1594b2c10cb7ad638b288be4a63a0b49daf16f555a`. Версія збігається з попередньою, вміст відрізняється. В обох чистих проєктах встановлений CLI успішно виконав `init --profile generic --ci none`, `update`, `sync`, `mcp-setup` та `status`. Статичні перевірки прикладів, навичок і субагентів пройшли.
+Перевірено локальний архів `agentik-factory-0.26.0.tgz` із SHA-256 `8b66d0085d8ae56d1eb3cd1594b2c10cb7ad638b288be4a63a0b49daf16f555a`. Версія збігається з попередньою, вміст відрізняється. В обох чистих проєктах встановлений CLI успішно виконав `init --profile generic --ci none`, `update`, `sync`, `mcp-setup` та `status`. Статичні перевірки прикладів, навичок і субагентів пройшли.
 
 Нижче **V** означає тільки `github` для GitHub і тільки `gitlab` для GitLab, **M** — Memory, **B** — Browser, **F** — Figma. Результати однакові для обох origin. Остання колонка показує кількість записів `start` / `initialize` / `tools/list` за одну пробу на одному origin. Клієнти можуть запускати один сервер кілька разів.
 
@@ -24,7 +24,7 @@
 
 ### Що встановив пакет
 
-Локальний `agent-orchestrator-kit-0.26.0.tgz` з пілота `add-factory-consumer-cli`, SHA-256
+Локальний `agentik-factory-0.26.0.tgz` з пілота `add-factory-consumer-cli`, SHA-256
 `4c1206248b8e1ea59d8372ce0becb35787bac861498527d578cbc026e839db4c`.
 Linux x64, Node 22.23.4. Для обох origin встановлений CLI успішно виконав `init --profile generic --ci none`, `update`, `sync`, `mcp-setup` із Browser за замовчуванням і `status`.
 
@@ -122,7 +122,7 @@ git init -q
 git remote add origin "https://$1.com/example/probe.git"
 echo '{"name":"pilot","version":"1.0.0","private":true}' >package.json
 for op in 'init --profile generic --ci none' update sync mcp-setup status; do
-  agent-orchestrator-kit $op >../${op%% *}.log 2>&1 || { tail ../${op%% *}.log; exit 1; }
+  agentik-factory $op >../${op%% *}.log 2>&1 || { tail ../${op%% *}.log; exit 1; }
 done
 ```
 

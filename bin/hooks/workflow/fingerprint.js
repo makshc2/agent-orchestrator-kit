@@ -15,6 +15,14 @@ const PACKAGE_INPUTS = [
   'bun.lock', 'bun.lockb', 'node_modules',
 ];
 const OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+// Test runners and bundlers write these folders while the verifier runs (Vitest keeps results.json in
+// node_modules/.vite), so they are caches, not inputs: counting them made every run look like a concurrent write.
+const TOOL_CACHES = new Set(['.cache', '.vite', '.vitest']);
+const toolCache = path => {
+  const parts = path.split('/');
+  const at = parts.lastIndexOf('node_modules');
+  return at >= 0 && TOOL_CACHES.has(parts[at + 1]);
+};
 const utf8 = new TextDecoder('utf8', { fatal: true, ignoreBOM: true });
 
 function sha256(value) {
@@ -253,7 +261,7 @@ async function snapshot(projectDir, changeId, options, env, readTestCommand) {
   const tasks = progress + 'tasks.md';
   const ignored = new Set(PROGRESS_NAMES.map(name => progress + name));
   const outputs = options.generatedOutputs ?? [];
-  const excluded = path => ignored.has(path) || path === '.git' || path.startsWith('.git/')
+  const excluded = path => ignored.has(path) || path === '.git' || path.startsWith('.git/') || toolCache(path)
     || path === '.agents/.hook-state' || path.startsWith('.agents/.hook-state/')
     || outputs.some(output => path === output || path.startsWith(output + '/'));
   const head = readHead(projectDir);
@@ -291,7 +299,21 @@ async function snapshot(projectDir, changeId, options, env, readTestCommand) {
     if (!statSync(file).isFile()) throw new Error('Invalid progress file');
     return sha256(readFileSync(file));
   };
-  return { digest, head, environment, tasksDigest: raw(tasks), handoffDigest: raw(progress + 'handoff.md') };
+  // Short per-path digests only name what changed between two reads. They never replace the combined digest.
+  const files = Object.fromEntries(entries.map(([path, value]) =>
+    [relative(projectDir, path).split(sep).join('/'), sha256(JSON.stringify(value)).slice(0, 12)]));
+  return { digest, head, environment, files, tasksDigest: raw(tasks), handoffDigest: raw(progress + 'handoff.md') };
+}
+
+// The paths whose content differs between two reads, for the operator. Bounded, project paths only.
+export function changedPaths(before, after, limit = 20) {
+  const found = ['head', 'environment'].filter(label => before?.[label] !== after?.[label]).map(label => '(' + label + ')');
+  const left = before?.files ?? {};
+  const right = after?.files ?? {};
+  for (const path of [...new Set([...Object.keys(left), ...Object.keys(right)])].sort()) {
+    if (left[path] !== right[path]) found.push(path);
+  }
+  return found.slice(0, limit).map(path => path.slice(0, 200));
 }
 
 export async function fingerprint(projectDir, changeId, options = {}, env = process.env) {
@@ -299,7 +321,8 @@ export async function fingerprint(projectDir, changeId, options = {}, env = proc
     const { readTestCommand } = await import('./evidence.js');
     const first = await snapshot(projectDir, changeId, options, env, readTestCommand);
     const second = await snapshot(projectDir, changeId, options, env, readTestCommand);
-    return { ...second, unstable: JSON.stringify(first) !== JSON.stringify(second) };
+    const unstable = JSON.stringify(first) !== JSON.stringify(second);
+    return { ...second, unstable, ...(unstable && { changed: changedPaths(first, second) }) };
   } catch {
     return { unstable: true, digest: null, head: null, environment: null, tasksDigest: null, handoffDigest: null };
   }

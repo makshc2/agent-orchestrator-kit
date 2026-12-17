@@ -17,7 +17,7 @@
       fi
   script:
     - npx openspec validate --all --strict
-    - npx agent-orchestrator-kit gate-check --base "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-HEAD~1}"
+    - npx agentik-factory gate-check --base "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-HEAD~1}"
     - |
       run_pm_script() {
         local name=$1
@@ -57,12 +57,12 @@ agent-archive:
         [ -d "$dir" ] || continue
         name=$(basename "$dir")
         [ "$name" = "archive" ] && continue
-        npx agent-orchestrator-kit archive "$name" --sync --if-ready
+        npx agentik-factory archive "$name" --sync --if-ready
       done
     - |
       set -eu
-      git config user.name "agent-orchestrator-kit[bot]"
-      git config user.email "agent-orchestrator-kit@noreply.invalid"
+      git config user.name "agentik-factory[bot]"
+      git config user.email "agentik-factory@noreply.invalid"
       git add -A openspec
       if git diff --cached --quiet; then
         echo "nothing archived"

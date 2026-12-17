@@ -48,7 +48,7 @@ jobs:
         run: npx openspec validate --all --strict
 
       - name: Gate check (review gate)
-        run: npx agent-orchestrator-kit gate-check --base "${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || 'HEAD~1' }}"
+        run: npx agentik-factory gate-check --base "${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || 'HEAD~1' }}"
 
       - name: Lint (npm)
         if: steps.pm.outputs.manager == 'npm'
@@ -132,14 +132,14 @@ jobs:
             [ -d "$dir" ] || continue
             name=$(basename "$dir")
             [ "$name" = "archive" ] && continue
-            npx agent-orchestrator-kit archive "$name" --sync --if-ready
+            npx agentik-factory archive "$name" --sync --if-ready
           done
 
       - name: Commit and push the archive
         run: |
           set -eu
-          git config user.name "agent-orchestrator-kit[bot]"
-          git config user.email "agent-orchestrator-kit@users.noreply.github.com"
+          git config user.name "agentik-factory[bot]"
+          git config user.email "agentik-factory@users.noreply.github.com"
           git add -A openspec
           if git diff --cached --quiet; then
             echo "nothing archived"

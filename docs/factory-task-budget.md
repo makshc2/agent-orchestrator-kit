@@ -33,9 +33,9 @@ Save this example as `ticket.json`. Replace the illustrative numbers with your t
 ```
 
 ```sh
-npx agent-orchestrator-kit factory triage add-export ticket.json
+npx agentik-factory factory triage add-export ticket.json
 # Adjust the ticket, preview again and then accept the calculation.
-npx agent-orchestrator-kit factory intake add-export ticket.json
+npx agentik-factory factory intake add-export ticket.json
 ```
 
 The effective tier selects the base. For each dimension, Factory takes the larger of the base and the largest eligible observation, clips it to the global ceiling and applies any explicit override within that ceiling. The optional top-level `budget` further caps `verify`. All limits are positive safe integers except `repairs`, which may be zero. Omit `override` entirely to accept the recommendation.
@@ -51,12 +51,12 @@ Only `factory run --help` ends with “For new task budgets, calculated token an
 For the example above, use a trusted local module and a `limits.json` containing `{"repairs":2,"tokens":100000,"reviewerReserve":{"tokens":20000}}`. The hard token cap is 100,000 even though the advisory target is 90,000. Before Reviewer spends any tokens, the other roles can use up to 80,000 combined. The unused part of the reserve stays protected across calls.
 
 ```sh
-npx agent-orchestrator-kit factory run add-export --adapter ./trusted.mjs --limits limits.json
-npx agent-orchestrator-kit factory status add-export --json --live
-npx agent-orchestrator-kit factory watch add-export --live
+npx agentik-factory factory run add-export --adapter ./trusted.mjs --limits limits.json
+npx agentik-factory factory status add-export --json --live
+npx agentik-factory factory watch add-export --live
 ```
 
-For the bundled Codex adapter use three `codex` labels. For [per-role routing](factory-provider-routing.md), set each label before intake to the corresponding map entry's provider, for example `codex`, `claude` and `grok-cursor`. Then use `npx agent-orchestrator-kit factory run add-export --providers providers.json --limits limits.json`. The executor labels define the historical comparison group. Route files and models are also bound to a particular run.
+For the bundled Codex adapter use three `codex` labels. For [per-role routing](factory-provider-routing.md), set each label before intake to the corresponding map entry's provider, for example `codex`, `claude` and `grok-cursor`. Then use `npx agentik-factory factory run add-export --providers providers.json --limits limits.json`. The executor labels define the historical comparison group. Route files and models are also bound to a particular run.
 
 In advisory mode, exceeding the calculated target appears in `taskBudget.exceeded` and in the live status or watch output. Factory continues to the next role. Explicit token, cost and role caps from `--limits` remain enforced. In hard mode, the stricter token cap wins and the calculated time cap is also enforced. Both modes enforce repair and verification attempt caps and any configured Reviewer reserve.
 
@@ -81,7 +81,7 @@ With at least three compatible observations per phase, model and effort, Factory
 If a task with `taskBudget` stops at a hard token limit and has a recorded result to continue from, specify a new **total** token cap. Keep the original provider map or adapter and limits file.
 
 ```sh
-npx agent-orchestrator-kit factory run NAME --providers providers.json --limits limits.json --raise-tokens 180000
+npx agentik-factory factory run NAME --providers providers.json --limits limits.json --raise-tokens 180000
 ```
 
 The total must fit the ticket's original global token ceiling. Version 1 snapshots also enforce the original `--limits` token cap. The total must cover recorded usage and leave enough allowance for any next role, including its applicable reserve. Unknown usage and other hard limits can still prevent recovery.
@@ -100,7 +100,7 @@ Legacy session bases, overlap claims, missing bindings, ambiguous ownership and 
 
 ## Check one run
 
-Run `npx agent-orchestrator-kit factory budget-check NAME` in the project root. It checks the named run against the tier and executors saved at intake. For a valid name it exits zero and prints one JSON object, even without state. It skips symbolic links, writes nothing, starts no checks or agents and prints no operator line, paths, identifiers or raw errors.
+Run `npx agentik-factory factory budget-check NAME` in the project root. It checks the named run against the tier and executors saved at intake. For a valid name it exits zero and prints one JSON object, even without state. It skips symbolic links, writes nothing, starts no checks or agents and prints no operator line, paths, identifiers or raw errors.
 
 For example, a run with 90 tokens and matching proof returns `{"status":"confirmed","tokens":90,"difference":0}`.
 

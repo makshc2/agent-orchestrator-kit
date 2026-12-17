@@ -2,7 +2,8 @@ import { codexProjection, projectionText } from './factory-projection.mjs';
 import { retryPolicy } from './factory-retries.mjs';
 import { detectLanguage, validateLanguage } from './factory-language.mjs';
 import { promptText } from './factory-messages.mjs';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
+import { taskName } from './factory-task-name.mjs';
 import { spawnSync } from 'node:child_process';
 import { readVerifierConfig } from '../bin/hooks/workflow/evidence.js';
 import { closed } from '../bin/project-knowledge.js';
@@ -172,7 +173,7 @@ function quoteMessage(offer, t) {
 }
 
 export function planPrompt(input, cwd) {
-  const { description, name = 'task-' + randomUUID().slice(0, 12).replace('-', ''), answers = {} } = input ?? {};
+  const { description, name = taskName(description, cwd), answers = {} } = input ?? {};
   const language = input?.language === undefined
     ? detectLanguage(typeof description === 'string' ? description : '', cwd) : input.language;
   try { validateLanguage(language); }

@@ -69,7 +69,7 @@ test('prompt (en) follows the parent-driven protocol: no Memory read, no routine
   assert.match(out, /You are the conductor/);
   assert.match(out, /HARD STOP/);
   assert.match(out, /subagent-spec-reviewer/);
-  assert.match(out, /npx agent-orchestrator-kit handoff add-thing --restore/);
+  assert.match(out, /npx agentik-factory handoff add-thing --restore/);
   for (const line of ['- Closed role:', '- Change:', '- Done:', '- Blocked:', '- Attach:', '- Subagents for this session:', '- Constraints:']) {
     assert.ok(out.includes(line), `missing ${line}`);
   }
@@ -82,7 +82,7 @@ test('prompt (en) follows the parent-driven protocol: no Memory read, no routine
   assert.doesNotMatch(out, /Memory MCP/);
   assert.doesNotMatch(out, /- Decisions:/);
   assert.doesNotMatch(out, /Mandatory start/);
-  assert.doesNotMatch(out, /agent-orchestrator-kit status/);
+  assert.doesNotMatch(out, /agentik-factory status/);
   assert.doesNotMatch(out, /^\d+\. /m, 'no numbered step lists remain');
 });
 
@@ -112,7 +112,7 @@ test('prompt Start is one CLI call and Exit HARD STOP is two lines', () => {
     const exitLines = exit.split('\n').filter((l) => l.trim());
     assert.equal(exitLines.length, 2, `${lang} Exit is two lines`);
     assert.match(exitLines[0], /openspec\/changes\/add-thing\/handoff\.md/);
-    assert.match(exitLines[0], /npx agent-orchestrator-kit handoff add-thing/);
+    assert.match(exitLines[0], /npx agentik-factory handoff add-thing/);
     assert.match(exitLines[0], /\/opsx:…/);
     assert.match(exitLines[1], /\.agents\/rules\/session-handoff\.mdc/);
   }
@@ -220,7 +220,7 @@ test('templates agree with the parent-driven protocol', () => {
   assert.match(start, /handoff <name> --restore/);
   assert.match(start, /No separate Memory MCP read step/);
   assert.match(start, /ONLY if both are unavailable/);
-  assert.doesNotMatch(start, /^\d+\. `npx agent-orchestrator-kit status`/m);
+  assert.doesNotMatch(start, /^\d+\. `npx agentik-factory status`/m);
   assert.match(rule, /Done\/Blocked\/Attach\/spawn\/HARD STOP/);
   assert.doesNotMatch(rule, /Done\/Decisions\/Blocked/);
   assert.match(rule, /[Ss]elf-contained/);
@@ -229,9 +229,9 @@ test('templates agree with the parent-driven protocol', () => {
 
   const orchestration = readFileSync(join(KIT_ROOT, 'templates/.agents/rules/agent-orchestration.mdc'), 'utf-8');
   assert.doesNotMatch(orchestration, /persist via `session-handoff`/);
-  assert.match(orchestration, /Exit HARD STOP: parent writes `handoff\.md` → `npx agent-orchestrator-kit handoff <name>` \(exit 0\)/);
+  assert.match(orchestration, /Exit HARD STOP: parent writes `handoff\.md` → `npx agentik-factory handoff <name>` \(exit 0\)/);
   assert.match(orchestration, /`session-handoff` persist only if the CLI failed/);
-  assert.match(orchestration, /Start: honor pasted `\/opsx:\*` → `npx agent-orchestrator-kit handoff <name> --restore`/);
+  assert.match(orchestration, /Start: honor pasted `\/opsx:\*` → `npx agentik-factory handoff <name> --restore`/);
 
   const skill = readFileSync(join(KIT_ROOT, 'templates/.agents/skills/agent-orchestration/SKILL.md'), 'utf-8');
   assert.doesNotMatch(skill, /Read Memory entities/);

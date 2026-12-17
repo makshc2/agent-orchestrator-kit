@@ -6,12 +6,12 @@ lean-archive — requirements merged from change lean-pipeline-v2.
 
 ### Requirement: Детермінований archive через CLI
 
-Команда `npx agent-orchestrator-kit archive <name>` SHALL виконувати повний цикл архівації без LLM-рішень: перевірка гейтів, переміщення change у датований архів, strict-валідація, фінальний handoff.
+Команда `npx agentik-factory archive <name>` SHALL виконувати повний цикл архівації без LLM-рішень: перевірка гейтів, переміщення change у датований архів, strict-валідація, фінальний handoff.
 
 #### Scenario: Успішна архівація завершеного change
 
 - **GIVEN** change з `review.md` (`Verdict: APPROVE`), усіма тасками `[x]` і відсутнім target-архівом
-- **WHEN** виконується `npx agent-orchestrator-kit archive <name> --sync`
+- **WHEN** виконується `npx agentik-factory archive <name> --sync`
 - **THEN** delta specs зливаються в `openspec/specs/`, change переміщується в `openspec/changes/archive/YYYY-MM-DD-<name>`, `openspec validate --all --strict` проходить, exit code 0, stdout містить підсумок (change, archive path, sync status)
 
 #### Scenario: Відмова на незакритому гейті
@@ -34,18 +34,18 @@ lean-archive — requirements merged from change lean-pipeline-v2.
 
 ### Requirement: Тонка команда opsx-archive
 
-Команда `templates/.agents/commands/opsx-archive.md` SHALL бути тонкою fallback-обгорткою над CLI: нормальний шлях archive — термінал (`npx agent-orchestrator-kit archive <name> --sync`) або opt-in CI, а команду використовують лише коли це було неможливо чи CLI відмовив. Вона SHALL резолвити ім'я change, викликати `archive`, показувати stdout, а на exit ≠ 0 друкувати відмову зі stderr і зупинятись. Вона MUST NOT спавнити phase-субагентів,
+Команда `templates/.agents/commands/opsx-archive.md` SHALL бути тонкою fallback-обгорткою над CLI: нормальний шлях archive — термінал (`npx agentik-factory archive <name> --sync`) або opt-in CI, а команду використовують лише коли це було неможливо чи CLI відмовив. Вона SHALL резолвити ім'я change, викликати `archive`, показувати stdout, а на exit ≠ 0 друкувати відмову зі stderr і зупинятись. Вона MUST NOT спавнити phase-субагентів,
 
 #### Scenario: Розмір і зміст команди
 
 - **GIVEN** встановлений kit після `init` або `update`
 - **WHEN** читається `.agents/commands/opsx-archive.md`
-- **THEN** файл ≤ 1.5 KB, не містить підрядка `spec-archiver`, містить виклик `npx agent-orchestrator-kit archive`
+- **THEN** файл ≤ 1.5 KB, не містить підрядка `spec-archiver`, містить виклик `npx agentik-factory archive`
 
 #### Scenario: Нормальний шлях — термінал, команда — fallback
 
 - **WHEN** читається `.agents/commands/opsx-archive.md`
-- **THEN** перший абзац називає термінал (`npx agent-orchestrator-kit archive <name> --sync`) або opt-in CI нормальним шляхом, а команду — fallback
+- **THEN** перший абзац називає термінал (`npx agentik-factory archive <name> --sync`) або opt-in CI нормальним шляхом, а команду — fallback
 - **AND** файл не має заголовків Session Start / Session Exit
 
 #### Scenario: Відмова CLI друкується і зупиняє команду
@@ -60,7 +60,7 @@ lean-archive — requirements merged from change lean-pipeline-v2.
 - **THEN** MUST NOT містити інструкцій ручного merge specs чи move і MUST NOT містити блоку Session Start / Exit (фінальний `handoff.md` пише CLI).
 ### Requirement: Гейті archive не залежать від metrics.json
 
-Гейті команди `npx agent-orchestrator-kit archive <name>` (review APPROVE, усі таски `[x]`, явне sync-рішення, вільний target-шлях, rollback при падінні `openspec validate --all --strict`) MUST NOT включати перевірку наявності, вмісту чи заповненості `metrics.json` або секції `## Metrics` у `handoff.md`, за єдиним винятком Gate 0 (наступний абзац). Відсутній `metrics.json`, порожній spend, `null` модель,
+Гейті команди `npx agentik-factory archive <name>` (review APPROVE, усі таски `[x]`, явне sync-рішення, вільний target-шлях, rollback при падінні `openspec validate --all --strict`) MUST NOT включати перевірку наявності, вмісту чи заповненості `metrics.json` або секції `## Metrics` у `handoff.md`, за єдиним винятком Gate 0 (наступний абзац). Відсутній `metrics.json`, порожній spend, `null` модель,
 
 #### Scenario: Metrics не є archive-гейтом
 
@@ -106,7 +106,7 @@ lean-archive — requirements merged from change lean-pipeline-v2.
 - **AND** Семантика самої фіналізації `metrics.json` на archive — створення файлу, `archivedAt`, `pending: null`, сесія `Archiver` / `archive` з `startedAt` з pending start і `durationMs` = дельта (не штучний `null`), leftover попередньої сесії до вікна Archiver, ланцюжки резолву `model` / `platform` / spend, opt-in `--collect`, warning про `null` `spend.costUsd` і зводка в stdout — належить capability `change-metrics` (див. «Archive завжди фіналізує metrics.json після успішного move»). `lean-archive` MUST NOT дублювати ці правила.
 ### Requirement: Gate 0: archive відмовляє для вже заархівованої зміни
 
-`npx agent-orchestrator-kit archive <name>` SHALL виконувати Gate 0 одразу після резолву change (існування каталогу `openspec/changes/<name>/`) і **до** Gate 1, до sync-запису в `openspec/specs/`, до запису `pending` у `metrics.json` і до переміщення. Команда MUST відмовити (stderr, exit code 1, нічого не змінено), коли в АКТИВНОМУ каталозі change-у виконується хоча б одна умова: `metrics.json` є валідним JSON із непорожнім рядком `archivedAt`,
+`npx agentik-factory archive <name>` SHALL виконувати Gate 0 одразу після резолву change (існування каталогу `openspec/changes/<name>/`) і **до** Gate 1, до sync-запису в `openspec/specs/`, до запису `pending` у `metrics.json` і до переміщення. Команда MUST відмовити (stderr, exit code 1, нічого не змінено), коли в АКТИВНОМУ каталозі change-у виконується хоча б одна умова: `metrics.json` є валідним JSON із непорожнім рядком `archivedAt`,
 
 #### Scenario: archivedAt в активному metrics.json відмовляє без змін
 
@@ -141,7 +141,7 @@ lean-archive — requirements merged from change lean-pipeline-v2.
 - **THEN** або `handoff.md` має `## Next command` = `none` (без урахування регістру й бектиків). Повідомлення MUST містити `already-archived gate failed`, назву маркера (`metrics.json archivedAt is set (<значення>)` або `handoff.md Next command is none`) і спосіб відновлення: якщо каталог — повторно відкрита копія, очистити `archivedAt` у `metrics.json` або вписати справжній `## Next command` у `handoff.md` і повторити archive. Gate 0 MUST бути fail-open: відсутній, нечитабельний чи невалідний `metrics.json`, `archivedAt: null` або порожній рядок, відсутній `handoff.md` та будь-яке інше значення `## Next command` не є причиною відмови. Gate 0 MUST NOT визначати «вже заархівовано» за існуванням `openspec/changes/archive/*-<name>` будь-якої дати (повторно використане ім'я зміни не дає хибної відмови) і MUST NOT мати прапорця-обходу: `--force` лишається лише підтвердженням `--no-sync`.
 ### Requirement: archive --if-ready для CI: не готова зміна — це skip, а не помилка
 
-`npx agent-orchestrator-kit archive <name> --if-ready` SHALL бути CI-режимом тієї самої команди. Після валідації імені та `--platform` і резолву change (існування каталогу) вона MUST перевіряти в такому порядку й **до** будь-якого запису (sync, `pending`, переміщення): (1) `pipeline.archive_after_merge` = `false` → skip з причиною `archive_after_merge is false`; (2) маркер Gate 0 → skip з причиною `already archived — <маркер>`; (3) готовність — результат єдиної функції блокерів,
+`npx agentik-factory archive <name> --if-ready` SHALL бути CI-режимом тієї самої команди. Після валідації імені та `--platform` і резолву change (існування каталогу) вона MUST перевіряти в такому порядку й **до** будь-якого запису (sync, `pending`, переміщення): (1) `pipeline.archive_after_merge` = `false` → skip з причиною `archive_after_merge is false`; (2) маркер Gate 0 → skip з причиною `already archived — <маркер>`; (3) готовність — результат єдиної функції блокерів,
 
 #### Scenario: archive_after_merge false дає skip
 
@@ -238,10 +238,10 @@ lean-archive — requirements merged from change lean-pipeline-v2.
 #### Scenario: Решта норми
 
 - **WHEN** застосовується ця вимога
-- **THEN** умову `github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && vars.AOK_ARCHIVE_ON_MERGE == 'true'`, `concurrency` з `group: agent-archive` і `cancel-in-progress: false`, `permissions: contents: write` та власний `actions/checkout` з `fetch-depth: 0` і `token: ${{ secrets.AOK_ARCHIVE_TOKEN || github.token }}` (окремий job, бо облікові дані checkout-а job-а `verify` перебили б токен із правом bypass на push). GitLab-job `agent-archive` MUST мати `extends: .agent-verify-base`, `needs: ["agent-verify"]` і `rules` з умовою `$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $AOK_ARCHIVE_ON_MERGE == "true"` та пушити через CI/CD variable `AOK_ARCHIVE_TOKEN`. Обидва job-и MUST для кожного `openspec/changes/<name>/` (крім `archive`) викликати `npx agent-orchestrator-kit archive "$name" --sync --if-ready` — готовність вирішує CLI, а не YAML; потім `git add -A openspec`, нічого не комітити, коли `git diff --cached --quiet`, інакше зробити один коміт `chore(openspec): archive merged change [skip ci]` і запушити його в default-гілку. Коментар біля job-а MUST пояснювати opt-in змінну, токен із правом push у захищену гілку (branch-protection bypass), `[skip ci]` проти циклу запусків і те, що термінал — шлях за замовчуванням. Наявні job-и `verify`, `.agent-verify-base`, `agent-verify` і їхні кроки MUST лишатися без змін.
+- **THEN** умову `github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && vars.AOK_ARCHIVE_ON_MERGE == 'true'`, `concurrency` з `group: agent-archive` і `cancel-in-progress: false`, `permissions: contents: write` та власний `actions/checkout` з `fetch-depth: 0` і `token: ${{ secrets.AOK_ARCHIVE_TOKEN || github.token }}` (окремий job, бо облікові дані checkout-а job-а `verify` перебили б токен із правом bypass на push). GitLab-job `agent-archive` MUST мати `extends: .agent-verify-base`, `needs: ["agent-verify"]` і `rules` з умовою `$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $AOK_ARCHIVE_ON_MERGE == "true"` та пушити через CI/CD variable `AOK_ARCHIVE_TOKEN`. Обидва job-и MUST для кожного `openspec/changes/<name>/` (крім `archive`) викликати `npx agentik-factory archive "$name" --sync --if-ready` — готовність вирішує CLI, а не YAML; потім `git add -A openspec`, нічого не комітити, коли `git diff --cached --quiet`, інакше зробити один коміт `chore(openspec): archive merged change [skip ci]` і запушити його в default-гілку. Коментар біля job-а MUST пояснювати opt-in змінну, токен із правом push у захищену гілку (branch-protection bypass), `[skip ci]` проти циклу запусків і те, що термінал — шлях за замовчуванням. Наявні job-и `verify`, `.agent-verify-base`, `agent-verify` і їхні кроки MUST лишатися без змін.
 ### Requirement: Archive з терміналу не потребує клієнта IDE
 
-`npx agent-orchestrator-kit archive <name> --sync`, запущений зі звичайного терміналу (жодного `CURSOR_*`, `CLAUDE*`, `AMP_*` env і без `--platform`), SHALL завершуватись exit code 0 за закритих гейтів, фіналізувати `metrics.json` (`archivedAt` заповнено, `pending: null`) і додавати сесію `Archiver` з `platform: null` (за capability `change-metrics`, вимога «Опційна платформа сесії»), `spendSource: "unreported"` і без токенів. Попередження `metrics: …` у stderr (невідомий клієнт, `null` модель,
+`npx agentik-factory archive <name> --sync`, запущений зі звичайного терміналу (жодного `CURSOR_*`, `CLAUDE*`, `AMP_*` env і без `--platform`), SHALL завершуватись exit code 0 за закритих гейтів, фіналізувати `metrics.json` (`archivedAt` заповнено, `pending: null`) і додавати сесію `Archiver` з `platform: null` (за capability `change-metrics`, вимога «Опційна платформа сесії»), `spendSource: "unreported"` і без токенів. Попередження `metrics: …` у stderr (невідомий клієнт, `null` модель,
 
 #### Scenario: Terminal archive без env клієнта
 

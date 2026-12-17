@@ -4,7 +4,7 @@
 # openspec/specs/, builds a prompt, calls Amp CLI, and produces
 # artifacts/verdict.json.
 #
-# Installed by agent-orchestrator-kit (init --ci gitlab --spec-verify).
+# Installed by agentik-factory (init --ci gitlab --spec-verify).
 #
 # Usage:  ./scripts/verify-specs.sh
 # Env:    CI_MERGE_REQUEST_DIFF_BASE_SHA (GitLab CI provides it)

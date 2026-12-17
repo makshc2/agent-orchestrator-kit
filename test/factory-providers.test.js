@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { dispatchAnalysis, dispatchProvider, loadProviders, supportsAnalysis } from '../scripts/factory-providers.mjs';
+import { reviewReplySchema } from '../scripts/factory-analysis-reply.mjs';
 
 const claude = { provider: 'claude' };
 const cursor = { provider: 'cursor' };
@@ -189,13 +190,16 @@ test('reply-usage: only a Codex Reviewer retains tokens from a broken answer fil
 test('reply-usage: a broken review returns only the trusted CLI counters', t => {
   const { fake, run } = fixture(t);
   for (const name of ['claude', 'cursor-agent']) fake(name, 'console.log(process.env.REPLY)');
+  // The reason is a fixed category: the reply itself is never returned.
   assert.deepEqual(run(cursor, 'Reviewer', { result: '{"summary":"ok","verdict":"REQUEST CHANGES","verdict":"APPROVE"}' }),
-    { ...evidence, usageOnly: true, tokens: 7, costMicros: 9 });
-  assert.deepEqual(run(cursor, 'Reviewer', { result: 'APPROVE' }), { ...evidence, usageOnly: true, tokens: 7, costMicros: 9 });
+    { ...evidence, usageOnly: true, invalidReason: 'INVALID_JSON', tokens: 7, costMicros: 9 });
+  assert.deepEqual(run(cursor, 'Reviewer', { result: 'APPROVE' }),
+    { ...evidence, usageOnly: true, invalidReason: 'INVALID_JSON', tokens: 7, costMicros: 9 });
   for (const route of [claude, grokCursor]) {
-    for (const fields of [{}, { summary: ' ' }, { summary: 'PRIVATE', tokens: 99 }]) {
+    for (const [fields, invalidReason] of [[{}, 'INVALID_RESPONSE_FIELDS'], [{ summary: ' ' }, 'EMPTY_SUMMARY'],
+      [{ summary: 'PRIVATE', tokens: 99 }, 'INVALID_RESPONSE_FIELDS']]) {
       const patch = { result: JSON.stringify({ verdict: 'APPROVE', ...fields }), usage: undefined, costMicros: 0 };
-      assert.deepEqual(run(route, 'Reviewer', patch), { ...evidence, usageOnly: true, tokens: null, costMicros: 0 });
+      assert.deepEqual(run(route, 'Reviewer', patch), { ...evidence, usageOnly: true, invalidReason, tokens: null, costMicros: 0 });
     }
   }
 });
@@ -226,6 +230,10 @@ test('each CLI gets a fresh process, exact allowed flags and private role contex
   `);
   const base = ['-p', '--output-format', 'json'];
   const safe = [...base, '--no-session-persistence', '--safe-mode', '--permission-prompts', 'none'];
+  // Safe mode drops the project's permission rules: the Implementer is granted edits and shell, never history changes.
+  const implementer = [...safe, '--permission-mode', 'acceptEdits', '--allowedTools', 'Bash', '--disallowedTools',
+    ...['commit', 'push', 'reset', 'clean', 'stash', 'rebase', 'checkout', 'restore'].map(verb => 'Bash(git ' + verb + ' *)'),
+    'Bash(sudo *)', 'Bash(rm -rf *)'];
   const unknown = { ...ok, tokens: null, costMicros: null };
   const absent = { usage: undefined, costMicros: undefined };
   const pids = new Set();
@@ -244,18 +252,88 @@ test('each CLI gets a fresh process, exact allowed flags and private role contex
     const data = JSON.parse(call.input.split('\n').at(-1));
     assert.deepEqual([data.role, data.identity, data.previous], [role, 'ticket:PRIVATE', 'PRIVATE plan']);
   }
-  check(claude, safe, { subtype: 'success', permission_denials: [] }, ok);
+  check(claude, implementer, { subtype: 'success', permission_denials: [] }, ok);
+  // A denied call did not run: the paid implementation reply is kept and checked from the files afterwards.
+  check(claude, implementer, { permission_denials: [{ tool_name: 'WebFetch' }] }, ok);
+  // After a long tool session the closing message may carry a sentence or a fence around the summary object.
+  const summary = JSON.stringify({ summary: 'ok' });
+  check(claude, implementer, { result: 'The work is done.\n\n' + summary }, ok);
+  check(claude, implementer, { result: 'The work is done.\n```json\n' + summary + '\n```' }, ok);
+  check(claude, implementer, { result: 'Edited {"summary": 1} first. ' + summary }, ok);
+  // No usable summary: a paid Claude implementation keeps its accounting, the files carry the result.
+  const fallback = { ...ok, summary: 'Implementation call finished without the required summary' };
+  check(claude, implementer, { result: 'PRIVATE prose with no object' }, fallback);
+  check(claude, implementer, { result: summary + ' trailing PRIVATE' }, fallback);
+  check(claude, implementer, { result: JSON.stringify({ summary: 'ok', extra: 1 }) }, fallback);
+  check(claude, implementer, { result: 'PRIVATE', usage: undefined }, { ...fallback, tokens: null });
+  assert.throws(() => run(claude, 'Implementer', { result: 'PRIVATE', usage: undefined, costMicros: undefined }),
+    { message: 'Invalid provider response' });
   check(cursor, base, {}, ok);
-  check(claude, safe, absent, unknown);
+  check(claude, implementer, absent, unknown);
   check(cursor, base, absent, unknown);
   check(cursor, base, { usage: { inputTokens: 3, outputTokens: 4, cacheReadTokens: 1 }, costMicros: undefined }, unknown);
-  check(claude, [...safe, '--tools', 'Read,Grep,Glob'], { result: answer('REQUEST CHANGES') },
-    { ...ok, verdict: 'REQUEST CHANGES' }, 'Reviewer');
+  check(claude, [...safe, '--tools', 'Read,Grep,Glob', '--json-schema', JSON.stringify(reviewReplySchema)],
+    { result: answer('REQUEST CHANGES') }, { ...ok, verdict: 'REQUEST CHANGES' }, 'Reviewer');
   check(cursor, [...base, '--mode', 'ask'], { session_id: ' id ', result: answer('REQUEST CHANGES') },
     { ...ok, agent: ' id ', verdict: 'REQUEST CHANGES' }, 'Reviewer');
   check(grokCursor, [...base, '--mode', 'ask', '--model', grokCursor.model], { result: answer('APPROVE') },
     { ...ok, verdict: 'APPROVE' }, 'Reviewer');
   for (const verdict of [undefined, 'OK']) check(cursor, [...base, '--mode', 'ask'], { result: answer(verdict) }, ok, 'Reviewer');
+});
+
+test('Claude reads exactly the files a task names outside the project, in every role', t => {
+  const { cwd, fake, request, bin } = fixture(t);
+  const named = mkdtempSync(join(tmpdir(), 'named-'));
+  t.after(() => rmSync(named, { recursive: true, force: true }));
+  const file = realpathSync(join(named, '..')) + '/' + named.split('/').at(-1) + '/kerberos.pdf';
+  writeFileSync(file, 'x');
+  fake('claude', `
+    const fs = require('node:fs');
+    fs.writeFileSync('call', JSON.stringify(process.argv.slice(2)));
+    console.log(process.env.REPLY);
+  `);
+  const env = { PATH: bin, HOME: cwd, REPLY: JSON.stringify({ ...result, result: JSON.stringify({ summary: 'ok' }) }) };
+  const allowed = () => {
+    const args = JSON.parse(readFileSync(join(cwd, 'call'), 'utf8'));
+    const at = args.indexOf('--allowedTools');
+    const rest = at < 0 ? [] : args.slice(at + 1);
+    const end = rest.findIndex(arg => arg.startsWith('--'));
+    return end < 0 ? rest : rest.slice(0, end);
+  };
+  const named_ = { ...request, identity: 'ticket:Compare the output with ' + file + ', please' };
+  for (const role of ['Implementer', 'Reviewer']) {
+    dispatchProvider(claude, { ...named_, role }, { cwd, timeout: 5000, env });
+    const own = role === 'Implementer' ? ['Bash'] : [];
+    assert.deepEqual(allowed(), [...own, 'Read(/' + file + ')'], role);
+    dispatchProvider(claude, { ...request, role }, { cwd, timeout: 5000, env });
+    assert.deepEqual(allowed(), own, role);
+  }
+  // The planning call keeps its narrow write rules and adds the same read rule.
+  dispatchProvider(claude, { ...named_, role: 'Architect', operation: 'plan' }, { cwd, timeout: 5000, env });
+  const plan = allowed();
+  assert.equal(plan.at(-1), 'Read(/' + file + ')');
+  assert.deepEqual(plan.slice(0, -1).map(rule => rule.replace(/\/[^/]+$/, '')), Array(4).fill('Edit(./openspec/changes/demo').map((rule, i) => i === 3 ? rule + '/specs/*' : rule));
+  // A path in the task is never turned into an allowance for a file that does not exist.
+  dispatchProvider(claude, { ...request, identity: 'ticket:See ' + file + '.missing', role: 'Reviewer' }, { cwd, timeout: 5000, env });
+  assert.deepEqual(allowed(), []);
+});
+
+test('every analysis slot may read the files the task names outside the project and nothing else', t => {
+  const { analysis, analyze, call } = analysisFixture(t);
+  const named = mkdtempSync(join(tmpdir(), 'named-'));
+  t.after(() => rmSync(named, { recursive: true, force: true }));
+  const folder = realpathSync(named);
+  writeFileSync(join(folder, 'kerberos.pdf'), 'x');
+  const tail = () => {
+    const args = JSON.parse(readFileSync(call, 'utf8')).args;
+    return args.includes('--allowedTools') ? args.slice(args.indexOf('--allowedTools') + 1) : [];
+  };
+  for (const slot of [1, 2, 3]) {
+    analyze(claude, {}, { ...analysis, slot, identity: 'ticket:Compare with ' + folder + '/kerberos.pdf and ' + folder + '/' });
+    assert.deepEqual(tail(), ['Read(/' + folder + '/kerberos.pdf)', 'Read(/' + folder + '/**)'], 'slot ' + slot);
+  }
+  analyze(claude, {}, { ...analysis, identity: 'ticket:Only a relative src/a.js and /etc/passwd' });
+  assert.deepEqual(tail(), []);
 });
 
 test('a timed-out external CLI cannot leave a worker writing to the project',

@@ -1,4 +1,4 @@
-import { validatePolicy, retryCounts, maxRounds } from './factory-retries.mjs';
+import { validatePolicy, retryCounts, maxRounds, reviewFailures } from './factory-retries.mjs';
 import { callOrder, validatePhaseCalls, validatePhasePlan } from './factory-phase-models.mjs';
 import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
@@ -298,7 +298,7 @@ function phaseIsIncomplete(run, limits, i, r) {
 function checkPhase(run, byRole, limits) {
   const a = byRole.Architect.attempts;
   const i = byRole.Implementer.attempts;
-  const r = byRole.Reviewer.attempts - (run.specRounds?.length ?? 0) + (run.unreviewed?.length ?? 0);
+  const r = byRole.Reviewer.attempts - (run.specRounds?.length ?? 0) - reviewFailures(run).length + (run.unreviewed?.length ?? 0);
   if (Object.hasOwn(run, 'incomplete')) {
     requireValid(Array.isArray(run.specRounds) && run.specRounds.at(-1) === a
       && a === run.planningRepairs + (run.analysis ? 2 : 1)
@@ -508,6 +508,17 @@ function read(file) {
 
 // Check saved charges before a command changes the running marker or workflow.
 // A manual workflow can legitimately have no role checkpoint.
+// A spec review is charged, but its reply was never accepted, so the call is still reserved as uncertain.
+// Releases before 0.27.3 stopped here for good. The cost is known, so the review may be asked for once more.
+export function unacceptedSpecReview(run) {
+  return Boolean(run) && run.phase === 'uncertain' && run.reserved === 'Reviewer' && run.specRetry === undefined
+    && Array.isArray(run.specRounds) && run.specRounds.length > 0 && !Object.hasOwn(run, 'phasePlan')
+    && run.byRole?.Implementer?.attempts === 0 && run.specRounds.at(-1) === run.byRole.Architect?.attempts
+    && Array.isArray(run.taskBudget?.charges)
+    && run.taskBudget.charges.length === roles.reduce((sum, role) => sum + run.byRole[role].attempts, 0)
+    && count(run.usage?.tokens) && count(run.usage?.costMicros);
+}
+
 export function checkedAgents(cwd, name, state) {
   if (!state?.taskBudget) return;
   const dir = resolve(cwd, '.agents/factory/agents');

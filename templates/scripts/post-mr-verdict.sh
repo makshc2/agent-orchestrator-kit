@@ -2,7 +2,7 @@
 # ──────────────────────────────────────────────────────────────
 # Posts spec verifier verdict as a GitLab MR comment.
 #
-# Installed by agent-orchestrator-kit (init --ci gitlab --spec-verify).
+# Installed by agentik-factory (init --ci gitlab --spec-verify).
 #
 # Usage:  ./scripts/post-mr-verdict.sh
 # Env:    CI_API_V4_URL, CI_PROJECT_ID, CI_MERGE_REQUEST_IID,
@@ -142,7 +142,7 @@ ${MISSING_TABLE}
 ${SCOPE_CREEP_TABLE}
 
 ---
-_AI Spec Verifier • agent-orchestrator-kit • Pipeline: ${CI_PIPELINE_ID:-local}_"
+_AI Spec Verifier • agentik-factory • Pipeline: ${CI_PIPELINE_ID:-local}_"
 
 # Escape for JSON into a temp file: a single argument above 131072 bytes
 # (MAX_ARG_STRLEN) fails with E2BIG, so the payload never goes through argv.
