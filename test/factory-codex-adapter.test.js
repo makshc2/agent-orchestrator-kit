@@ -246,9 +246,19 @@ test('parallel Codex slots honor the configured timeout and discard private deta
 test('analysis keeps only validated completed-turn meters on an unusable answer', t => {
   const { analyze, calls } = analysisFixture(t);
   const usage = { usageOnly: true, tokens: 7, costMicros: null, inputTokens: 5, outputTokens: 2, cacheReadTokens: 3 };
-  for (const mode of ['missing', 'large-file', 'empty', 'long', 'bad-verdict']) assert.deepEqual(analyze(mode), usage);
-  for (const answer of ['{"summary":"PRIVATE"', '{"summary":"PRIVATE","tokens":100,"costMicros":0}']) {
-    assert.deepEqual(analyze('success', answer), usage);
+  for (const [mode, invalidReason] of [['missing', 'ANSWER_UNREADABLE'], ['large-file', 'INVALID_ANSWER_FILE'],
+    ['empty', 'EMPTY_SUMMARY'], ['bad-verdict', 'INVALID_RESPONSE_FIELDS']]) {
+    assert.deepEqual(analyze(mode), { ...usage, invalidReason }, mode);
+  }
+  // An over-long summary is still a usable answer: it is cut to the limit and marked, with its meters.
+  const long = analyze('long');
+  assert.equal(long.usageOnly, undefined);
+  assert.equal(long.summary.length, 4096);
+  assert.ok(long.summary.endsWith('\n[truncated]'));
+  assert.deepEqual([long.tokens, long.inputTokens, long.outputTokens, long.cacheReadTokens], [7, 5, 2, 3]);
+  for (const [answer, invalidReason] of [['{"summary":"PRIVATE"', 'INVALID_JSON'],
+    ['{"summary":"PRIVATE","tokens":100,"costMicros":0}', 'INVALID_RESPONSE_FIELDS']]) {
+    assert.deepEqual(analyze('success', answer), { ...usage, invalidReason });
   }
   for (const mode of ['fail', 'failed-turn', 'wrong-model', 'malformed', 'incomplete', 'bad-tail', 'no-thread', 'overflow', 'bad-cache']) {
     assert.throws(() => analyze(mode, '{"summary":"PRIVATE"}'), { message: 'Invalid Codex analysis' });
@@ -288,7 +298,7 @@ test('analysis sends each frozen pair to its own read-only slot and keeps synthe
   assert.equal(writer.argv[writer.argv.indexOf('--sandbox') + 1], 'workspace-write');
   const broken = { cwd: f.cwd, env: { ...f.env, FAKE_CODEX_ANSWER: 'PRIVATE' } };
   assert.deepEqual(dispatchAnalysis(codex, { ...requests[1], slot }, broken), {
-    usageOnly: true, tokens: 9, costMicros: null, inputTokens: 7, outputTokens: 2, cacheReadTokens: 3,
+    usageOnly: true, invalidReason: 'INVALID_JSON', tokens: 9, costMicros: null, inputTokens: 7, outputTokens: 2, cacheReadTokens: 3,
   });
   broken.env.MODE = 'wrong-effort';
   assert.throws(() => dispatchAnalysis(codex, { ...requests[1], slot }, broken), /Invalid Codex analysis/);

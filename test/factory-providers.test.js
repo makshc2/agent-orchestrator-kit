@@ -98,8 +98,12 @@ test('Claude and Cursor restrict fresh analysis sessions and receive the three p
   const base = ['-p', '--output-format', 'json'];
   const safe = [...base, '--no-session-persistence', '--safe-mode', '--permission-prompts', 'none'];
   const pids = new Set();
-  for (const [route, args, readOnly] of [[claude, safe, ['--tools', 'Read,Grep,Glob', '--json-schema', JSON.stringify(analysisReplySchema)]],
-    [cursor, base, ['--mode', 'ask']]]) {
+  // The synthesis writer may edit only the four plan files of its change.
+  const plan = ['--tools', 'Read,Grep,Glob,Write,Edit', '--permission-mode', 'dontAsk', '--allowedTools',
+    ...['proposal.md', 'design.md', 'tasks.md', 'specs/*/spec.md'].map(file => 'Edit(./openspec/changes/demo/' + file + ')')];
+  for (const [route, args, readOnly, writer] of [
+    [claude, safe, ['--tools', 'Read,Grep,Glob', '--json-schema', JSON.stringify(analysisReplySchema)], [...safe, ...plan]],
+    [cursor, base, ['--mode', 'ask'], base]]) {
     for (const slot of [1, 2, 3]) {
       assert.deepEqual(analyze(route, {}, { ...analysis, slot }), { ...ok, ...evidence });
       const record = JSON.parse(readFileSync(call));
@@ -112,10 +116,10 @@ test('Claude and Cursor restrict fresh analysis sessions and receive the three p
         { ...analysis, slot, changeDir: 'openspec/changes/demo', knowledge: '' });
     }
     const proposals = ['PRIVATE A', 'PRIVATE B', 'PRIVATE C'];
-    const writer = { ...request, tier: 'Strict', role: 'Architect', previous: null, proposals };
-    assert.deepEqual(dispatchProvider(route, writer, options()), { ...ok, ...evidence });
+    const synthesis = { ...request, tier: 'Strict', role: 'Architect', previous: null, proposals };
+    assert.deepEqual(dispatchProvider(route, synthesis, options()), { ...ok, ...evidence });
     const record = JSON.parse(readFileSync(call));
-    assert.deepEqual(record.args, args);
+    assert.deepEqual(record.args, writer);
     assert.match(record.input, /Compare all three.*resolve disagreements.*one consolidated OpenSpec plan/);
     assert.deepEqual(JSON.parse(record.input.split('\n').at(-1)).proposals, proposals);
   }
@@ -128,11 +132,18 @@ test('analysis accounts for malformed proposals only from successful validated C
       ['{"summary":"PRIVATE","tokens":123}', 'INVALID_RESPONSE_FIELDS']]) {
       assert.deepEqual(analyze(route, { result: body }), { ...evidence, usageOnly: true, invalidReason, tokens: 7, costMicros: 9 });
     }
-    // A summary over the limit is a well-formed answer here; the analysis layer rejects it by its length.
-    assert.deepEqual(analyze(route, { result: JSON.stringify({ summary: 'x'.repeat(4097) }) }),
-      { ...ok, ...evidence, summary: 'x'.repeat(4097) });
+    // A summary over the limit is a usable answer: it is cut to the limit and marked as truncated.
+    const cut = analyze(route, { result: JSON.stringify({ summary: 'x'.repeat(4097) }) });
+    assert.deepEqual({ ...cut, summary: undefined }, { ...ok, ...evidence, summary: undefined });
+    assert.equal(cut.summary.length, 4096);
+    assert.ok(cut.summary.startsWith('xxx') && cut.summary.endsWith('\n[truncated]'));
+    // A denied read-only call in a Claude analysis slot did not run, so the measured answer is kept; Cursor has no such rule.
+    // An answer that is not text (a Claude structured answer may arrive in another field) is an unusable proposal, still measured.
+    assert.deepEqual(analyze(route, { result: {} }), { ...evidence, usageOnly: true, invalidReason: 'INVALID_JSON', tokens: 7, costMicros: 9 });
+    const denied = { permission_denials: [{ tool_name: 'Glob' }] };
+    if (route === claude) assert.deepEqual(analyze(route, { result: JSON.stringify({ summary: 'ok' }), ...denied }), { ...ok, ...evidence });
     for (const patch of [
-      { is_error: true }, { permission_denials: ['PRIVATE'] }, { session_id: ' ' }, { subtype: 'error' }, { result: {} },
+      { is_error: true }, ...(route === claude ? [] : [{ permission_denials: ['PRIVATE'] }]), { session_id: ' ' }, { subtype: 'error' },
       { usage: { total_tokens: -1 } }, { costMicros: 0.1 }, { usage: undefined, costMicros: undefined },
     ]) assert.throws(() => analyze(route, { result: '{"tokens":0,"costMicros":0}', ...patch }),
       { message: 'Invalid provider response' }, JSON.stringify(patch));

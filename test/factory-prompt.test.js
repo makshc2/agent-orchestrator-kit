@@ -225,7 +225,7 @@ test('JSON quotes each eligible task, ignores generic approval and requires a cl
   assert.match(step.message, /Високий ризик \(міграція\) вимагає Strict/);
   assert.deepEqual([offer.baselineUsd, offer.extraUsd, offer.combinedUsd, offer.ceilingUsd], [1.57, 0.65, 2.22, 10]);
   assert.deepEqual(offer.rates.claude, { input: 3, output: 15 });
-  assert.match(step.message, /demo.*Міграція.*\$1\.57.*\$0\.65.*\$2\.22.*\$10\.00.*3\+1.*так\/ні/s);
+  assert.match(step.message, /demo.*Міграція.*\$1\.57.*\$0\.65.*\$2\.22.*\$10\.00.*поглиблене планування.*так\/ні/s);
   const approved = json(decide(step, 'yes'));
   assert.equal(approved.phase, 'preview');
   assert.deepEqual(approved.request, decide(step, 'yes'));
@@ -257,7 +257,7 @@ test('Quick, Standard and manual Strict upgrades skip analysis and reject forced
     const plan = p.step(task);
     assert.equal(plan.phase, 'preview');
     assert.equal(plan.offer, undefined);
-    assert.throws(() => p.step({ ...approve(plan), analysisDecision }), /3\+1 unavailable/);
+    assert.throws(() => p.step({ ...approve(plan), analysisDecision }), /In-depth planning is unavailable/);
   }
   assert.deepEqual(p.log(), []);
   assert.ok(!existsSync(p.store));
@@ -279,8 +279,8 @@ test('wide sensitive scope shows all matching paths before consent and can be na
   assert.deepEqual(step.offer.scope.paths, paths);
   assert.match(step.offer.reasons.join(' '), /Широка зміна.*чутливі шляхи.*Strict/);
   const result = p.run(['prompt', description], 'auto\nscope\nВиправ одрук у app/README.md\ncancel\n');
-  assert.match(result, /файлів — 6.*scripts\/README\.md.*чутливі шляхи.*Додати аналіз.*Уточніть опис.*Quick.*Скасовано/s);
-  assert.equal(result.match(/Додати аналіз 3\+1/g).length, 1);
+  assert.match(result, /файлів — 6.*scripts\/README\.md.*чутливі шляхи.*Використати поглиблене планування.*Уточніть опис.*Quick.*Скасовано/s);
+  assert.equal(result.match(/Використати поглиблене планування/g).length, 1);
   assert.deepEqual(p.log(), []);
   assert.ok(!existsSync(p.store));
 });
@@ -299,7 +299,7 @@ test('when only the extra forecast overflows, keep the priced ordinary Strict pr
     assert.equal(p.step({ ...stale, confirm: plan.confirmation }).phase, 'preview');
     assert.equal(plan.phase, 'preview');
     assert.equal(plan.offer, undefined);
-    assert.match(plan.message, /3\+1 unavailable.*price extra calls.*ordinary Strict/);
+    assert.match(plan.message, /In-depth planning is unavailable.*price extra calls.*ordinary Strict/);
     assert.equal(plan.preview.executors.Architect, 'codex');
     assert.equal(plan.preview.forecast.breakdown.Architect, 0.87);
     assert.equal(plan.preview.forecast.tokens, 180000);
@@ -456,15 +456,15 @@ test('interactive auto and guided quote without defaults, repeat blanks, cancel 
   const p = project(t);
   const run = lines => p.run(['prompt', 'Міграція даних'], lines.join('\n') + '\n');
   const repeated = run(['auto', '', '1']);
-  assert.equal(repeated.match(/Додати аналіз 3\+1/g).length, 3);
+  assert.equal(repeated.match(/Використати поглиблене планування/g).length, 3);
   assert.match(repeated, /Міграція даних.*\$1\.57.*\$0\.65.*\$2\.22.*\$10\.00.*Скасовано/s);
   assert.doesNotMatch(repeated, /Запустити|\[так\]|\[ні\]/);
   assert.match(run(['auto', 'скасувати']), /Скасовано/);
-  assert.match(run(['auto', 'yes']), /Обрано 3\+1.*Запустити.*Скасовано/s);
+  assert.match(run(['auto', 'yes']), /Обрано поглиблене планування.*Запустити.*Скасовано/s);
   const guided = run(['guided', '', '', '', '1.80', 'так', 'ні', 'cancel']);
-  assert.match(guided, /Скільки файлів.*\$1\.80.*Додати аналіз.*перевищує.*\$0\.42.*Звичайний Strict.*Запустити.*Скасовано/s);
+  assert.match(guided, /Скільки файлів.*\$1\.80.*Використати поглиблене планування.*перевищує.*\$0\.42.*Звичайний Strict.*Запустити.*Скасовано/s);
   const changed = run(['auto', 'yes', 'usd', '10', 'no', 'scope', 'Migration', 'yes', 'edit', '', '', '', '', 'cancel']);
-  assert.equal(changed.match(/Додати аналіз 3\+1/g).length, 4);
+  assert.equal(changed.match(/Використати поглиблене планування/g).length, 4);
   assert.deepEqual(p.log(), []);
   assert.ok(!existsSync(p.store));
 });
@@ -473,7 +473,7 @@ test('interactive 3+1 needs two explicit approvals and stops after synthesis wit
   const p = project(t);
   writeFileSync(p.prices, '{}');
   const result = p.run(['prompt', 'Migration'], 'auto\nтак\nyes\n', 1);
-  assert.match(result, /Add 3\+1 analysis.*Selected 3\+1.*Start.*Call cost unknown/s);
+  assert.match(result, /Use in-depth planning for this task\?.*In-depth planning selected.*Start.*Call cost unknown/s);
   const calls = p.log().map(row => row[0]);
   assert.deepEqual(calls.slice(0, 3).sort(), ['analysis-1', 'analysis-2', 'analysis-3']);
   assert.deepEqual(calls.slice(3), ['Architect']);
@@ -794,7 +794,7 @@ test('localized intake sticks to the returned code, reprices equally and invalid
   assert.match(first.message, /automatycznie.*krok po kroku/);
   const task = { ...first.request, description: 'Database migration', answers: { mode: 'auto' } };
   const quote = p.step(task);
-  assert.match(quote.message, /Dodać analizę 3\+1.*tak\/nie/);
+  assert.match(quote.message, /Użyć pogłębionego planowania dla tego zadania\?.*tak\/nie/);
   const plan = p.step(decide(quote, 'yes'));
   assert.match(plan.message, /Język — polski/);
   for (const code of ['uk', 'en', 'es', 'de', 'fr', 'ja', 'zh']) {
@@ -823,9 +823,9 @@ test('localized intake sticks to the returned code, reprices equally and invalid
 test('interactive scope preserves Polish, ignores unknown consent and distinguishes declining from cancellation', t => {
   const p = project(t);
   const output = p.run(['prompt', 'Dodaj nową funkcję'], 'automatycznie\nopis\nDatabase migration\nmaybe\nnie\nanuluj\n');
-  assert.equal(output.match(/Dodać analizę 3\+1/g).length, 2);
+  assert.equal(output.match(/Użyć pogłębionego planowania dla tego zadania\?/g).length, 2);
   assert.match(output, /Doprecyzuj opis.*Zwykły Strict.*Uruchom.*Anulowano/s);
-  assert.doesNotMatch(output, /Wybrano 3\+1/);
+  assert.doesNotMatch(output, /Wybrano pogłębione planowanie/);
   assert.ok(!existsSync(p.store));
   assert.deepEqual(p.log(), []);
 });

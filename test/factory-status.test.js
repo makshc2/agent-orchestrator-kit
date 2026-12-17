@@ -252,7 +252,7 @@ const MARK = '.agents/factory/running/demo.json';
 test('only an approved enhanced schedule triggers interrupted analysis guidance', () => {
   const step = answer => operatorStatus({ name: 'demo',
     workflow: { ...w('proposal', 'Strict'), prompt: { analysisDecision: { answer } } } });
-  assert.match(step('yes').finished, /3\+1/);
+  assert.match(step('yes').finished, /In-depth planning/);
   assert.equal(step('no').finished, 'intake');
 });
 

@@ -588,11 +588,11 @@ test('Manual Strict verification after a lost code reply preserves the reservati
     assert.equal(stopped.taskBudget.calls.length, dispatches.length - 1);
     assert.equal(f.status().taskBudget.usd.spentUsd, null);
     const initial = commands.length;
-    assert.throws(() => run(['start', 'demo']), /completed 3\+1 plan/);
-    assert.throws(() => run(['verify', 'demo']), /completed 3\+1 plan/);
+    assert.throws(() => run(['start', 'demo']), /In-depth planning must finish before reviewed start/);
+    assert.throws(() => run(['verify', 'demo']), /In-depth planning must finish before reviewed start/);
     const verify = () => run(['verify', 'demo', '--reviewed']);
     f.put(f.file, { ...stopped, plan: { ...stopped.plan, startedAt: 2 } });
-    assert.throws(verify, /completed 3\+1 plan/);
+    assert.throws(verify, /In-depth planning must finish before reviewed start/);
     f.put(f.file, stopped);
     assert.equal(verify().phase, 'verified');
     assert.deepEqual(commands.slice(initial), ['verify']);
@@ -655,7 +655,7 @@ test('Analysis does not replay interrupted, over-budget, incomplete or duplicate
     writeFileSync(join(plan, 'tasks.md'), '- [ ] 1.1 Plan already present');
     writeFileSync(join(plan, 'review.md'), 'Verdict: APPROVE');
     assert.throws(() => workflow(['start', 'demo'], { cwd: f.cwd,
-      execute: () => ({ digest: 'approved', startedAt: 1 }) }), /completed 3\+1 plan/);
+      execute: () => ({ digest: 'approved', startedAt: 1 }) }), /In-depth planning must finish before reviewed start/);
     assert.equal(f.read(f.state).phase, 'proposal');
     assert.equal(f.invoke({ raiseTokens: 200 }).phase, 'blocked');
     assert.equal(f.invoke().phase, phase);
