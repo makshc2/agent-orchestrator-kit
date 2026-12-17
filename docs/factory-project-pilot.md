@@ -14,14 +14,14 @@ tmp=$(mktemp -d /tmp/factory-pilot.XXXXXXXX)
 npm pack --ignore-scripts --pack-destination "$tmp" . ./node_modules/commander ./node_modules/picocolors
 sha256sum "$tmp"/*.tgz
 (cd "$tmp" && npm install --prefix "$tmp" --offline --ignore-scripts --no-save --no-package-lock \
-  --no-audit --no-fund ./agentik-factory-0.27.0.tgz ./commander-*.tgz ./picocolors-*.tgz)
-cli=$(realpath "$tmp/node_modules/.bin/agentik-factory")
-test "$cli" = "$tmp/node_modules/agentik-factory/bin/agent-orchestrator.js"
+  --no-audit --no-fund ./agent-orchestrator-kit-0.27.0.tgz ./commander-*.tgz ./picocolors-*.tgz)
+cli=$(realpath "$tmp/node_modules/.bin/agent-orchestrator-kit")
+test "$cli" = "$tmp/node_modules/agent-orchestrator-kit/bin/agent-orchestrator.js"
 printf '%s\n' "$cli"
 node "$cli" --version
 ```
 
-Очікуйте `0.27.0`. Навіть у підказках CLI замінюйте `npx agentik-factory` на `node "$cli"`. Маніфест і lock-файл проєкту лишаються без змін.
+Очікуйте `0.27.0`. Навіть у підказках CLI замінюйте `npx agent-orchestrator-kit` на `node "$cli"`. Маніфест і lock-файл проєкту лишаються без змін.
 
 ## 2. Перевірити проєкт і погодити межі
 

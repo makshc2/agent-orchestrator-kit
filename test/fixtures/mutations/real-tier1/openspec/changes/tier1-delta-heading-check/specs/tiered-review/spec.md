@@ -2,7 +2,7 @@
 
 ### Requirement: Скриптовий Tier 1 перед LLM-review
 
-Команда `npx agentik-factory gate-check --review <name>` SHALL виконувати детерміновані перевірки: `openspec validate --strict --type change`, task-контракт-лінт, наявність секцій `Non-goals` і `Acceptance criteria` в proposal.md, наявність непорожніх ADDED/MODIFIED/REMOVED/RENAMED секцій у delta specs і перевірку заголовків delta проти main specs тим самим кодом,
+Команда `npx agent-orchestrator-kit gate-check --review <name>` SHALL виконувати детерміновані перевірки: `openspec validate --strict --type change`, task-контракт-лінт, наявність секцій `Non-goals` і `Acceptance criteria` в proposal.md, наявність непорожніх ADDED/MODIFIED/REMOVED/RENAMED секцій у delta specs і перевірку заголовків delta проти main specs тим самим кодом,
 
 #### Scenario: Падіння Tier 1 завершує review без LLM-читання
 

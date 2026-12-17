@@ -2,11 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.27.2] - 2026-12-17 (`agentik-factory`)
-
-### Changed
-
-- The package is renamed `agentik-factory` (formerly `agent-orchestrator-kit`). `agent-orchestrator-kit` and `agent-orchestrator` stay as command aliases. Git hook markers, the managed `AGENTS.md` block, the `~/.config/agent-orchestrator-kit` state folder and the checkpoint binding label keep their old names so existing installs and saved data continue to work. The GitHub repository is unchanged.
+## [0.27.3] - 2026-12-17
 
 ### Added
 
@@ -25,7 +21,7 @@ All notable changes to this project will be documented in this file.
 - A Claude reply with one sentence or a code fence before the summary JSON is accepted when the summary object closes the text and carries nothing else. Cursor stays strict. A paid Claude implementation whose closing message has no usable summary object keeps its accounting and goes on to the checks and the review, because the result is in the files. Before, such a call ended the task at `uncertain` with `TEXT_BEFORE_JSON` and the paid cost unrecorded.
 - A spec review reply with fences, blank lines or an overlong summary is accepted or cut to the limit instead of being lost. The reviewer answers through a structured schema.
 
-## [0.27.2] - 2026-12-17 (`agent-orchestrator-kit`, first release under the former name)
+## [0.27.2] - 2026-12-17
 
 ### Changed
 

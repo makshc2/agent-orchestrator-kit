@@ -12,23 +12,23 @@ It is separate from the **Git pre-commit gate** (`hooks-setup` / `init --hooks`)
 #      hooks:
 #        enabled: true
 #        mode: observe
-npx agentik-factory hooks enable --client claude    # or cursor | amp
-npx agentik-factory hooks status                    # per-client state, conflicts, state root
+npx agent-orchestrator-kit hooks enable --client claude    # or cursor | amp
+npx agent-orchestrator-kit hooks status                    # per-client state, conflicts, state root
 
 # 2. start a session; the injected start context shows
 #    [aok-hooks] native session id: <id> (claude session_id)
-npx agentik-factory hooks bind --change <name> --role implementer --task 1.2 --session <id>
+npx agent-orchestrator-kit hooks bind --change <name> --role implementer --task 1.2 --session <id>
 #    → prints a single-use binding token (expires within 1 hour)
 #    pass it in each child spawn prompt; the child links with its events or:
-npx agentik-factory hooks bind --token <token> --session <id> --agent <child-id>
+npx agent-orchestrator-kit hooks bind --token <token> --session <id> --agent <child-id>
 
 # 3. optional technical snapshot (HEAD, changed paths, bound task, artifact digests)
-npx agentik-factory hooks snapshot --session <id>
+npx agent-orchestrator-kit hooks snapshot --session <id>
 
 # 4. inspect, update, roll back
-npx agentik-factory hooks status --json             # includes recently seen native session ids (advisory)
-npx agentik-factory update                          # refreshes owned hook assets, never enables hooks
-npx agentik-factory hooks disable --client claude   # removes only kit-owned entries
+npx agent-orchestrator-kit hooks status --json             # includes recently seen native session ids (advisory)
+npx agent-orchestrator-kit update                          # refreshes owned hook assets, never enables hooks
+npx agent-orchestrator-kit hooks disable --client claude   # removes only kit-owned entries
 ```
 
 The launcher (`scripts/agent-hook-launcher.cjs`) resolves the locally installed kit package. It never runs network `npx`, never installs anything and never blocks a session. If the runtime is missing you get a diagnostic on stderr, and the manual workflow applies.
@@ -79,9 +79,9 @@ Manual fallback, which always applies: if hooks are disabled, the identity is un
 `hooks report` turns the local verification records of one active change into a reviewer snapshot. It never runs a check, writes state, contacts a provider or changes a gate, and Quick never needs it.
 
 ```bash
-npx agentik-factory hooks report --change <name>                      # Markdown
-npx agentik-factory hooks report --change <name> --json               # version 1 JSON
-npx agentik-factory hooks report --change <name> --input ../review.json
+npx agent-orchestrator-kit hooks report --change <name>                      # Markdown
+npx agent-orchestrator-kit hooks report --change <name> --json               # version 1 JSON
+npx agent-orchestrator-kit hooks report --change <name> --input ../review.json
 ```
 
 Each verification key of this worktree and change gets one status. The original outcome and full/narrowed scope are kept next to it:

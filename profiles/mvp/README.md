@@ -3,7 +3,7 @@
 Fast AI pipeline for **demos, prototypes, and hypothesis testing**.
 
 ```bash
-npx agentik-factory init --profile mvp --lang uk --name "My Demo"
+npx agent-orchestrator-kit init --profile mvp --lang uk --name "My Demo"
 ```
 
 ## Differences from vue3/generic

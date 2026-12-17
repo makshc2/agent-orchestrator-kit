@@ -61,7 +61,7 @@ The parent `/opsx:*` session is the **conductor**. Delegation is differentiated 
 | Apply + design brief/Figma/image | `design-implementer` | mandatory on signal |
 | Apply: ≥ 2 independent tasks, no shared files, or explicit request | `code-writer` / `test-writer` | optional |
 | Apply pre-PR | `code-reviewer` | optional |
-| `/opsx:archive` (fallback) | — terminal/CI: `npx agentik-factory archive <name>` | CLI; subagent forbidden (`spec-archiver` = CLI-failure fallback only) |
+| `/opsx:archive` (fallback) | — terminal/CI: `npx agent-orchestrator-kit archive <name>` | CLI; subagent forbidden (`spec-archiver` = CLI-failure fallback only) |
 <!-- aok:mirror:end routing -->
 
 `spec-reviewer` is not `code-reviewer`. Spawned specialists MUST NOT edit `tasks.md`; the parent checks a box only after verifying the task's Done-when condition. If an apply task requires information beyond its Files/Do/Done-when contract + `apply-notes.md` + referenced artifacts, STOP: record the gap in `handoff.md` and route back to `/opsx:propose <name>` — improvisation is forbidden.
@@ -103,9 +103,9 @@ Exit Architect when:
 ```bash
 npx openspec validate <name> --strict --type change  # must pass ✓
 npx openspec status --change "<name>"                # applyRequires artifacts all done
-npx agentik-factory gate-check --review <name> # Tier 1 pre-gate: exit 0 required
+npx agent-orchestrator-kit gate-check --review <name> # Tier 1 pre-gate: exit 0 required
 ```
-(Use `npx` / `npm run` — bare `openspec` / `agentik-factory` often exit 127 in Amp. See `cli-via-npm.mdc`.)
+(Use `npx` / `npm run` — bare `openspec` / `agent-orchestrator-kit` often exit 127 in Amp. See `cli-via-npm.mdc`.)
 
 If `gate-check --review` exits ≠ 0: re-spawn `spec-architect` once with the full list of gate-check errors, then re-run it; still ≠ 0 → close the session with `## Blocked` and next command `/opsx:propose <name>`. No handoff to `/opsx:review` without exit 0. This applies to the first propose, re-propose, and structure-only re-propose; `/opsx:review` still runs Tier 1 itself.
 
@@ -120,7 +120,7 @@ If Request Changes — run `/opsx:propose <name>` to fix the punch list, then a 
 
 Exception: with `pipeline.review_fast_fix: on` and an eligible accepted Tier 2 RC, the route is `/opsx:propose <name>` → explicit user approval → `/opsx:apply <name>` per the fast-fix protocol in `opsx-propose.md`; otherwise unchanged.
 
-This is no longer only a chat convention: `npx agentik-factory gate-check` runs in CI (both `agent-verify.yml` fragments) and fails the pipeline if `src/` changed without an approved `review.md` — a forgotten or skipped review is caught at merge time, not just at apply time. When `require_design_brief: true`, the same command also requires `design-brief.md` (or `Design: none` in `proposal.md`).
+This is no longer only a chat convention: `npx agent-orchestrator-kit gate-check` runs in CI (both `agent-verify.yml` fragments) and fails the pipeline if `src/` changed without an approved `review.md` — a forgotten or skipped review is caught at merge time, not just at apply time. When `require_design_brief: true`, the same command also requires `design-brief.md` (or `Design: none` in `proposal.md`).
 
 ### apply → verify
 Exit Implementer when:
@@ -133,16 +133,16 @@ Exit Implementer when:
 ### verify → archive
 After PR merged + CI green, run it from a terminal — no chat needed:
 ```
-npx agentik-factory archive <name> --sync
+npx agent-orchestrator-kit archive <name> --sync
 ```
-Archive is one deterministic CLI call — `npx agentik-factory archive <name> [--sync | --no-sync --force]` — which refuses a folder that already looks archived (Gate 0), checks gates, merges delta specs on `--sync`, moves the change to the dated archive, validates with rollback, and writes the final handoff. No phase subagent. An opted-in CI job (`AOK_ARCHIVE_ON_MERGE=true`) runs the same command with `--if-ready` after merge; `/opsx:archive <name>` in chat is only the fallback when a terminal or CI was not available.
+Archive is one deterministic CLI call — `npx agent-orchestrator-kit archive <name> [--sync | --no-sync --force]` — which refuses a folder that already looks archived (Gate 0), checks gates, merges delta specs on `--sync`, moves the change to the dated archive, validates with rollback, and writes the final handoff. No phase subagent. An opted-in CI job (`AOK_ARCHIVE_ON_MERGE=true`) runs the same command with `--if-ready` after merge; `/opsx:archive <name>` in chat is only the fallback when a terminal or CI was not available.
 
 ## Session Rules
 
 **Start of each session:**
 <!-- aok:mirror:begin session-start (generated from .agents/rules/session-handoff.mdc; edit the source and run sync) -->
 1. Honor pasted `/opsx:<phase> <name>` and announce the role.
-2. `npx agentik-factory handoff <name> --restore` (or `handoff --restore` with one active change). The CLI briefing is canonical — it prints handoff.md (Done, Attach), the last 10 entries of git-tracked `openspec/changes/<name>/decisions.md` (older entries stay in the file) and the Memory JSON count. No separate Memory MCP read step. Restore also locks the session client (`cursor` / `claude` / `amp`) into `metrics.json` `pending` — persist will follow that client’s spend flow. Override with `--platform` when detection is wrong.
+2. `npx agent-orchestrator-kit handoff <name> --restore` (or `handoff --restore` with one active change). The CLI briefing is canonical — it prints handoff.md (Done, Attach), the last 10 entries of git-tracked `openspec/changes/<name>/decisions.md` (older entries stay in the file) and the Memory JSON count. No separate Memory MCP read step. Restore also locks the session client (`cursor` / `claude` / `amp`) into `metrics.json` `pending` — persist will follow that client’s spend flow. Override with `--platform` when detection is wrong.
 3. Only if the restore CLI failed → read `openspec/changes/<name>/handoff.md` directly; spawn `session-handoff` in restore mode ONLY if both are unavailable (Amp: isolated `subagent-session-handoff`) — a fallback, never a routine step. Then start phase work (spawn a specialist when the phase routing requires one); free-form continue/next/«далі» with one active change → execute `Handoff.next_command`. An opt-in agent-hook briefing is advisory and metrics-neutral; it never replaces this restore or the Exit persist.
 <!-- aok:mirror:end session-start -->
 
@@ -155,11 +155,11 @@ Archive is one deterministic CLI call — `npx agentik-factory archive <name> [-
 <!-- aok:mirror:begin session-exit (generated from .agents/rules/session-handoff.mdc; edit the source and run sync) -->
 1. The parent writes `openspec/changes/<name>/handoff.md` itself: Closed role, Change, Done, Decisions, Blocked, Next command, Next role, Attach, Subagents to spawn, Constraints, Runtime.
 2. Put decisions in `## Decisions`; only the CLI writes `decisions.md`. Do not put token counts in `handoff.md`.
-3. `npx agentik-factory handoff <name> --model <llm-product-id>` — require exit 0 (appends non-empty Decisions into append-only `openspec/changes/<name>/decisions.md`, upserts absolute-path Memory JSON, records the session into `openspec/changes/<name>/metrics.json`, prints the expanded prompt on stdout). `--model` is the LLM product id of this chat (`claude-opus-5`, `claude-fable-5`, `gpt-5.6-sol`, `cursor-grok-4.6-xhigh-fast`, `accounts/fireworks/models/glm-5p2`) — NEVER pass a Closed role, a subagent name, or an Amp **mode** (`low`, `medium`, `high`, `ultra`) as `--model`. The parent SHOULD still pass `--model`. The parent MUST NOT guess tokens. Persist collects spend for the client locked at restore (Amp: `amp threads export` + local threads; Cursor: hook file; Claude: JSONL). Where the client has no adapter data (Cursor gaps), `--model`, `--platform` and the spend flags are the manual fallback: `--input-tokens` / `--output-tokens` / `--total-tokens` / `--cost-usd` override session-level totals only and do not wipe platform maps. Optional `--platform cursor|claude|amp` or `AOK_PLATFORM`. Optional `--collect` runs all three adapters, not only the locked client. The same `npx agentik-factory handoff <name>` works in Cursor, Claude Code, and Amp. `decisions.md` is the git canon of change decisions; Memory `Decision:*` is a file→Memory mirror only. Cloud sessions pass `--runtime cloud` (or set `AOK_RUNTIME=cloud` / `AOK_AGENT_ID` in the cloud-agent environment).
+3. `npx agent-orchestrator-kit handoff <name> --model <llm-product-id>` — require exit 0 (appends non-empty Decisions into append-only `openspec/changes/<name>/decisions.md`, upserts absolute-path Memory JSON, records the session into `openspec/changes/<name>/metrics.json`, prints the expanded prompt on stdout). `--model` is the LLM product id of this chat (`claude-opus-5`, `claude-fable-5`, `gpt-5.6-sol`, `cursor-grok-4.6-xhigh-fast`, `accounts/fireworks/models/glm-5p2`) — NEVER pass a Closed role, a subagent name, or an Amp **mode** (`low`, `medium`, `high`, `ultra`) as `--model`. The parent SHOULD still pass `--model`. The parent MUST NOT guess tokens. Persist collects spend for the client locked at restore (Amp: `amp threads export` + local threads; Cursor: hook file; Claude: JSONL). Where the client has no adapter data (Cursor gaps), `--model`, `--platform` and the spend flags are the manual fallback: `--input-tokens` / `--output-tokens` / `--total-tokens` / `--cost-usd` override session-level totals only and do not wipe platform maps. Optional `--platform cursor|claude|amp` or `AOK_PLATFORM`. Optional `--collect` runs all three adapters, not only the locked client. The same `npx agent-orchestrator-kit handoff <name>` works in Cursor, Claude Code, and Amp. `decisions.md` is the git canon of change decisions; Memory `Decision:*` is a file→Memory mirror only. Cloud sessions pass `--runtime cloud` (or set `AOK_RUNTIME=cloud` / `AOK_AGENT_ID` in the cloud-agent environment).
 4. Spawn `session-handoff` in persist mode ONLY if step 3 failed (Amp: isolated `subagent-session-handoff`). Fallback, never routine; the CLI prompt names it only when `handoff.spawn_handoff_subagent: true` in `orchestrator.yaml`.
 5. Memory MCP is an optional mirror: if tools are available, update `Change:<name>`, `Handoff:<name>`, `Decision:*` in one call; unavailability never blocks closing.
 6. Fence stdout. No banner. First line `/opsx:…` (green apply: the CLI prints one archive line for a terminal). Restore/Prompt/stdout use task language or `project.agent_language`. Self-contained Done/Blocked/Attach/spawn/HARD STOP. Decisions via restore.
-7. If runtime is cloud: after persist, `git add openspec/changes/<name>/` → `git commit` → `git push` → `npx agentik-factory handoff <name> --cloud-check` (exit 0 required). Closing without this is an incomplete handoff. Persist prints these steps on stderr; the CLI never runs `git commit` / `git push`.
+7. If runtime is cloud: after persist, `git add openspec/changes/<name>/` → `git commit` → `git push` → `npx agent-orchestrator-kit handoff <name> --cloud-check` (exit 0 required). Closing without this is an incomplete handoff. Persist prints these steps on stderr; the CLI never runs `git commit` / `git push`.
 8. Stop. Next role and any out-of-OpenSpec hotfix = new chat. Never run full persist twice; regenerate the prompt only with `handoff <name> --no-metrics`.
 <!-- aok:mirror:end session-exit -->
 
@@ -211,7 +211,7 @@ Archive is one deterministic CLI call — `npx agentik-factory archive <name> [-
 
 ## Prompt
 
-The Prompt section is overwritten by `npx agentik-factory handoff <name>`. Do not hand-write a thin stub.
+The Prompt section is overwritten by `npx agent-orchestrator-kit handoff <name>`. Do not hand-write a thin stub.
 ````
 
 ## Model Selection Guide
@@ -240,12 +240,12 @@ The canonical Session Start and Session Exit protocol is the generated blocks un
 
 - [ ] explore session closed before propose started
 - [ ] `npx openspec validate <name> --strict --type change` passed before review
-- [ ] `npx agentik-factory gate-check --review <name>` exit 0 at the end of propose (Tier 1 pre-gate) before review
+- [ ] `npx agent-orchestrator-kit gate-check --review <name>` exit 0 at the end of propose (Tier 1 pre-gate) before review
 - [ ] explicit **Approve** received before apply (when `require_spec_review: true`)
 - [ ] `review.md` with `Verdict: APPROVE` exists (when review required)
 - [ ] all tasks `[x]` + build OK before PR
-- [ ] `npx agentik-factory gate-check` passes locally before pushing (mirrors the CI gate)
-- [ ] `npx agentik-factory archive <name> --sync` run after merge (terminal or opted-in CI; `/opsx:archive` is the fallback) — `npx agentik-factory status` shows "ready to archive"
+- [ ] `npx agent-orchestrator-kit gate-check` passes locally before pushing (mirrors the CI gate)
+- [ ] `npx agent-orchestrator-kit archive <name> --sync` run after merge (terminal or opted-in CI; `/opsx:archive` is the fallback) — `npx agent-orchestrator-kit status` shows "ready to archive"
 
 ## Anti-patterns
 

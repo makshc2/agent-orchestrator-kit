@@ -4,7 +4,7 @@ context: |
   Project: {{PROJECT_NAME}}.
   Stack: describe the runtime, frameworks, package manager, and the build / lint / test commands here.
   Agent language: {{LANG}} (prose in artifacts; code identifiers, paths, and CLI commands stay in English).
-  Kit gates: npx agentik-factory gate-check --review <name> (Tier 1) and npx agentik-factory gate-check --tasks <name> (task contract).
+  Kit gates: npx agent-orchestrator-kit gate-check --review <name> (Tier 1) and npx agent-orchestrator-kit gate-check --tasks <name> (task contract).
 
 rules:
   proposal:

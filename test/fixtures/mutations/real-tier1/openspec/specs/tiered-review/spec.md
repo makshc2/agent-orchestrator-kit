@@ -6,7 +6,7 @@ tiered-review — requirements merged from change lean-pipeline-v2.
 
 ### Requirement: Скриптовий Tier 1 перед LLM-review
 
-Команда `npx agentik-factory gate-check --review <name>` SHALL виконувати детерміновані перевірки: `openspec validate --strict --type change`, task-контракт-лінт, наявність секцій `Non-goals` і `Acceptance criteria` в proposal.md, наявність непорожніх ADDED/MODIFIED/REMOVED/RENAMED секцій у delta specs і перевірку заголовків delta проти main specs тим самим кодом,
+Команда `npx agent-orchestrator-kit gate-check --review <name>` SHALL виконувати детерміновані перевірки: `openspec validate --strict --type change`, task-контракт-лінт, наявність секцій `Non-goals` і `Acceptance criteria` в proposal.md, наявність непорожніх ADDED/MODIFIED/REMOVED/RENAMED секцій у delta specs і перевірку заголовків delta проти main specs тим самим кодом,
 
 #### Scenario: Падіння Tier 1 завершує review без LLM-читання
 
@@ -192,12 +192,12 @@ tiered-review — requirements merged from change lean-pipeline-v2.
 - **THEN** Текст MUST NOT лишати «Spec review loops: ≤ 1» як ціль. Анти-патерн one-finding review loop SHALL бути названий у цих шаблонах. Після Request Changes skill MUST містити фразу `run `/opsx:propose <name>` to fix the punch list`.
 ### Requirement: Propose проганяє Tier 1 до handoff на review
 
-Команда `templates/.agents/commands/opsx-propose.md` і skill `templates/.agents/skills/openspec-propose/SKILL.md` MUST вимагати: після звіту `spec-architect` conductor сам запускає `npx agentik-factory gate-check --review <name>` (Tier 1 pre-gate); рядок `**Gate:**` у звіті архітектора лише інформаційний і його не замінює, хоч би яке значення мав (зокрема `not run` чи відсутній рядок). Якщо exit ≠ 0,
+Команда `templates/.agents/commands/opsx-propose.md` і skill `templates/.agents/skills/openspec-propose/SKILL.md` MUST вимагати: після звіту `spec-architect` conductor сам запускає `npx agent-orchestrator-kit gate-check --review <name>` (Tier 1 pre-gate); рядок `**Gate:**` у звіті архітектора лише інформаційний і його не замінює, хоч би яке значення мав (зокрема `not run` чи відсутній рядок). Якщо exit ≠ 0,
 
 #### Scenario: Відсутня Acceptance criteria виправляється в тій самій propose-сесії
 
 - **GIVEN** `spec-architect` повернув `Status: done`, а `proposal.md` не має заголовка `## Acceptance criteria`
-- **WHEN** conductor запускає `npx agentik-factory gate-check --review <name>`
+- **WHEN** conductor запускає `npx agent-orchestrator-kit gate-check --review <name>`
 - **THEN** exit ≠ 0, і conductor один раз переспавнює `spec-architect` з повним списком помилок gate-check
 - **AND** після виправлення повторний `gate-check --review <name>` дає exit 0
 - **AND** next command сесії є `/opsx:review <name>`
@@ -235,7 +235,7 @@ tiered-review — requirements merged from change lean-pipeline-v2.
 
 Шаблони kit, що описують умови виходу propose, MUST називати `gate-check --review` як pre-gate перед handoff на review:
 
-- розділ `### propose → review` у `templates/.agents/skills/agent-orchestration/SKILL.md`: команда `npx agentik-factory gate-check --review <name>` з вимогою exit 0, один re-spawn `spec-architect` і вихід `## Blocked` з `/opsx:propose <name>`;
+- розділ `### propose → review` у `templates/.agents/skills/agent-orchestration/SKILL.md`: команда `npx agent-orchestrator-kit gate-check --review <name>` з вимогою exit 0, один re-spawn `spec-architect` і вихід `## Blocked` з `/opsx:propose <name>`;
 
 - Orchestration Checklist того ж skill;
 

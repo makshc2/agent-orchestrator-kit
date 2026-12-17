@@ -55,8 +55,8 @@ openspec/
 
 ## CLI (read-only — не змінює код)
 
-Завжди `npx openspec …` або `npm run openspec:*` / `npx agentik-factory …`.  
-Голі `openspec` / `agentik-factory` у Amp часто дають exit **127**.  
+Завжди `npx openspec …` або `npm run openspec:*` / `npx agent-orchestrator-kit …`.  
+Голі `openspec` / `agent-orchestrator-kit` у Amp часто дають exit **127**.  
 Див. `.agents/rules/cli-via-npm.mdc`. Ніколи `openspec validate --strict` без `<name>` / `--all`.
 
 | Команда | Навіщо |
@@ -102,7 +102,7 @@ npx openspec view
 `list` → `status --change <n>` → `validate` → `show <n>`
 
 ### CLI ↔ Cursor
-- `/opsx:propose` → потім `status`, `validate`, `npx agentik-factory gate-check --review <name>` (Tier 1 pre-gate: exit 0 перед `/opsx:review`)
+- `/opsx:propose` → потім `status`, `validate`, `npx agent-orchestrator-kit gate-check --review <name>` (Tier 1 pre-gate: exit 0 перед `/opsx:review`)
 - `/opsx:apply` → `list` показує оновлені tasks
 - `/opsx:archive` → `npx openspec archive <name>`
 

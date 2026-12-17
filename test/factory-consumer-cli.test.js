@@ -33,7 +33,7 @@ test('offline packed Factory operates in a separate consumer without kit sources
   const tarballs = [root, join(root, 'node_modules/commander'), join(root, 'node_modules/picocolors')]
     .map(path => join(dir, run('npm', ['pack', '--ignore-scripts', path], 0, dir).trim()));
   run('npm', ['install', '--no-save', '--ignore-scripts', '--prefix', dir, ...tarballs], 0, dir);
-  const entry = join(dir, 'node_modules/agentik-factory/bin/agent-orchestrator.js');
+  const entry = join(dir, 'node_modules/agent-orchestrator-kit/bin/agent-orchestrator.js');
   const cli = (args, status) => run(process.execPath, [entry, ...args], status);
   run('git', ['init', '-q']);
   const help = cli(['factory', '--help']);
@@ -59,10 +59,10 @@ test('offline packed Factory operates in a separate consumer without kit sources
     assert.match(child.stderr, args.length === 1 ? /Factory \(invalid name\)/ : /Factory \(command not run\)/);
   }
   assert.deepEqual(readdirSync(cwd, { recursive: true }).sort(), files);
-  const kit = join(dir, 'node_modules/agentik-factory');
+  const kit = join(dir, 'node_modules/agent-orchestrator-kit');
   const readme = readFileSync(join(kit, 'README.md'), 'utf8');
   assert.ok(Buffer.byteLength(readme) <= 64 * 1024, 'Keep the npm README within the registry preview');
-  assert.match(readme, /agentik-factory factory prompt/);
+  assert.match(readme, /agent-orchestrator-kit factory prompt/);
   for (const [, link] of readme.matchAll(/\]\((docs\/[^)#]+|LICENSE|CHANGELOG\.md)(?:#[^)]*)?\)/g)) {
     assert.ok(existsSync(join(kit, link)), 'Missing packaged README target ' + link);
   }
@@ -166,7 +166,7 @@ test('offline packed Factory operates in a separate consumer without kit sources
   selected.live.call.sinceLastEventMs = named.live.call.sinceLastEventMs;
   assert.deepEqual(selected, named);
   assert.match(result(['resume', 'demo']).operator.operatorAction,
-    /^\/opsx:review demo, then npx agentik-factory factory run demo --adapter ADAPTER\.mjs --limits LIMITS\.json /);
+    /^\/opsx:review demo, then npx agent-orchestrator-kit factory run demo --adapter ADAPTER\.mjs --limits LIMITS\.json /);
   assert.equal(result(['start', 'demo']).phase, 'apply');
   for (const file of [state, '.agents/factory/demo.json', '.agents/factory/holds/demo.json', '.agents/factory/running/demo.json']) {
     run('git', ['check-ignore', file]);
@@ -174,8 +174,8 @@ test('offline packed Factory operates in a separate consumer without kit sources
   const verified = result(['verify', 'demo']);
   assert.equal(verified.phase, 'verified');
   assert.deepEqual([verified.operator.running, verified.operator.phase, verified.operator.operatorAction],
-    [false, 'verified', 'Complete the remaining tasks, then npx agentik-factory factory resume demo']);
-  assert.match(verified.next, /npx agentik-factory factory resume demo/);
+    [false, 'verified', 'Complete the remaining tasks, then npx agent-orchestrator-kit factory resume demo']);
+  assert.match(verified.next, /npx agent-orchestrator-kit factory resume demo/);
   put(change + '/tasks.md', tasks.replace('[ ]', '[x]'));
   assert.equal(result(['resume', 'demo']).phase, 'human-pr');
   put('hello.js', 'console.log("hello")');
@@ -191,7 +191,7 @@ test('offline packed Factory operates in a separate consumer without kit sources
   assert.equal(result(['verify', 'demo', '--reviewed'], 1).phase, 'failed');
   const retry = result(['resume', 'demo']);
   assert.equal(retry.phase, 'retry');
-  assert.match(retry.next, /npx agentik-factory factory verify demo --reviewed/);
+  assert.match(retry.next, /npx agent-orchestrator-kit factory verify demo --reviewed/);
   assert.equal(count(), 2);
   assert.equal(result(['verify', 'demo', '--reviewed'], 1).phase, 'failed');
   assert.equal(result(['resume', 'demo'], 1).phase, 'exhausted');

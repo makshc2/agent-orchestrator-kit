@@ -196,7 +196,7 @@ test('ongoing Factory corrections route the parent through the dedicated section
     const line = text.split('\n').find(s => s.includes(route));
     assert.ok(line?.includes('ongoing or restored Standard/Strict') && line.includes('only the parent'), path);
     assert.ok(line.includes((own ? 'templates/' : '`') + route), path);
-    assert.ok(line.includes((own ? 'node bin/agent-orchestrator.js' : 'npx agentik-factory') + ' learning record-correction'), path);
+    assert.ok(line.includes((own ? 'node bin/agent-orchestrator.js' : 'npx agent-orchestrator-kit') + ' learning record-correction'), path);
     assert.match(line, /Skip Quick and delegated roles.*Never restart intake or infer approval/);
   }
   const section = template('.agents/commands/factory-prompt.md').split('## Ongoing corrections\n')[1];

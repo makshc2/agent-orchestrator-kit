@@ -127,13 +127,13 @@ verifier:
 
 # Amp/Cursor often lack global bins — agents must use npx/npm (see .agents/rules/cli-via-npm.mdc)
 cli:
-  status: npx agentik-factory status
-  gate_check: npx agentik-factory gate-check
-  handoff: npx agentik-factory handoff <name>
-  handoff_restore: npx agentik-factory handoff --restore
-  memory_setup: npx agentik-factory memory-setup
-  mcp_setup: npx agentik-factory mcp-setup
-  hooks_setup: npx agentik-factory hooks-setup
+  status: npx agent-orchestrator-kit status
+  gate_check: npx agent-orchestrator-kit gate-check
+  handoff: npx agent-orchestrator-kit handoff <name>
+  handoff_restore: npx agent-orchestrator-kit handoff --restore
+  memory_setup: npx agent-orchestrator-kit memory-setup
+  mcp_setup: npx agent-orchestrator-kit mcp-setup
+  hooks_setup: npx agent-orchestrator-kit hooks-setup
   openspec_list: npx openspec list
   openspec_validate_change: npx openspec validate <name> --strict --type change
   openspec_validate_all: npx openspec validate --all --strict

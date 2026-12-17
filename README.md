@@ -1,30 +1,17 @@
-# Agentik Factory
+# agent-orchestrator-kit
 
-[![npm version](https://img.shields.io/npm/v/agentik-factory)](https://www.npmjs.com/package/agentik-factory)
-[![license](https://img.shields.io/npm/l/agentik-factory)](LICENSE)
+[![npm version](https://img.shields.io/npm/v/agent-orchestrator-kit)](https://www.npmjs.com/package/agent-orchestrator-kit)
+[![license](https://img.shields.io/npm/l/agent-orchestrator-kit)](LICENSE)
 
 **Describe a coding task in chat. Review the proposed agents, checks and estimated cost. Approve the plan when it looks right.**
 
-Agentik Factory adds a local software development workflow to **Codex, Claude Code, Cursor and Amp Code**. Factory coordinates the work in your Git project. OpenSpec keeps the plan, tasks and review decisions available between sessions.
+Agent Orchestrator Kit adds a local software development workflow to **Codex, Claude Code, Cursor and Amp Code**. Factory coordinates the work in your Git project. OpenSpec keeps the plan, tasks and review decisions available between sessions.
 
 [Install](#quickstart) · [Upgrade](#update) · [Try a task](#local-factory-workflow) · [Set a budget](#budgets-and-codex-pricing) · [Monitor a run](#review-and-continue) · [Reference](docs/reference.md)
 
-## What changed in 0.27.2
+## What changed in 0.27.3
 
-**The package is now called `agentik-factory`** (formerly `agent-orchestrator-kit`). The old command names `agent-orchestrator-kit` and `agent-orchestrator` still work as aliases, so existing scripts and chat instructions keep running.
-
-To move a project to the new package:
-
-```sh
-npm uninstall agent-orchestrator-kit
-npm install --save-dev agentik-factory@latest
-npx agentik-factory update
-npx agentik-factory sync
-```
-
-Update the pin in `.agents/orchestrator.yaml` (`kit_version`) to the installed version if your project tests compare it with `package.json`. Saved state is not renamed: git hook markers, the managed block in `AGENTS.md`, the `~/.config/agent-orchestrator-kit` folder with saved sign-ins and spend, and the history in `openspec/` stay as they are.
-
-What the Factory fixes in this release:
+The Factory fixes in this release, found on real runs in a consumer project:
 
 - **Task names.** A new task is named from its subject and the planning date, for example `kerberos-sso-17-12-2026`. The chat command sends two or three main English words; without them the Factory takes the most repeated Latin words of the description.
 - **Claude implementation.** Safe mode dropped the project's permission rules, so the Implementer could not edit files or run `Bash` and the task ended `uncertain`. It now gets edits inside the project and `Bash`, without `git commit`, `push`, `reset`, `clean`, `stash`, `rebase`, `checkout`, `restore`, `sudo` and `rm -rf`. A closing message with a sentence before the summary JSON is accepted, and a paid implementation without a usable summary keeps its accounting.
@@ -49,10 +36,10 @@ The existing `/opsx:*` commands and manual ticket workflow remain available. Que
 Run these commands in a **trusted Git project**. The example uses Node.js 22, npm and OpenSpec 2.4.1. The kit itself supports Node.js 18 or newer. OpenSpec 2.4.1 requires Node.js 22.20 or newer.
 
 ```sh
-npm install --save-dev agentik-factory@latest @fission-ai/openspec@2.4.1
+npm install --save-dev agent-orchestrator-kit@latest @fission-ai/openspec@2.4.1
 npx openspec init --tools none
-npx agentik-factory init --profile generic --ci none
-npx agentik-factory sync
+npx agent-orchestrator-kit init --profile generic --ci none
+npx agent-orchestrator-kit sync
 ```
 
 If you already use OpenSpec, keep your existing setup and skip its initialization. The example leaves CI unchanged. For a new CI workflow, choose `--ci github` or `--ci gitlab`. Profiles include `generic`, `node`, `vue3` and `mvp`.
@@ -66,13 +53,13 @@ If you already use OpenSpec, keep your existing setup and skip its initializatio
 For a project with an earlier version, run these commands at its root.
 
 ```sh
-npm install --save-dev agentik-factory@latest
-npx agentik-factory update
-npx agentik-factory sync
-npx agentik-factory --version
+npm install --save-dev agent-orchestrator-kit@latest
+npx agent-orchestrator-kit update
+npx agent-orchestrator-kit sync
+npx agent-orchestrator-kit --version
 ```
 
-`update` refreshes the kit's commands, rules, skills and agents. It preserves your project configuration, existing OpenSpec changes and root instruction files, except one managed block: `update` and `sync` insert or refresh the `Factory first (highest priority)` block (between `agentik-factory:factory-first` markers) and the kit version banner in `AGENTS.md` and `CLAUDE.md`, so projects installed before Factory start new tasks with `.agents/commands/factory-prompt.md`. Text outside the markers is never rewritten. Review local edits to managed files before updating. If you maintain custom IDE copies, see `sync --owned` in the [reference](docs/reference.md).
+`update` refreshes the kit's commands, rules, skills and agents. It preserves your project configuration, existing OpenSpec changes and root instruction files, except one managed block: `update` and `sync` insert or refresh the `Factory first (highest priority)` block (between `agent-orchestrator-kit:factory-first` markers) and the kit version banner in `AGENTS.md` and `CLAUDE.md`, so projects installed before Factory start new tasks with `.agents/commands/factory-prompt.md`. Text outside the markers is never rewritten. Review local edits to managed files before updating. If you maintain custom IDE copies, see `sync --owned` in the [reference](docs/reference.md).
 
 ### Enable chat in an existing project
 
@@ -90,7 +77,7 @@ explicit commands and delegated roles.
 In chat, the assistant runs the commands for you. To try the same workflow in a terminal, run
 
 ```sh
-npx agentik-factory factory prompt "Add email search to the user list"
+npx agent-orchestrator-kit factory prompt "Add email search to the user list"
 ```
 
 Use `auto` to let Factory propose the setup, or `guided` to answer one question at a time. Factory detects the language of the first task description locally. Chat, terminal prompts, agent instructions and new reports follow that choice across restarts. Supported languages are Ukrainian, English, Polish, Spanish, German, French, Japanese and Chinese. For short or ambiguous text it uses the supported primary code of `project.agent_language`, then English. The English controls below still work. See [task language](docs/reference.md#factory-task-language) for the protocol and limits.
@@ -120,7 +107,7 @@ At the preview, enter `yes` to start, `usd` to change this task's ceiling, `scop
 
 Replace the example with **Copy link to selection** in Figma. Include desktop and mobile frame links together. For a UI task without a source, Factory asks for a frame, a local PNG, JPG or WebP, or `project` to follow the current design system. Choose `none` to correct a false match.
 
-For Figma, run `npx agentik-factory figma-setup` once per checkout. Set `FIGMA_ACCESS_TOKEN` in the ignored `.agents/figma.local.env` file with [file content read access](https://developers.figma.com/docs/rest-api/file-endpoints/). Keep the token out of chat. Check setup with `npx agentik-factory figma-status`.
+For Figma, run `npx agent-orchestrator-kit figma-setup` once per checkout. Set `FIGMA_ACCESS_TOKEN` in the ignored `.agents/figma.local.env` file with [file content read access](https://developers.figma.com/docs/rest-api/file-endpoints/). Keep the token out of chat. Check setup with `npx agent-orchestrator-kit figma-status`.
 
 The preview includes the selected frames, design work and estimated cost. **Only after approval** does Factory read the selected nodes and export local references. The brief and assets live under `openspec/changes/NAME/` and can appear in Git diffs. Review them before sharing. The Architect, design implementer and independent reviewer use this snapshot through the normal Standard or Strict gates. [See the Figma setup and limits](docs/reference.md#figma-token-optional).
 
@@ -128,15 +115,15 @@ The preview includes the selected frames, design work and estimated cost. **Only
 
 ```sh
 # Show the default for new tasks across your projects
-npx agentik-factory factory ceiling
+npx agent-orchestrator-kit factory ceiling
 
 # Set the default to $15 per task
-npx agentik-factory factory ceiling 15
+npx agent-orchestrator-kit factory ceiling 15
 ```
 
 The starting allocation can grow automatically up to the approved ceiling. A one-task override leaves the shared default unchanged. Factory checks spending **between calls**. One call can overspend. If the balance is exhausted or a required cost is unknown, further calls stop. The total covers calls made by Factory. Both reviews are included for new Standard and Strict prompts. Separate chats can incur additional costs.
 
-**Provider availability.** Factory checks CLI logins before recommending providers. Run `npx agentik-factory factory providers` to see login status. Use `npx agentik-factory factory providers codex,claude` to allow only those providers, in that order, across projects. Use `--reset` to restore automatic selection. See [provider preferences](docs/factory-provider-routing.md#provider-preferences).
+**Provider availability.** Factory checks CLI logins before recommending providers. Run `npx agent-orchestrator-kit factory providers` to see login status. Use `npx agent-orchestrator-kit factory providers codex,claude` to allow only those providers, in that order, across projects. Use `--reset` to restore automatic selection. See [provider preferences](docs/factory-provider-routing.md#provider-preferences).
 
 **Codex model selection.** Without a custom list, automatic setup prefers Codex when it detects your active Codex session and authenticated CLI. Factory then [selects a model and reasoning effort for each phase](docs/factory-provider-routing.md#codex-token-estimates) based on task size, risk and role. A one-file Quick task can use Luna at low effort. Strict planning and review prefer Astra at high effort.
 
@@ -153,19 +140,19 @@ The Reviewer evaluates the plan in a fresh read-only session. Approval starts im
 Use the following command only when Factory reports a resumable checkpoint. The staged `factory run` interface retains its manual review and verification steps.
 
 ```sh
-npx agentik-factory factory prompt --continue NAME
+npx agent-orchestrator-kit factory prompt --continue NAME
 ```
 
 The following commands show the current role, recorded costs, remaining budget and next action.
 
 ```sh
-npx agentik-factory factory status NAME --live
-npx agentik-factory factory watch NAME --live
-npx agentik-factory factory status NAME --json
-npx agentik-factory factory report NAME
+npx agent-orchestrator-kit factory status NAME --live
+npx agent-orchestrator-kit factory watch NAME --live
+npx agent-orchestrator-kit factory status NAME --json
+npx agent-orchestrator-kit factory report NAME
 ```
 
-For a single active task, `npx agentik-factory factory status --json --live` also works without a name. With multiple tasks, use a name from the returned `names` list. For automatic Standard and Strict launches, `factory prompt --json --progress` streams transitions on stderr while stdout keeps the final JSON. Cursor can relay those transitions while the command runs. Clients that buffer output can poll the named status instead.
+For a single active task, `npx agent-orchestrator-kit factory status --json --live` also works without a name. With multiple tasks, use a name from the returned `names` list. For automatic Standard and Strict launches, `factory prompt --json --progress` streams transitions on stderr while stdout keeps the final JSON. Cursor can relay those transitions while the command runs. Clients that buffer output can poll the named status instead.
 
 **Test failures.** Use Node’s TAP reporter or Playwright with `--reporter=json` for [bounded diagnostics](docs/factory-prompt-intake.md#діагностика-тестів). The Implementer receives the failure category and validated test locations when available. Use [Codex projections](docs/factory-task-budget.md#codex-projections) to compare the remaining work with a scenario that uses all available retries.
 
@@ -179,7 +166,7 @@ If a call ends in an uncertain state, inspect the recorded result and provider h
 
 ## Project learning
 
-Standard and Strict can turn the same issue in two different changes into one suggestion for human review. Factory collects structured review findings, supported Node test failures and explicit corrections in chat. Each draft shows two examples, where the advice applies and any conflicts. Quick skips this work. A missed suggestion is available with `npx agentik-factory learning scan`.
+Standard and Strict can turn the same issue in two different changes into one suggestion for human review. Factory collects structured review findings, supported Node test failures and explicit corrections in chat. Each draft shows two examples, where the advice applies and any conflicts. Quick skips this work. A missed suggestion is available with `npx agent-orchestrator-kit learning scan`.
 
 Collection stays in a private Git-ignored cache and makes no extra model calls. An isolated maintainer decides on the reviewed evidence. Approval leaves project knowledge and automated checks unchanged. See the [chat example in Ukrainian](docs/factory-prompt-intake.md#як-factory-пропонує-уроки) and the [operator and maintainer guide](docs/reference.md#optional-controlled-learning).
 
@@ -189,15 +176,15 @@ You can also work through individual phases with `/opsx:explore`, `/opsx:propose
 
 ### Change metrics
 
-Use `npx agentik-factory metrics NAME` to inspect recorded sessions, tokens and cost estimates for an active or archived change. For the current task's spending allowance, use `factory status NAME --json`. The Codex estimate is already included in total spend.
+Use `npx agent-orchestrator-kit metrics NAME` to inspect recorded sessions, tokens and cost estimates for an active or archived change. For the current task's spending allowance, use `factory status NAME --json`. The Codex estimate is already included in total spend.
 
 ### Skill inventory
 
-Use `npx agentik-factory status` to check the installed skills, MCP setup and current project state.
+Use `npx agent-orchestrator-kit status` to check the installed skills, MCP setup and current project state.
 
 ## Documentation
 
-The installed package includes these guides under `node_modules/agentik-factory/docs/`.
+The installed package includes these guides under `node_modules/agent-orchestrator-kit/docs/`.
 
 - [Full reference](docs/reference.md) covers installation options, IDE integration, manual tickets, OpenSpec phases, verification, memory and recovery.
 - [Factory chat and terminal guide in Ukrainian](docs/factory-prompt-intake.md) walks through setup, estimates and confirmation.

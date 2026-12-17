@@ -50,9 +50,9 @@ Quick mode for **small changes, demos, and hypothesis testing** where a full rev
 
 4. **Light review** (only when `require_spec_review: true`)
 
-   - Tier 1: run `npx agentik-factory gate-check --review <name>`. Exit ≠ 0 → re-spawn `spec-architect` once with every error and re-run; still failing → step 6 with `## Blocked`.
+   - Tier 1: run `npx agent-orchestrator-kit gate-check --review <name>`. Exit ≠ 0 → re-spawn `spec-architect` once with every error and re-run; still failing → step 6 with `## Blocked`.
    - Tier 2: spawn `spec-reviewer` in quick mode (say `/opsx:quick` in the prompt and pass whether `review.md` already exists). It writes a real `review.md` and, on APPROVE, `apply-notes.md`.
-   - Run `npx agentik-factory gate-check --review-md <name>` (exit 0 required).
+   - Run `npx agent-orchestrator-kit gate-check --review-md <name>` (exit 0 required).
    - REQUEST CHANGES → re-spawn `spec-architect` once with the Required Before Apply list, then `spec-reviewer` once more. Still REQUEST CHANGES → step 6 with `## Blocked` and next command `/opsx:propose <name>` (the change moves to the full pipeline).
 
 5. **Apply**
@@ -69,7 +69,7 @@ Quick mode for **small changes, demos, and hypothesis testing** where a full rev
 
 Close via the canonical Session Exit protocol in `.agents/rules/session-handoff.mdc` once, at the end of the whole quick session. Write `## Closed role` as `Implementer — quick` (the canonical token keeps metrics and the green-apply line correct). Include review verdict (or `not required`), task, build/lint and `tests:` status in Done. Add one quality line to Done from results already observed in this session (manual runs included), e.g. `quality: quick review=APPROVE build=PASS lint=PASS tests=PASS scope=narrowed`: review is the actual verdict, `not-required` or `unknown`; build, lint and tests are `PASS`, `FAIL`, `TIMEOUT`, `STALE`, `SKIPPED` or `UNAVAILABLE`; scope is `full`, `narrowed` or `unknown`. The summary costs no further agent, test rerun, `hooks report` export, fingerprint scan or mandatory file.
 
-**Green quick** (every task `[x]`, build/lint green): `## Blocked` `none`, `## Next command` the literal line `npx agentik-factory archive <name> --sync`, `## Next role` `none`. `handoff <name>` then prints only that line — paste it as the one fenced block; it runs in a terminal after the PR is merged (for a throw-away demo it may be skipped). Otherwise record the blocker and use `/opsx:propose <name>` (artifacts or review failed, review still REQUEST CHANGES after its retry, or the work grew into an API contract change or a broad refactor — the same change moves to the full proposal without declaring success) or `/opsx:apply <name>` (tasks remain). Do not start archive in this chat.
+**Green quick** (every task `[x]`, build/lint green): `## Blocked` `none`, `## Next command` the literal line `npx agent-orchestrator-kit archive <name> --sync`, `## Next role` `none`. `handoff <name>` then prints only that line — paste it as the one fenced block; it runs in a terminal after the PR is merged (for a throw-away demo it may be skipped). Otherwise record the blocker and use `/opsx:propose <name>` (artifacts or review failed, review still REQUEST CHANGES after its retry, or the work grew into an API contract change or a broad refactor — the same change moves to the full proposal without declaring success) or `/opsx:apply <name>` (tasks remain). Do not start archive in this chat.
 
 **Guardrails**
 - Still run build/lint and the test step of `/opsx:apply` before declaring done

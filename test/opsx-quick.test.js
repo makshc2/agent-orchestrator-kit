@@ -103,14 +103,14 @@ test('opsx-quick.md: minimal delta, light review when required, Implementer exit
     'missing file or key = `true`',
     'a minimal delta: one `## ADDED Requirements`',
     '`openspec validate --strict` rejects a change without a delta',
-    'npx agentik-factory gate-check --review <name>',
+    'npx agent-orchestrator-kit gate-check --review <name>',
     'spawn `spec-reviewer` in quick mode',
-    'npx agentik-factory gate-check --review-md <name>',
+    'npx agent-orchestrator-kit gate-check --review-md <name>',
     'never write `review.md` yourself',
     'next command `/opsx:propose <name>`',
     'Apply is parent-driven exactly as in `/opsx:apply`',
     '`Implementer — quick`',
-    'npx agentik-factory archive <name> --sync',
+    'npx agent-orchestrator-kit archive <name> --sync',
   ]);
   assert.ok(!content.includes('Skip `specs/` delta'), `${rel}: still tells the architect to skip the delta`);
   assert.ok(!content.includes('run `/opsx:archive` after CI green'), `${rel}: still routes archive through a chat command`);
@@ -174,7 +174,7 @@ test('quick and full apply label Done with one quality line from observed result
     'API contract change or a broad refactor',
     'without declaring success',
     // single archive line and tests line unchanged
-    'npx agentik-factory archive <name> --sync',
+    'npx agent-orchestrator-kit archive <name> --sync',
     '`Implementer — quick`',
     '`tests:` status in Done',
   ]);

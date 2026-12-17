@@ -14,7 +14,7 @@ import {
 import { codexEstimate, quickEstimate, spending } from './factory-usd.mjs';
 import { readFailures } from './factory-failure-log.mjs';
 
-export const INSTALLED_PREFIX = 'npx agentik-factory factory ';
+export const INSTALLED_PREFIX = 'npx agent-orchestrator-kit factory ';
 export const SCRIPT_PREFIX = 'node scripts/factory-workflow.mjs ';
 export const HOLD_KINDS = ['pause', 'stop'];
 export const AGENT_ROLES = ['Architect', 'Implementer', 'Reviewer'];
@@ -28,7 +28,7 @@ export function validName(name) {
 // Every action names a literal command, so the direct scripts and the installed CLI each get their own spelling.
 function commands(name, prefix, tier, providers) {
   const script = prefix === SCRIPT_PREFIX;
-  const kit = script ? 'node bin/agent-orchestrator.js ' : 'npx agentik-factory ';
+  const kit = script ? 'node bin/agent-orchestrator.js ' : 'npx agent-orchestrator-kit ';
   return {
     name, cmd: action => prefix + action + ' ' + name,
     verify: prefix + 'verify ' + name + (tier === 'Strict' ? ' --reviewed' : ''),

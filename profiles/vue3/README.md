@@ -1,6 +1,6 @@
 # Vue 3 Profile
 
-After `agentik-factory init --profile vue3`, install stack skills from [frontend-agent-skills](https://www.npmjs.com/package/frontend-agent-skills):
+After `agent-orchestrator-kit init --profile vue3`, install stack skills from [frontend-agent-skills](https://www.npmjs.com/package/frontend-agent-skills):
 
 ```bash
 # OpenSpec (if not in repo yet)

@@ -6,7 +6,7 @@ name: spec-verify
 # via Amp CLI, posts a PASS / BLOCKED comment to the PR, and
 # fails the pipeline on a BLOCKED verdict.
 #
-# Installed by agentik-factory (init --ci github --spec-verify).
+# Installed by agent-orchestrator-kit (init --ci github --spec-verify).
 #
 # Required repo secret (Settings → Secrets and variables → Actions):
 #   AMP_API_KEY — Amp API key

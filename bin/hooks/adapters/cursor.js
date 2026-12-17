@@ -158,13 +158,13 @@ export function serialize({ event, result, capabilities: caps }) {
   const text = [echo, injected].filter((part) => part !== '').join('\n\n');
 
   if (event.kind === 'tool.before' && result.decision?.action === 'deny' && kindCap?.deny === true) {
-    return { permission: 'deny', user_message: result.decision.reason || 'denied by agentik-factory policy' };
+    return { permission: 'deny', user_message: result.decision.reason || 'denied by agent-orchestrator-kit policy' };
   }
   if (event.kind === 'agent.start' && result.decision?.action === 'deny' && kindCap?.deny === true) {
-    return { permission: 'deny', user_message: result.decision.reason || 'denied by agentik-factory policy' };
+    return { permission: 'deny', user_message: result.decision.reason || 'denied by agent-orchestrator-kit policy' };
   }
   if (event.kind === 'agent.end' && result.decision?.action === 'followup' && kindCap?.followup === true) {
-    return { followup_message: result.decision.reason || 'follow-up requested by agentik-factory policy' };
+    return { followup_message: result.decision.reason || 'follow-up requested by agent-orchestrator-kit policy' };
   }
   if (kindCap?.injectContext === true && text !== '' && (eventName === 'sessionStart' || eventName === 'postToolUse')) {
     return { additional_context: text };

@@ -212,7 +212,7 @@ test('1.2(3) without --live the output is byte-identical with or without a journ
   const shown = kit(empty, 'status', 'demo');
   assert.equal(shown.status, 0);
   assert.equal(shown.stdout, 'Factory demo: STOPPED (nothing is running) | phase: none | finished: nothing yet'
-    + ' | action required: npx agentik-factory factory intake demo FILE.json\n');
+    + ' | action required: npx agent-orchestrator-kit factory intake demo FILE.json\n');
 
   const f = fixture(t);
   const plain = [kit(f.cwd, 'status', 'demo'), kit(f.cwd, 'status', 'demo', '--json')];

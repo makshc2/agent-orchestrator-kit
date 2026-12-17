@@ -11,7 +11,7 @@ metadata:
 
 Enter explore mode. Think deeply. Visualize freely. Follow the conversation wherever it goes.
 
-**IMPORTANT: Explore mode is read-only thinking, not implementation or artifact authoring.** You must NEVER write code or OpenSpec artifacts. The one exception is Session Exit: `handoff.md` and `npx agentik-factory handoff <name>` are session bookkeeping, not OpenSpec artifacts, and an explore session that skips them is incomplete.
+**IMPORTANT: Explore mode is read-only thinking, not implementation or artifact authoring.** You must NEVER write code or OpenSpec artifacts. The one exception is Session Exit: `handoff.md` and `npx agent-orchestrator-kit handoff <name>` are session bookkeeping, not OpenSpec artifacts, and an explore session that skips them is incomplete.
 
 **Conductor delegation is mandatory:** for repository investigation, spawn `codebase-explorer` with a self-contained question and require its structured report. Do not search or trace the codebase in the parent session; synthesize the report into the conversation.
 

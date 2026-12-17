@@ -81,7 +81,7 @@ function assetAddress(raw) {
 export function designClient(cwd, fetch = globalThis.fetch) {
   const token = readFigmaToken(cwd);
   if (!token) {
-    throw new FigmaError('Запустіть npx agentik-factory figma-setup і задайте FIGMA_ACCESS_TOKEN у .agents/figma.local.env локально. Не надсилайте токен у чат.');
+    throw new FigmaError('Запустіть npx agent-orchestrator-kit figma-setup і задайте FIGMA_ACCESS_TOKEN у .agents/figma.local.env локально. Не надсилайте токен у чат.');
   }
   const signal = AbortSignal.timeout(90000);
   let remaining = 48 * 1024 * 1024;

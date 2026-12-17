@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { dispatchAnalysis, dispatchProvider, loadProviders, supportsAnalysis } from '../scripts/factory-providers.mjs';
-import { reviewReplySchema } from '../scripts/factory-analysis-reply.mjs';
+import { analysisReplySchema, reviewReplySchema } from '../scripts/factory-analysis-reply.mjs';
 
 const claude = { provider: 'claude' };
 const cursor = { provider: 'cursor' };
@@ -98,7 +98,8 @@ test('Claude and Cursor restrict fresh analysis sessions and receive the three p
   const base = ['-p', '--output-format', 'json'];
   const safe = [...base, '--no-session-persistence', '--safe-mode', '--permission-prompts', 'none'];
   const pids = new Set();
-  for (const [route, args, readOnly] of [[claude, safe, ['--tools', 'Read,Grep,Glob']], [cursor, base, ['--mode', 'ask']]]) {
+  for (const [route, args, readOnly] of [[claude, safe, ['--tools', 'Read,Grep,Glob', '--json-schema', JSON.stringify(analysisReplySchema)]],
+    [cursor, base, ['--mode', 'ask']]]) {
     for (const slot of [1, 2, 3]) {
       assert.deepEqual(analyze(route, {}, { ...analysis, slot }), { ...ok, ...evidence });
       const record = JSON.parse(readFileSync(call));
@@ -123,9 +124,13 @@ test('Claude and Cursor restrict fresh analysis sessions and receive the three p
 test('analysis accounts for malformed proposals only from successful validated CLI envelopes', t => {
   const { analyze } = analysisFixture(t);
   for (const route of [claude, cursor]) {
-    for (const body of ['PRIVATE', answer('APPROVE'), '{"summary":"PRIVATE","tokens":123}', JSON.stringify({ summary: 'x'.repeat(4097) })]) {
-      assert.deepEqual(analyze(route, { result: body }), { ...evidence, usageOnly: true, tokens: 7, costMicros: 9 });
+    for (const [body, invalidReason] of [['PRIVATE', 'INVALID_JSON'], [answer('APPROVE'), 'INVALID_RESPONSE_FIELDS'],
+      ['{"summary":"PRIVATE","tokens":123}', 'INVALID_RESPONSE_FIELDS']]) {
+      assert.deepEqual(analyze(route, { result: body }), { ...evidence, usageOnly: true, invalidReason, tokens: 7, costMicros: 9 });
     }
+    // A summary over the limit is a well-formed answer here; the analysis layer rejects it by its length.
+    assert.deepEqual(analyze(route, { result: JSON.stringify({ summary: 'x'.repeat(4097) }) }),
+      { ...ok, ...evidence, summary: 'x'.repeat(4097) });
     for (const patch of [
       { is_error: true }, { permission_denials: ['PRIVATE'] }, { session_id: ' ' }, { subtype: 'error' }, { result: {} },
       { usage: { total_tokens: -1 } }, { costMicros: 0.1 }, { usage: undefined, costMicros: undefined },
@@ -133,7 +138,7 @@ test('analysis accounts for malformed proposals only from successful validated C
       { message: 'Invalid provider response' }, JSON.stringify(patch));
   }
   assert.deepEqual(analyze(claude, { result: 'PRIVATE', usage: undefined, costMicros: undefined, total_cost_usd: 0.000009 }),
-    { ...evidence, usageOnly: true, tokens: null, costMicros: 9 });
+    { ...evidence, usageOnly: true, invalidReason: 'INVALID_JSON', tokens: null, costMicros: 9 });
 });
 
 test('direct Grok resolves beside its map, binds file bytes and receives the original JSON request', t => {
@@ -146,10 +151,13 @@ test('direct Grok resolves beside its map, binds file bytes and receives the ori
   `);
   const { routes: loaded, binding } = load({ ...routes, Implementer: { provider: 'grok', adapter: './direct.mjs' } });
   assert.equal(loaded.Implementer.adapter, adapter);
-  const files = [map, adapter, ...['factory-providers', 'factory-codex-adapter']
-    .map(name => fileURLToPath(new URL('../scripts/' + name + '.mjs', import.meta.url)))];
-  assert.deepEqual(new Map(binding.map(b => [b.path, b.sha256])),
-    new Map(files.map(path => [path, createHash('sha256').update(readFileSync(path)).digest('hex')])));
+  // The map and the adapter are bound by their bytes; the kit itself is bound by its release, not by its files.
+  const kitVersion = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+  const byPath = (a, b) => a.path.localeCompare(b.path);
+  assert.deepEqual([...binding].sort(byPath), [
+    ...[map, adapter].map(path => ({ path, sha256: createHash('sha256').update(readFileSync(path)).digest('hex') })),
+    { path: 'agent-orchestrator-kit', version: kitVersion },
+  ].sort(byPath));
   assert.deepEqual(run(loaded.Implementer, request.role), ok);
   assert.deepEqual(JSON.parse(readFileSync(join(cwd, 'stdin.json'))), request);
 });

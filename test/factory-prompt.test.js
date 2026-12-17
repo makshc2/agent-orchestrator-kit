@@ -861,7 +861,7 @@ test('localized launch reports retain runnable commands and replace blocked prov
   const report = { phase: 'planning-blocked', next: 'Inspect incomplete analysis', name: 'demo',
     operator: { operatorAction: 'Sprawdź analizę' } };
   assert.equal(launchReport(report, p.cwd).next, 'Sprawdź analizę');
-  const next = 'npx agentik-factory factory resume demo';
+  const next = 'npx agent-orchestrator-kit factory resume demo';
   assert.equal(launchReport({ ...report, next }, p.cwd).next, next);
 });
 

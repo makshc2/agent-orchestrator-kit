@@ -37,7 +37,7 @@ npx openspec list
 npx openspec validate "<name>" --strict --type change
 npx openspec status --change "<name>" --json
 npx openspec instructions apply --change "<name>" --json
-npx agentik-factory status
+npx agent-orchestrator-kit status
 ```
 
 Do NOT search for opsx in `src/` — nothing there.

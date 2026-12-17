@@ -23,15 +23,13 @@ write_explicit_policy() {
 }
 
 if [ "${1:-}" = "--owned" ]; then
-  for bin in agentik-factory agent-orchestrator-kit; do
-    if [ -x "$ROOT/node_modules/.bin/$bin" ]; then
-      exec "$ROOT/node_modules/.bin/$bin" sync --owned
-    fi
-  done
+  if [ -x "$ROOT/node_modules/.bin/agent-orchestrator-kit" ]; then
+    exec "$ROOT/node_modules/.bin/agent-orchestrator-kit" sync --owned
+  fi
   if [ -f "$ROOT/bin/agent-orchestrator.js" ]; then
     exec node "$ROOT/bin/agent-orchestrator.js" sync --owned
   fi
-  echo "local agentik-factory CLI not found" >&2
+  echo "local agent-orchestrator-kit CLI not found" >&2
   exit 1
 fi
 

@@ -114,7 +114,7 @@ test('the shell owned entry uses the local CLI and notices stay sanitized', asyn
     const script = await readFile(SCRIPT, 'utf8');
     await writeFile(join(dir, 'scripts', 'sync-local-agent-skills.sh'), script);
     await chmod(join(dir, 'scripts', 'sync-local-agent-skills.sh'), 0o755);
-    const fake = join(dir, 'node_modules', '.bin', 'agentik-factory');
+    const fake = join(dir, 'node_modules', '.bin', 'agent-orchestrator-kit');
     await writeFile(fake, '#!/bin/sh\nprintf "%s\\n" "$@" > "$PWD/called.txt"\n');
     await chmod(fake, 0o755);
     const npmDir = join(dir, 'fake-bin');
@@ -188,23 +188,6 @@ test('the shell owned entry uses the local CLI and notices stay sanitized', asyn
     assert.equal(drained.delivered, 0);
     assert.ok(drained.retained >= 1);
     assert.ok(again.outcomeId);
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test('the shell owned entry also finds the CLI installed under the former package name', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'aok-shell-old-'));
-  try {
-    await mkdir(join(dir, 'scripts'), { recursive: true });
-    await mkdir(join(dir, 'node_modules', '.bin'), { recursive: true });
-    await writeFile(join(dir, 'scripts', 'sync-local-agent-skills.sh'), await readFile(SCRIPT, 'utf8'));
-    const fake = join(dir, 'node_modules', '.bin', 'agent-orchestrator-kit');
-    await writeFile(fake, '#!/bin/sh\nprintf "%s\\n" "$@" > "$PWD/called.txt"\n');
-    await chmod(fake, 0o755);
-    const owned = spawnSync('sh', [join(dir, 'scripts', 'sync-local-agent-skills.sh'), '--owned'], { cwd: dir, encoding: 'utf8' });
-    assert.equal(owned.status, 0, owned.stderr);
-    assert.equal(await readFile(join(dir, 'called.txt'), 'utf8'), 'sync\n--owned\n');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

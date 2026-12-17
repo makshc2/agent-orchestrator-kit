@@ -4,7 +4,7 @@
 # via Amp CLI, posts a PASS / BLOCKED comment to the MR, and
 # fails the pipeline on a BLOCKED verdict.
 #
-# Installed by agentik-factory (init --ci gitlab --spec-verify).
+# Installed by agent-orchestrator-kit (init --ci gitlab --spec-verify).
 # Include from .gitlab-ci.yml:
 #   include:
 #     - local: '.gitlab/spec-verify.yml'

@@ -33,7 +33,7 @@ Announce: "Reviewing change: **<name>**"
 ### 2. Tier 1 — deterministic gate-check
 
 ```bash
-npx agentik-factory gate-check --review <name>
+npx agent-orchestrator-kit gate-check --review <name>
 ```
 
 The script runs `openspec validate --strict --type change`, the task-contract lint (Files/Do/Done-when), the `Non-goals` / `Acceptance criteria` proposal sections check, the non-empty ADDED/MODIFIED/REMOVED/RENAMED delta-spec sections check, and the delta-heading check against main specs (every MODIFIED/REMOVED/RENAMED `### Requirement:` heading byte-matches `openspec/specs/<capability>/spec.md`; no ADDED heading already exists there — the same check `archive --sync` runs). Add `--json` for a `{pass, errors[]}` report.
@@ -140,7 +140,7 @@ The `Previous findings` heading is ALWAYS present after any Tier 2 pass. If no p
 
 `review.md` (always) and `apply-notes.md` (on APPROVE) are the **only files** you may write during review (not `src/`, not `tasks.md` checkboxes).
 
-The conductor verifies the subagent's `Status: done` and that the `Verdict:` line of `review.md` matches the reported verdict, then MUST run `npx agentik-factory gate-check --review-md <name>` on the Tier 2 files (add `--json` for a `{pass, errors[]}` report): the script checks the single `Verdict:` line, the schema headings above and, on APPROVE, `apply-notes.md` (≤ 20 lines), so the conductor does not read the files to check headings. On exit ≠ 0 the conductor MUST treat the file as rejected and MUST NOT rewrite it; re-spawn `spec-reviewer` once with the script's error list and the required headings listed above; if the second file still fails the script, close with `## Blocked` naming the script errors and next command `/opsx:review <name>` (a rejected file is not an accepted verdict). The parent-written Tier 1 record is not checked. NEXT-AFTER-RC applies only to an accepted (schema-conforming) RC.
+The conductor verifies the subagent's `Status: done` and that the `Verdict:` line of `review.md` matches the reported verdict, then MUST run `npx agent-orchestrator-kit gate-check --review-md <name>` on the Tier 2 files (add `--json` for a `{pass, errors[]}` report): the script checks the single `Verdict:` line, the schema headings above and, on APPROVE, `apply-notes.md` (≤ 20 lines), so the conductor does not read the files to check headings. On exit ≠ 0 the conductor MUST treat the file as rejected and MUST NOT rewrite it; re-spawn `spec-reviewer` once with the script's error list and the required headings listed above; if the second file still fails the script, close with `## Blocked` naming the script errors and next command `/opsx:review <name>` (a rejected file is not an accepted verdict). The parent-written Tier 1 record is not checked. NEXT-AFTER-RC applies only to an accepted (schema-conforming) RC.
 
 #### If any ✗:
 

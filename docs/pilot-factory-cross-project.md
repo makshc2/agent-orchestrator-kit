@@ -50,7 +50,7 @@
 Локальні копії звітів та вхідні дані рецензента збережені в ігнорованому каталозі kit `.agents/factory/pilot-factory-cross-project/` під префіксами `activity-watch` і `control-plane`. Для перевірки в наявному worktree задайте CHANGE, KIT та PREFIX і виконайте команду читання.
 
 ```sh
-npx --offline agentik-factory hooks report --change "$CHANGE" \
+npx --offline agent-orchestrator-kit hooks report --change "$CHANGE" \
   --input "$KIT/.agents/factory/pilot-factory-cross-project/$PREFIX-review.json"
 ```
 

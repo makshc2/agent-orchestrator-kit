@@ -93,6 +93,6 @@ test('explore command and skill name Session Exit as the exception to the artifa
   for (const rel of ['templates/.agents/commands/opsx-explore.md', 'templates/.agents/skills/openspec-explore/SKILL.md']) {
     const text = readFileSync(join(KIT_ROOT, rel), 'utf-8');
     assert.match(text, /Session Exit/, rel);
-    assert.match(text, /`npx agentik-factory handoff <name>`|handoff` CLI/, rel);
+    assert.match(text, /`npx agent-orchestrator-kit handoff <name>`|handoff` CLI/, rel);
   }
 });

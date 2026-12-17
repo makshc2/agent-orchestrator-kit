@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Owned by agentik-factory (hooks enable --client claude|cursor).
+// Owned by agent-orchestrator-kit (hooks enable --client claude|cursor).
 // Thin local launcher: resolves the installed kit package and delegates to the
 // packaged adapter. Never installs, never uses network npx, never blocks a
 // session — missing runtime is a visible diagnostic plus the manual workflow.
@@ -37,7 +37,7 @@ function readStdin() {
 function resolveKitRoot() {
   if (process.env.AOK_HOOK_RUNTIME) return resolve(process.env.AOK_HOOK_RUNTIME);
   const projectDir = process.cwd();
-  const names = ['agentik-factory', 'agent-orchestrator'];
+  const names = ['agent-orchestrator-kit', 'agent-orchestrator'];
   for (let dir = projectDir; ; dir = join(dir, '..')) {
     for (const name of names) {
       const candidate = join(dir, 'node_modules', name);
@@ -76,7 +76,7 @@ async function main() {
   if (!client) fail('could not detect the client from the event payload; set AOK_HOOK_CLIENT');
 
   const kitRoot = resolveKitRoot();
-  if (!kitRoot) fail('packaged runtime not found (install agentik-factory locally, or set AOK_HOOK_RUNTIME)');
+  if (!kitRoot) fail('packaged runtime not found (install agent-orchestrator-kit locally, or set AOK_HOOK_RUNTIME)');
 
   const adapterUrl = join(kitRoot, 'bin', 'hooks', 'adapters', `${client}.js`);
   if (!existsSync(adapterUrl)) fail(`packaged adapter missing for client "${client}" at ${adapterUrl}`);

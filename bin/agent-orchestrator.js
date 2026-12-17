@@ -1361,7 +1361,7 @@ function printCloudPersistNextSteps(name) {
   console.error(`  git add openspec/changes/${name}/`);
   console.error('  git commit');
   console.error('  git push');
-  console.error(`  npx agentik-factory handoff ${name} --cloud-check`);
+  console.error(`  npx agent-orchestrator-kit handoff ${name} --cloud-check`);
   console.error('Require --cloud-check exit 0 before closing.');
 }
 
@@ -1435,7 +1435,7 @@ function fieldsFromSections(changeName, sections, extra = {}) {
 // Green apply: the Implementer closes with every task done and nothing blocked, so
 // the next step is a terminal command after merge, not a new chat.
 function archiveCommandLine(name) {
-  return `npx agentik-factory archive ${name} --sync`;
+  return `npx agent-orchestrator-kit archive ${name} --sync`;
 }
 
 // `## Blocked` counts as empty only for these exact values (case-insensitive,
@@ -1514,7 +1514,7 @@ ${m.intro} \`${name}\` (\`project.agent_language: ${agentLanguage}\`). ${m.phase
 - conductor: ${m.parent}
 
 ## Start
-\`npx agentik-factory handoff ${name} --restore\` (handoff.md, decisions.md, Attach)
+\`npx agent-orchestrator-kit handoff ${name} --restore\` (handoff.md, decisions.md, Attach)
 ${m.restore} \`${handoff}\`.${fallback('restore')}
 ${m.then} \`Handoff.next_command\`.
 
@@ -1533,7 +1533,7 @@ ${fields.spawn || `- \`${specialist}\``}
 ${fields.constraints || m.constraints}${extra}
 
 ## HARD STOP
-${m.save} \`${handoff}\` → \`npx agentik-factory handoff ${name}\` (exit 0) → ${m.exit} (\`/opsx:…\`)${fallback('persist')}
+${m.save} \`${handoff}\` → \`npx agent-orchestrator-kit handoff ${name}\` (exit 0) → ${m.exit} (\`/opsx:…\`)${fallback('persist')}
 ${m.truth} \`.agents/rules/session-handoff.mdc\`.`;
   }
 
@@ -1556,7 +1556,7 @@ ${m.truth} \`.agents/rules/session-handoff.mdc\`.`;
 - Батьківська сесія — лише conductor: перевіряє звіт, не виконує роботу спеціаліста.
 
 ## Старт
-\`npx agentik-factory handoff ${name} --restore\` — канонічний брифінг (handoff.md, decisions.md, Attach). Читай \`openspec/changes/${name}/handoff.md\` лише якщо restore впав.${restoreFallback} Лише після цього заспавни субагента фази. Free-form «продовжуй» / «далі» при одній активній зміні = \`Handoff.next_command\`.
+\`npx agent-orchestrator-kit handoff ${name} --restore\` — канонічний брифінг (handoff.md, decisions.md, Attach). Читай \`openspec/changes/${name}/handoff.md\` лише якщо restore впав.${restoreFallback} Лише після цього заспавни субагента фази. Free-form «продовжуй» / «далі» при одній активній зміні = \`Handoff.next_command\`.
 
 ## Контекст (самодостатній)
 - Закрита роль: ${fields.closedRole || 'не вказано'}
@@ -1573,7 +1573,7 @@ ${fields.spawn || `- \`${spawnName || 'phase specialist'}\``}
 ${fields.constraints || 'не змішувати фази; не писати поза дозволеними шляхами ролі'}${extra}
 
 ## HARD STOP на виході (ти НЕ закінчив, поки це не виконано)
-Запиши \`openspec/changes/${name}/handoff.md\` → \`npx agentik-factory handoff ${name}\` (exit 0) → встав stdout CLI одним fenced-блоком (перший рядок \`/opsx:…\`, без скорочень і ярлика) → зупинись.${persistFallback}
+Запиши \`openspec/changes/${name}/handoff.md\` → \`npx agent-orchestrator-kit handoff ${name}\` (exit 0) → встав stdout CLI одним fenced-блоком (перший рядок \`/opsx:…\`, без скорочень і ярлика) → зупинись.${persistFallback}
 Повний протокол: \`.agents/rules/session-handoff.mdc\`. OpenSpec-файли — source of truth.`;
   }
 
@@ -1595,7 +1595,7 @@ Reply language: ${languageName} (\`project.agent_language: ${agentLanguage}\`). 
 - The parent is conductor-only: verify the report, do not do the specialist's work.
 
 ## Start
-\`npx agentik-factory handoff ${name} --restore\` is the canonical briefing (handoff.md, decisions.md, Attach). Read \`openspec/changes/${name}/handoff.md\` only if restore failed.${restoreFallback} Only then spawn the phase specialist. Free-form "continue" / "next" with one active change = \`Handoff.next_command\`.
+\`npx agent-orchestrator-kit handoff ${name} --restore\` is the canonical briefing (handoff.md, decisions.md, Attach). Read \`openspec/changes/${name}/handoff.md\` only if restore failed.${restoreFallback} Only then spawn the phase specialist. Free-form "continue" / "next" with one active change = \`Handoff.next_command\`.
 
 ## Context (self-contained)
 - Closed role: ${fields.closedRole || 'not set'}
@@ -1612,7 +1612,7 @@ ${fields.spawn || `- \`${spawnName || 'phase specialist'}\``}
 ${fields.constraints || 'do not mix phases; do not write outside the role allowed paths'}${extra}
 
 ## Exit HARD STOP (you are NOT done until this succeeds)
-Write \`openspec/changes/${name}/handoff.md\` → \`npx agentik-factory handoff ${name}\` (exit 0) → paste CLI stdout as one fenced block (first line \`/opsx:…\`, not shortened, no banner) → stop.${persistFallback}
+Write \`openspec/changes/${name}/handoff.md\` → \`npx agent-orchestrator-kit handoff ${name}\` (exit 0) → paste CLI stdout as one fenced block (first line \`/opsx:…\`, not shortened, no banner) → stop.${persistFallback}
 Full protocol: \`.agents/rules/session-handoff.mdc\`. OpenSpec files are the source of truth.`;
 }
 
@@ -1779,7 +1779,7 @@ function appendDecisionsFromHandoff(projectDir, changeName, decisionsText) {
   const items = parseDecisionItems(decisionsText);
   if (!items.length) return;
   const filePath = decisionsFilePath(projectDir, changeName);
-  const header = `# Decisions — ${changeName}\n\n<!-- append-only; пише npx agentik-factory handoff <name> з handoff.md ## Decisions -->\n\n`;
+  const header = `# Decisions — ${changeName}\n\n<!-- append-only; пише npx agent-orchestrator-kit handoff <name> з handoff.md ## Decisions -->\n\n`;
   let body = existsSync(filePath) ? readFileSync(filePath, 'utf-8') : header;
   const seen = new Set(parseDecisionsFileEntries(body).map((entry) => normalizeDecisionText(entry.text)));
   const date = localIsoDate();
@@ -4296,20 +4296,20 @@ function printNextSteps(profile, projectDir, ci = 'github', specVerify = false) 
   if (profile === 'vue3') {
     lines.push(`  3. Install Vue/JS stack skills:`);
     lines.push(`     ${pc.cyan('npx frontend-agent-skills install --agent all --yes')}`);
-    lines.push(`  4. MCP: ${pc.cyan('npx agentik-factory mcp-setup')} (GitHub/GitLab from origin + browser)`);
-    lines.push(`  5. Optional Figma: ${pc.cyan('npx agentik-factory figma-setup')} then paste token into ${pc.cyan('.agents/figma.local.env')} (never in chat)`);
-    lines.push(`  6. Optional pre-commit gate: ${pc.cyan('npx agentik-factory hooks-setup')} or ${pc.cyan('init --hooks')}`);
+    lines.push(`  4. MCP: ${pc.cyan('npx agent-orchestrator-kit mcp-setup')} (GitHub/GitLab from origin + browser)`);
+    lines.push(`  5. Optional Figma: ${pc.cyan('npx agent-orchestrator-kit figma-setup')} then paste token into ${pc.cyan('.agents/figma.local.env')} (never in chat)`);
+    lines.push(`  6. Optional pre-commit gate: ${pc.cyan('npx agent-orchestrator-kit hooks-setup')} or ${pc.cyan('init --hooks')}`);
     lines.push(`  7. Start your first change:`);
   } else if (profile === 'mvp') {
     lines.push(`  3. For small changes use ${pc.cyan('/opsx:quick <name>')} (propose + light review + apply in one session)`);
-    lines.push(`  4. MCP: ${pc.cyan('npx agentik-factory mcp-setup')} (GitHub/GitLab from origin + browser)`);
-    lines.push(`  5. Optional Figma: ${pc.cyan('npx agentik-factory figma-setup')} then paste token into ${pc.cyan('.agents/figma.local.env')} (never in chat)`);
-    lines.push(`  6. Optional pre-commit gate: ${pc.cyan('npx agentik-factory hooks-setup')} or ${pc.cyan('init --hooks')}`);
+    lines.push(`  4. MCP: ${pc.cyan('npx agent-orchestrator-kit mcp-setup')} (GitHub/GitLab from origin + browser)`);
+    lines.push(`  5. Optional Figma: ${pc.cyan('npx agent-orchestrator-kit figma-setup')} then paste token into ${pc.cyan('.agents/figma.local.env')} (never in chat)`);
+    lines.push(`  6. Optional pre-commit gate: ${pc.cyan('npx agent-orchestrator-kit hooks-setup')} or ${pc.cyan('init --hooks')}`);
     lines.push(`  7. Start exploring:`);
   } else {
-    lines.push(`  3. MCP: ${pc.cyan('npx agentik-factory mcp-setup')} (GitHub/GitLab from origin + browser)`);
-    lines.push(`  4. Optional Figma: ${pc.cyan('npx agentik-factory figma-setup')} then paste token into ${pc.cyan('.agents/figma.local.env')} (never in chat)`);
-    lines.push(`  5. Optional pre-commit gate: ${pc.cyan('npx agentik-factory hooks-setup')} or ${pc.cyan('init --hooks')}`);
+    lines.push(`  3. MCP: ${pc.cyan('npx agent-orchestrator-kit mcp-setup')} (GitHub/GitLab from origin + browser)`);
+    lines.push(`  4. Optional Figma: ${pc.cyan('npx agent-orchestrator-kit figma-setup')} then paste token into ${pc.cyan('.agents/figma.local.env')} (never in chat)`);
+    lines.push(`  5. Optional pre-commit gate: ${pc.cyan('npx agent-orchestrator-kit hooks-setup')} or ${pc.cyan('init --hooks')}`);
     lines.push(`  6. Start your first change:`);
   }
 
@@ -4374,7 +4374,7 @@ function buildAmpSubagentSkillContent(file, parsed) {
     `description: ${description}`,
     '---',
     '',
-    `<!-- AUTO-GENERATED from .agents/subagents/${file} — edit the source file, then run: npx agentik-factory sync -->`,
+    `<!-- AUTO-GENERATED from .agents/subagents/${file} — edit the source file, then run: npx agent-orchestrator-kit sync -->`,
     '',
     AMP_SPAWN_PREAMBLE,
     '',
@@ -4790,7 +4790,7 @@ program
     }
 
     log.title('Done');
-    log.ok(`agentik-factory v${KIT_VERSION} installed`);
+    log.ok(`agent-orchestrator-kit v${KIT_VERSION} installed`);
     printNextSteps(profile, projectDir, ci, specVerify);
   });
 
@@ -4868,9 +4868,9 @@ program
     } else {
       log.info('Run ./scripts/sync-local-agent-skills.sh to sync to local IDE');
     }
-    log.info('Optional MCP: npx agentik-factory mcp-setup');
-    log.info('Optional Figma: npx agentik-factory figma-setup');
-    log.info('Optional pre-commit gate: npx agentik-factory hooks-setup');
+    log.info('Optional MCP: npx agent-orchestrator-kit mcp-setup');
+    log.info('Optional Figma: npx agent-orchestrator-kit figma-setup');
+    log.info('Optional pre-commit gate: npx agent-orchestrator-kit hooks-setup');
   });
 
 program
@@ -5969,7 +5969,7 @@ program
     }
 
     log.info('Restart Codex / Cursor / Amp for MCP after saving the token');
-    log.info('Check: npx agentik-factory figma-status');
+    log.info('Check: npx agent-orchestrator-kit figma-status');
   });
 
 program
@@ -5982,7 +5982,7 @@ program
     const envPath = join(projectDir, FIGMA_ENV_REL);
     if (!existsSync(envPath)) {
       log.err(`Figma token: not configured (missing ${FIGMA_ENV_REL})`);
-      log.info('Run: npx agentik-factory figma-setup');
+      log.info('Run: npx agent-orchestrator-kit figma-setup');
       process.exitCode = 1;
       return;
     }
@@ -5998,7 +5998,7 @@ program
     if (existsSync(join(projectDir, FIGMA_LAUNCHER_REL))) {
       log.ok(`MCP launcher: ${FIGMA_LAUNCHER_REL}`);
     } else {
-      log.warn(`MCP launcher missing — run npx agentik-factory update`);
+      log.warn(`MCP launcher missing — run npx agent-orchestrator-kit update`);
     }
   });
 
@@ -6017,7 +6017,7 @@ program
     const token = readFigmaToken(projectDir);
     if (!token) {
       log.err('Figma token: not configured');
-      log.info('Run: npx agentik-factory figma-setup');
+      log.info('Run: npx agent-orchestrator-kit figma-setup');
       process.exitCode = 1;
       return;
     }
@@ -6381,7 +6381,7 @@ program
     const projectDir = process.cwd();
     const resolved = resolveHandoffChange(projectDir, changeName);
     if (!resolved) {
-      log.err('No active change found. Pass a name: npx agentik-factory handoff <name>');
+      log.err('No active change found. Pass a name: npx agent-orchestrator-kit handoff <name>');
       process.exitCode = 1;
       return;
     }
@@ -6628,7 +6628,7 @@ program
     const projectDir = process.cwd();
     const resolved = resolveHandoffChange(projectDir, changeName);
     if (!resolved) {
-      log.err('No active change found. Pass a name: npx agentik-factory checkpoint <name>');
+      log.err('No active change found. Pass a name: npx agent-orchestrator-kit checkpoint <name>');
       process.exitCode = 1;
       return;
     }
@@ -6729,7 +6729,7 @@ program
     if (!name) {
       const resolved = resolveHandoffChange(projectDir, changeName);
       if (!resolved) {
-        log.err('No active change found. Pass a name: npx agentik-factory metrics <name>');
+        log.err('No active change found. Pass a name: npx agent-orchestrator-kit metrics <name>');
         process.exitCode = 1;
         return;
       }

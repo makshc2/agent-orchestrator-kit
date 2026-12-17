@@ -1,6 +1,6 @@
 {
-  "name": "agentik-factory",
-  "version": "0.27.2",
+  "name": "agent-orchestrator-kit",
+  "version": "0.27.3",
   "description": "Describe a coding task in chat, preview agents and costs, then approve a local OpenSpec workflow for Codex, Claude Code, Cursor or Amp Code.",
   "keywords": [
     "ai-agent",
@@ -32,7 +32,6 @@
   },
   "type": "module",
   "bin": {
-    "agentik-factory": "bin/agent-orchestrator.js",
     "agent-orchestrator-kit": "bin/agent-orchestrator.js",
     "agent-orchestrator": "bin/agent-orchestrator.js"
   },

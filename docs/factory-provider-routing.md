@@ -13,15 +13,15 @@ After Standard or Strict intake, save a trusted JSON file such as `providers.jso
 Before running, check the working directory, project configuration, PATH, credentials and access to each chosen model. Factory sends the ticket, role instructions, OpenSpec path, previous feedback and remaining limits to the selected executors. Keep secrets out of the ticket and map. A provider can read project files and may retain data under its own policies.
 
 ```sh
-npx agentik-factory factory run NAME --providers providers.json --limits limits.json
-npx agentik-factory factory status NAME --live
+npx agent-orchestrator-kit factory run NAME --providers providers.json --limits limits.json
+npx agent-orchestrator-kit factory status NAME --live
 ```
 
 Use the same files when continuing. The first run writes a plan and stops for independent specification review. Follow the operator line after review. Each role starts in a fresh process in the same checkout. The approved OpenSpec files carry context across providers. Factory checks the plan before code work and blocks approval if the Reviewer returns the Implementer's session ID. Separate IDs alone cannot establish independence.
 
 ## Provider preferences
 
-Run `npx agentik-factory factory providers --json` for the user order and CLI status without a model call. The following settings apply across projects to new prompts.
+Run `npx agent-orchestrator-kit factory providers --json` for the user order and CLI status without a model call. The following settings apply across projects to new prompts.
 
 | Command after `factory providers` | Selection |
 | --- | --- |
@@ -29,7 +29,7 @@ Run `npx agentik-factory factory providers --json` for the user order and CLI st
 | `codex,claude` | Prefer Codex, allow Claude, skip Cursor entirely |
 | `--reset` | Restore session detection and the built-in order |
 
-The list lives in `$XDG_CONFIG_HOME/agentik-factory/factory-providers.json` or `~/.config/agentik-factory/factory-providers.json`. A role may explicitly select any permitted, authenticated CLI. Updating settings does not reroute existing tasks. The list does not configure the separate direct `factory run` command.
+The list lives in `$XDG_CONFIG_HOME/agent-orchestrator-kit/factory-providers.json` or `~/.config/agent-orchestrator-kit/factory-providers.json`. A role may explicitly select any permitted, authenticated CLI. Updating settings does not reroute existing tasks. The list does not configure the separate direct `factory run` command.
 
 ## Login checks
 

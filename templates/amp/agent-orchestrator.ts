@@ -1,4 +1,4 @@
-// Owned by agentik-factory (hooks enable --client amp).
+// Owned by agent-orchestrator-kit (hooks enable --client amp).
 // Thin project plugin: it only loads the packaged runtime and forwards Amp
 // lifecycle events to the adapter — no policy logic lives in this file.
 // Amp resolves plugins against the project, so the runtime is located through
@@ -19,7 +19,7 @@ const REQUEST_EVENTS = new Set(['agent.start', 'agent.end', 'tool.call']);
 function resolveRuntime(): string | null {
   if (process.env.AOK_HOOK_RUNTIME) return path.resolve(process.env.AOK_HOOK_RUNTIME);
   for (let dir = process.cwd(); ; ) {
-    for (const name of ['agentik-factory', 'agent-orchestrator-kit', 'agent-orchestrator']) {
+    for (const name of ['agent-orchestrator-kit', 'agent-orchestrator']) {
       const candidate = path.join(dir, 'node_modules', name);
       if (existsSync(candidate)) return candidate;
     }
