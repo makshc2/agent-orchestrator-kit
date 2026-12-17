@@ -425,8 +425,9 @@ test('a call counts as running only with proof and its record is never overwritt
 
 test('a zombie process is never proof of a running call', { skip: !proof && 'needs /proc' }, t => {
   const { cwd, put } = project(t);
-  // The background child exits at once and its parent becomes a sleep that never reaps it.
-  spawnSync('sh', ['-c', "sh -c 'true & echo $! > zombie.pid; exec sleep 3' >/dev/null 2>&1 &"], { cwd });
+  // The background child exits only after its parent has become a sleep that never reaps it:
+  // a child that exits earlier is reaped by the shell and leaves no zombie.
+  spawnSync('sh', ['-c', "sh -c '(until grep -q sleep /proc/$$/comm; do sleep 0.01; done) & echo $! > zombie.pid; exec sleep 5' >/dev/null 2>&1 &"], { cwd });
   const state = pid => {
     const stat = readFileSync('/proc/' + pid + '/stat', 'utf8');
     return stat.slice(stat.lastIndexOf(')') + 2)[0];
