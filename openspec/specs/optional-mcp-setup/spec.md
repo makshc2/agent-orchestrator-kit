@@ -6,7 +6,7 @@ Provide secure optional MCP setup, VCS-aware configuration, cross-IDE parity, an
 
 ### Requirement: Optional MCP ставляться патерном Figma-launcher-а
 
-Kit SHALL постачати stdio launcher-и `scripts/github-mcp-launcher.cjs`, `scripts/gitlab-mcp-launcher.cjs` і `scripts/browser-mcp-launcher.cjs` за наявним патерном Figma: gitignored env-файл (`.agents/github.local.env`, `.agents/gitlab.local.env`) + committed `.example` + launcher, що читає токен локально і передає його лише через process env. Setup- і status-команди MUST NOT друкувати значення токенів. Committed файли (examples, launcher-и) MUST NOT містити реальних токенів. Browser MCP SHALL працювати без токена і без env-файлу.
+Kit SHALL постачати stdio launcher-и `scripts/github-mcp-launcher.cjs`, `scripts/gitlab-mcp-launcher.cjs` і `scripts/browser-mcp-launcher.cjs` за наявним патерном Figma: gitignored env-файл (`.agents/github.local.env`, `.agents/gitlab.local.env`) + committed `.example` + launcher, що читає токен локально і передає його лише через process env. Setup- і status-команди MUST NOT друкувати значення токенів. Committed файли (examples, launcher-и) MUST NOT містити реальних токенів.
 
 #### Scenario: Launcher без токена падає з підказкою
 
@@ -21,6 +21,10 @@ Kit SHALL постачати stdio launcher-и `scripts/github-mcp-launcher.cjs`
 - **THEN** `.gitignore` містить `.agents/github.local.env` і `.agents/gitlab.local.env`
 - **AND** committed конфіги містять лише виклики launcher-ів без секретів
 
+#### Scenario: Решта норми
+
+- **WHEN** застосовується ця вимога
+- **THEN** Browser MCP SHALL працювати без токена і без env-файлу.
 ### Requirement: VCS MCP визначається з git remote origin
 
 `mcp-setup` SHALL визначати VCS-хост із `git remote get-url origin` (підтримуючи https- і ssh-форми URL): hostname `github.com` → встановлюється лише GitHub MCP; hostname `gitlab.com` або hostname, що містить `gitlab` → встановлюється лише GitLab MCP з base URL, взятим з remote hostname; відсутність remote або нерозпізнаний хост → жоден VCS MCP не встановлюється. Прапорець `--ci` MUST NOT впливати на детекцію. Явний override MUST бути доступний через `mcp-setup --vcs <github|gitlab>`.

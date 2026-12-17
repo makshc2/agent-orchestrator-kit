@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.27.2] - 2026-12-17
+
+### Changed
+
+- Pin the development OpenSpec CLI to 2.4.1. Requirement descriptions over 500 characters keep their headings and scenarios; the remaining normative text lives in a continuation scenario, and a `MODIFIED` block keeps every scenario name from the current spec. Factory commands and skills stay owned by the kit.
+
 ## [0.27.1] - 2026-12-16
 
 ### Added

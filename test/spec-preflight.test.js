@@ -77,17 +77,23 @@ test('CLI gate reports a projected MODIFIED length finding even when delta valid
     put(root, 'src/auth.js', 'export const auth = true;\n');
     const env = { ...process.env, OPENSPEC_TELEMETRY: '0', DO_NOT_TRACK: '1' };
     const direct = spawnSync(process.execPath, [OPENSPEC, 'validate', 'update', '--strict', '--type', 'change'], { cwd: root, encoding: 'utf-8', env, timeout: 15000 });
-    assert.equal(direct.status, 0, direct.stdout + direct.stderr);
     const gate = spawnSync(process.execPath, [join(ROOT, 'bin/agent-orchestrator.js'), 'gate-check', '--review', 'update', '--json'], { cwd: root, encoding: 'utf-8', env, timeout: 15000 });
-    assert.equal(gate.status, VERSION === '1.4.1' ? 0 : 1, gate.stdout + gate.stderr);
     const report = JSON.parse(gate.stdout);
-    if (VERSION === '1.4.1') {
-      assert.deepEqual(report, { pass: true, errors: [] });
-      const human = spawnSync(process.execPath, [join(ROOT, 'bin/agent-orchestrator.js'), 'gate-check', '--review', 'update'], { cwd: root, encoding: 'utf-8', env, timeout: 15000 });
-      assert.equal(human.status, 0, human.stdout + human.stderr);
-      assert.match(human.stdout + human.stderr, /after delta sync.*500 characters/);
+    if (direct.status === 0) {
+      assert.equal(gate.status, VERSION === '1.4.1' ? 0 : 1, gate.stdout + gate.stderr);
+      if (VERSION === '1.4.1') {
+        assert.deepEqual(report, { pass: true, errors: [] });
+        const human = spawnSync(process.execPath, [join(ROOT, 'bin/agent-orchestrator.js'), 'gate-check', '--review', 'update'], { cwd: root, encoding: 'utf-8', env, timeout: 15000 });
+        assert.equal(human.status, 0, human.stdout + human.stderr);
+        assert.match(human.stdout + human.stderr, /after delta sync.*500 characters/);
+      } else {
+        assert.ok(report.errors.some((message) => message.includes('after delta sync') && message.includes('500 characters')), gate.stdout);
+      }
     } else {
-      assert.ok(report.errors.some((message) => message.includes('after delta sync') && message.includes('500 characters')), gate.stdout);
+      assert.match(direct.stdout + direct.stderr, /500 characters/);
+      assert.equal(gate.status, 1, gate.stdout + gate.stderr);
+      assert.equal(report.pass, false);
+      assert.ok(report.errors.some((message) => message.includes('openspec validate --strict failed:')), gate.stdout);
     }
   });
 });

@@ -3768,6 +3768,11 @@ function artifactBudgetFindings(changeDir) {
   return findings;
 }
 
+function openspecFailureLine(output) {
+  const line = String(output || '').split(/\r?\n/).map((item) => item.trim()).find((item) => item && !/^npm notice\b/i.test(item));
+  return line || 'non-zero exit';
+}
+
 function runTier1Review(projectDir, name) {
   const errors = [];
   let changeValid = true;
@@ -3787,7 +3792,7 @@ function runTier1Review(projectDir, name) {
     });
   } catch (e) {
     changeValid = false;
-    const detail = `${e.stdout || ''}${e.stderr || ''}`.trim().split('\n')[0] || 'non-zero exit';
+    const detail = openspecFailureLine(`${e.stdout || ''}${e.stderr || ''}`);
     errors.push(`openspec validate --strict failed: ${detail}`);
   }
 
@@ -5173,7 +5178,7 @@ program
       });
       status = JSON.parse(out);
     } catch (e) {
-      const detail = `${(e.stderr || e.stdout || e.message || '')}`.trim().split('\n')[0];
+      const detail = openspecFailureLine(`${e.stderr || ''}${e.stdout || ''}${e.message || ''}`);
       return fail(`could not resolve change "${name}" via openspec status: ${detail}`);
     }
 

@@ -6,7 +6,7 @@ skill-inventory — requirements merged from change add-factory-memory-and-skill
 
 ### Requirement: Машинний інвентар skills живе в orchestrator.yaml
 
-Шаблон `templates/orchestrator.yaml` і всі профілі (`generic`, `vue3`, `node`, `mvp`) SHALL містити секцію `skills:` з ключами: `kit:` — список скілів, які постачає kit; `stack:` — стекові скіли профілю; `external:` — назва npm-пакета-джерела stack-скілів. Профілі, що сьогодні перелічують стекові скіли free-text-ом у `roles.*.notes` (vue3, node), MUST замінити ці notes машинним списком у `skills.stack`. CLI SHALL читати інвентар regex-парсером без YAML-залежності (стиль `parseMcpInventory`); за відсутності секції `skills:` CLI SHALL використовувати fallback: `kit` — перелік директорій `templates/.agents/skills/` установленого kit-пакета без `subagent-*` wrapper-ів, `stack` і `external` — порожні.
+Шаблон `templates/orchestrator.yaml` і всі профілі (`generic`, `vue3`, `node`, `mvp`) SHALL містити секцію `skills:` з ключами: `kit:` — список скілів, які постачає kit; `stack:` — стекові скіли профілю; `external:` — назва npm-пакета-джерела stack-скілів. Профілі, що сьогодні перелічують стекові скіли free-text-ом у `roles.*.notes` (vue3, node), MUST замінити ці notes машинним списком у `skills.stack`. CLI SHALL читати інвентар regex-парсером без YAML-залежності (стиль `parseMcpInventory`);
 
 #### Scenario: Init постачає секцію skills
 
@@ -21,6 +21,10 @@ skill-inventory — requirements merged from change add-factory-memory-and-skill
 - **THEN** Skill health показує kit-скіли з fallback-переліку
 - **AND** команда завершується з exit 0 без вимоги редагувати конфігурацію
 
+#### Scenario: Решта норми
+
+- **WHEN** застосовується ця вимога
+- **THEN** за відсутності секції `skills:` CLI SHALL використовувати fallback: `kit` — перелік директорій `templates/.agents/skills/` установленого kit-пакета без `subagent-*` wrapper-ів, `stack` і `external` — порожні.
 ### Requirement: Перелік kit-скілів не хардкодиться в CLI
 
 `bin/agent-orchestrator.js` MUST NOT містити хардкодний масив імен kit-скілів (`KIT_SKILL_DIRS`). Managed-перелік для `init`/`update` SHALL визначатися з фактичного вмісту `templates/.agents/skills/` kit-пакета; очікування для health-перевірок SHALL читатися з `skills:` конфігурації проєкту. `skills.kit` у `templates/orchestrator.yaml` MUST збігатися з переліком директорій `templates/.agents/skills/`.
@@ -38,7 +42,7 @@ skill-inventory — requirements merged from change add-factory-memory-and-skill
 
 ### Requirement: Skill health видимий у status
 
-`npx agent-orchestrator-kit status` SHALL друкувати секцію Skill health: для кожного скіла з `skills.kit` і `skills.stack` — стан `ok` / `missing` / `stale`, де `missing` — відсутній `.agents/skills/<name>/SKILL.md`; `stale` — джерело існує, але `SKILL.md` у `.cursor/skills/<name>/` або `.claude/skills/<name>/` відсутній чи байтово відрізняється від джерела; `ok` — джерело і обидві IDE-копії збігаються. Для кожного `.agents/subagents/<n>.md` секція SHALL перевіряти свіжість Amp wrapper-а `.agents/skills/subagent-<n>/SKILL.md` байтовим порівнянням зі згенерованим вмістом. Перевірки MUST бути статичними (без мережевих запитів) і MUST NOT порівнювати за mtime. Секція MUST бути warn-only: exit code команди MUST NOT ставати ненульовим через стан скілів — паритет з MCP health. Для `missing` stack-скіла вивід SHALL підказувати установку пакета з `skills.external`; автоустановка external-пакетів MUST NOT виконуватись.
+`npx agent-orchestrator-kit status` SHALL друкувати секцію Skill health: для кожного скіла з `skills.kit` і `skills.stack` — стан `ok` / `missing` / `stale`, де `missing` — відсутній `.agents/skills/<name>/SKILL.md`; `stale` — джерело існує, але `SKILL.md` у `.cursor/skills/<name>/` або `.claude/skills/<name>/` відсутній чи байтово відрізняється від джерела; `ok` — джерело і обидві IDE-копії збігаються.
 
 #### Scenario: Розсинхронізована IDE-копія показується як stale
 
@@ -69,3 +73,8 @@ skill-inventory — requirements merged from change add-factory-memory-and-skill
 - **WHEN** виконується `status` локально або в CI
 - **THEN** команда завершується з exit 0
 - **AND** новий блокуючий гейт для скілів не вводиться
+
+#### Scenario: Решта норми
+
+- **WHEN** застосовується ця вимога
+- **THEN** Для кожного `.agents/subagents/<n>.md` секція SHALL перевіряти свіжість Amp wrapper-а `.agents/skills/subagent-<n>/SKILL.md` байтовим порівнянням зі згенерованим вмістом. Перевірки MUST бути статичними (без мережевих запитів) і MUST NOT порівнювати за mtime. Секція MUST бути warn-only: exit code команди MUST NOT ставати ненульовим через стан скілів — паритет з MCP health. Для `missing` stack-скіла вивід SHALL підказувати установку пакета з `skills.external`; автоустановка external-пакетів MUST NOT виконуватись.

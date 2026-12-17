@@ -572,7 +572,7 @@ const NEIGHBOR_DELTA = `## MODIFIED Requirements
 
 The system SHALL reject the new value.
 
-#### Scenario: New value is rejected
+#### Scenario: Sample value is accepted
 
 - **WHEN** the new value is submitted
 - **THEN** the system rejects it

@@ -92,7 +92,7 @@ Evidence SHALL distinguish full, narrowed, skipped-no-command, not-run, failed a
 
 ### Requirement: Completion checks are explicit and bounded
 
-Completion enforcement SHALL apply only to an explicit genuine apply-completion intent bound to change/session/agent/task identity, where the task id is read from the exact session/agent binding. It SHALL check fresh verification evidence and a current semantic handoff receipt, never mark tasks, and request corrective follow-ups bounded by the retry limits of the completion retry requirement (one per work epoch, two per intent). It MUST bypass discussion, partial progress, pauses, cancellation, errors and manual stop; observe mode only reports findings.
+Completion enforcement SHALL apply only to an explicit genuine apply-completion intent bound to change/session/agent/task identity, where the task id is read from the exact session/agent binding. It SHALL check fresh verification evidence and a current semantic handoff receipt, never mark tasks, and request corrective follow-ups bounded by the retry limits of the completion retry requirement (one per work epoch, two per intent). It MUST bypass discussion, partial progress, pauses, cancellation,
 
 #### Scenario: Stale evidence at completion
 - **WHEN** enforce mode receives explicit completion intent with stale evidence or handoff
@@ -112,6 +112,10 @@ Completion enforcement SHALL apply only to an explicit genuine apply-completion 
 - **WHEN** the adapter cannot distinguish completion from cancellation or cannot return a bounded follow-up
 - **THEN** it reports manual verification required and never claims enforced completion
 
+#### Scenario: Continued requirement text
+
+- **WHEN** this requirement applies
+- **THEN** errors and manual stop; observe mode only reports findings.
 ### Requirement: Pre-edit scope checks use explicit approved context
 
 The scope handler SHALL validate intercepted edit paths against explicit change, task, role and allowed roots plus the content revision covered by approval. It MUST cover conductor and subagents, respect review-disabled profiles, and never select a change by mtime or use `gate-check --staged` as its pre-edit primitive. Unknown context or unsupported writes SHALL be reported as incomplete coverage.

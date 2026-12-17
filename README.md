@@ -21,10 +21,10 @@ The existing `/opsx:*` commands and manual ticket workflow remain available. Que
 
 ## Quickstart
 
-Run these commands in a **trusted Git project**. The example uses Node.js 22, npm and OpenSpec 1.4.1. The kit itself supports Node.js 18 or newer. OpenSpec 1.4.1 requires Node.js 20.19 or newer.
+Run these commands in a **trusted Git project**. The example uses Node.js 22, npm and OpenSpec 2.4.1. The kit itself supports Node.js 18 or newer. OpenSpec 2.4.1 requires Node.js 22.20 or newer.
 
 ```sh
-npm install --save-dev agent-orchestrator-kit@latest @fission-ai/openspec@1.4.1
+npm install --save-dev agent-orchestrator-kit@latest @fission-ai/openspec@2.4.1
 npx openspec init --tools none
 npx agent-orchestrator-kit init --profile generic --ci none
 npx agent-orchestrator-kit sync

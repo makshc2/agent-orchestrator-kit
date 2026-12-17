@@ -6,7 +6,7 @@ artifact-mutation-evals — requirements merged from change artifact-mutation-ev
 
 ### Requirement: Ізольований детермінований запуск eval через Tier 1 CLI
 
-Eval SHALL виконуватись через `node:test` у `test/artifact-mutation-evals.test.js` і автоматично входити до `npm test`. Він MUST запускати production CLI `gate-check --review <name> --json` у тимчасовому fixture-проєкті з `pipeline.task_contract: strict` та `artifact_budget: off`, використовуючи справжній локально встановлений OpenSpec validator. Запуск MUST бути без мережі, telemetry, LLM, встановлення пакетів та залежності від глобального OpenSpec. Для викликів `npx openspec validate <name> --strict --type change` та `npx --no-install openspec validate --specs --strict --json` із gate eval MUST надавати вузький launcher, який приймає лише ці два виклики, запускає локальний OpenSpec через `process.execPath`, передає йому stdout, stderr і status, а будь-який інший виклик відхиляє без запуску OpenSpec; telemetry MUST бути вимкнена (`OPENSPEC_TELEMETRY=0`, `DO_NOT_TRACK=1`), а CLI-процеси MUST мати timeout і обмеження буфера. Eval MUST NOT вимагати нового експорту `runTier1Review`, зміни JSON/verdict schema або production-лінтів.
+Eval SHALL виконуватись через `node:test` у `test/artifact-mutation-evals.test.js` і автоматично входити до `npm test`. Він MUST запускати production CLI `gate-check --review <name> --json` у тимчасовому fixture-проєкті з `pipeline.task_contract: strict` та `artifact_budget: off`, використовуючи справжній локально встановлений OpenSpec validator. Запуск MUST бути без мережі, telemetry, LLM, встановлення пакетів та залежності від глобального OpenSpec.
 
 #### Scenario: Targeted і загальний запуск охоплюють один корпус
 
@@ -27,11 +27,13 @@ Eval SHALL виконуватись через `node:test` у `test/artifact-mut
 - **THEN** launcher передає виклик тому самому локальному OpenSpec без мережі, telemetry або встановлення пакетів
 - **AND** інші комбінації аргументів відхиляються без запуску OpenSpec
 
+#### Scenario: Решта норми
+
+- **WHEN** застосовується ця вимога
+- **THEN** Для викликів `npx openspec validate <name> --strict --type change` та `npx --no-install openspec validate --specs --strict --json` із gate eval MUST надавати вузький launcher, який приймає лише ці два виклики, запускає локальний OpenSpec через `process.execPath`, передає йому stdout, stderr і status, а будь-який інший виклик відхиляє без запуску OpenSpec; telemetry MUST бути вимкнена (`OPENSPEC_TELEMETRY=0`, `DO_NOT_TRACK=1`), а CLI-процеси MUST мати timeout і обмеження буфера. Eval MUST NOT вимагати нового експорту `runTier1Review`, зміни JSON/verdict schema або production-лінтів.
 ### Requirement: Заморожені baseline-фікстури і незалежні мутації
 
 Корпус SHALL містити синтетичний проєкт і адаптований snapshot реальної зміни `2026-10-02-tier1-delta-heading-check` у `test/fixtures/mutations/`. README MUST фіксувати source commit, вихідні файли, адаптації та режим eval. Кожна fixture MUST містити власні main specs і всі файли для чистого task contract; runtime MUST NOT читати живий архів, main specs робочого репозиторію чи git history. До мутацій кожен baseline MUST пройти validate і gate з exit 0, `pass: true`, `errors: []`.
-
-Кожен кейс MUST отримувати свіжу копію baseline, вносити один визначений логічний дефект і перевіряти, що зміна справді відбулася у цільовому місці. Процеси MUST мати timeout; temporary project та user/config/cache state MUST очищатися також після помилки. Eval MUST NOT змінювати робочі артефакти, джерельні фікстури, metrics або handoff.
 
 #### Scenario: Нечистий baseline зупиняє оцінювання
 
@@ -53,11 +55,13 @@ Eval SHALL виконуватись через `node:test` у `test/artifact-mut
 - **WHEN** mutator намагається застосувати дефект
 - **THEN** кейс падає як invalid setup, а не звітує missed або caught
 
+#### Scenario: Решта норми
+
+- **WHEN** застосовується ця вимога
+- **THEN** Кожен кейс MUST отримувати свіжу копію baseline, вносити один визначений логічний дефект і перевіряти, що зміна справді відбулася у цільовому місці. Процеси MUST мати timeout; temporary project та user/config/cache state MUST очищатися також після помилки. Eval MUST NOT змінювати робочі артефакти, джерельні фікстури, metrics або handoff.
 ### Requirement: Явний корпус структурних дефектів і відомих прогалин
 
-Кожен кейс SHALL мати стабільний ID, fixture, клас дефекту, expectation `must-catch` або `known-gap`, reason та цільові diagnostic matchers. Початковий корпус MUST охоплювати на синтетичній fixture: відсутній Done-when, неконкретне `as needed` у Do, відсутній Files-шлях без `new file:`, відсутні секції Non-goals і Acceptance criteria, порожню delta, відсутній у main MODIFIED-заголовок, вимогу без scenario та ADDED-заголовок, уже наявний у main. Реальна fixture MUST повторювати щонайменше missing Done-when, vague Do та зіпсований MODIFIED-заголовок.
-
-Передумова S10: перший таск synthetic-фікстури приписує додати новий стан, а його Done-when перевіряє наявність цього стану; мутація S10 замінює Done-when на перевірку лише відсутності старого стану. Корпус MUST також містити дві `known-gap` мутації: семантично недостатній, але структурно заповнений Done-when і другу валідну активну зміну з несумісним MODIFIED-тілом того самого capability/requirement. Вони SHALL вимірювати наявну прогалину без вимоги додавати detector або забороняти його майбутнє додавання. Чинна заборона нового детермінованого lint якості Done-when з capability `task-contract` MUST зберігатись.
+Кожен кейс SHALL мати стабільний ID, fixture, клас дефекту, expectation `must-catch` або `known-gap`, reason та цільові diagnostic matchers. Початковий корпус MUST охоплювати на синтетичній fixture: відсутній Done-when, неконкретне `as needed` у Do, відсутній Files-шлях без `new file:`, відсутні секції Non-goals і Acceptance criteria, порожню delta, відсутній у main MODIFIED-заголовок, вимогу без scenario та ADDED-заголовок, уже наявний у main.
 
 #### Scenario: Структурне видалення Done-when має бути виявлене
 
@@ -73,11 +77,16 @@ Eval SHALL виконуватись через `node:test` у `test/artifact-mut
 - **THEN** успішний gate відображається як `missed` із reason про міжзмінну колізію без падіння eval
 - **AND** цей change не вводить нову заборону кількох MODIFIED одного заголовка у production-гейті
 
+#### Scenario: Решта норми
+
+- **WHEN** застосовується ця вимога
+- **THEN** Реальна fixture MUST повторювати щонайменше missing Done-when, vague Do та зіпсований MODIFIED-заголовок.
+- **AND** Передумова S10: перший таск synthetic-фікстури приписує додати новий стан, а його Done-when перевіряє наявність цього стану; мутація S10 замінює Done-when на перевірку лише відсутності старого стану. Корпус MUST також містити дві `known-gap` мутації: семантично недостатній, але структурно заповнений Done-when і другу валідну активну зміну з несумісним MODIFIED-тілом того самого capability/requirement. Вони SHALL вимірювати наявну прогалину без вимоги додавати detector або забороняти його майбутнє додавання. Чинна заборона нового детермінованого lint якості Done-when з capability `task-contract` MUST зберігатись.
 ### Requirement: Причинна класифікація caught і missed
 
 Eval MUST зараховувати `caught` лише коли процес нормально завершується exit 1, JSON містить `pass: false`, а errors містять цільові diagnostics і не містять непов'язаних помилок. Якщо кейс очікує помилки OpenSpec validate, eval MUST додатково підтвердити конкретний issue через JSON-вивід того самого локального валідатора; загальний `openspec validate --strict failed` не є достатнім доказом. Для інших кейсів validate MUST проходити.
 
-`missed` SHALL означати exit 0, `pass: true`, порожні errors. Crash, timeout, signal, невалідний JSON/schema, несумісні exit/pass або сторонні errors MUST класифікуватися `invalid` і провалювати тест. `must-catch` + missed MUST провалювати тест. `known-gap` + missed SHALL проходити з видимим записом у звіті; `known-gap` + цільовий caught SHALL проходити як `newly caught`. Для `known-gap` matcher MUST ідентифікувати причину прогалини: для семантики Done-when — діагностику якості Done-when конкретного таска, для міжзмінної колізії — діагностику, що називає capability, заголовок вимоги та обидві зміни; матчер «будь-яка помилка» MUST NOT використовуватись. Expectation MUST NOT автоматично змінюватись, щоб приховати regression.
+`missed` SHALL означати exit 0, `pass: true`, порожні errors.
 
 #### Scenario: Втрата відомого детектора падає
 
@@ -110,9 +119,13 @@ Eval MUST зараховувати `caught` лише коли процес но�
 - **WHEN** gate повертає цільову діагностику цього дефекту, що відповідає matcher, без сторонніх помилок
 - **THEN** тест проходить і звіт показує caught із позначкою newly caught
 
+#### Scenario: Решта норми
+
+- **WHEN** застосовується ця вимога
+- **THEN** Crash, timeout, signal, невалідний JSON/schema, несумісні exit/pass або сторонні errors MUST класифікуватися `invalid` і провалювати тест. `must-catch` + missed MUST провалювати тест. `known-gap` + missed SHALL проходити з видимим записом у звіті; `known-gap` + цільовий caught SHALL проходити як `newly caught`. Для `known-gap` matcher MUST ідентифікувати причину прогалини: для семантики Done-when — діагностику якості Done-when конкретного таска, для міжзмінної колізії — діагностику, що називає capability, заголовок вимоги та обидві зміни; матчер «будь-яка помилка» MUST NOT використовуватись. Expectation MUST NOT автоматично змінюватись, щоб приховати regression.
 ### Requirement: Відтворюваний звіт про корпус
 
-Eval SHALL виводити таблицю через diagnostics `node:test` у стабільному порядку ID з колонками ID, profile, fixture, клас дефекту, expectation, фактичний result (caught/missed/invalid) і reason. Підсумок SHALL показувати caught/total mutations, відомі пропуски і newly caught; baseline MUST бути виключений зі знаменника. Звіт MUST явно називати strict-профіль і межі корпусу, не інтерпретуючи частку як загальну якість Tier 1. При invalid або baseline failure він MUST позначати вимірювання incomplete і MUST NOT виводити caught/total. Timestamp, випадкові absolute paths і persisted verdict не потрібні.
+Eval SHALL виводити таблицю через diagnostics `node:test` у стабільному порядку ID з колонками ID, profile, fixture, клас дефекту, expectation, фактичний result (caught/missed/invalid) і reason. Підсумок SHALL показувати caught/total mutations, відомі пропуски і newly caught; baseline MUST бути виключений зі знаменника. Звіт MUST явно називати strict-профіль і межі корпусу, не інтерпретуючи частку як загальну якість Tier 1.
 
 #### Scenario: Відомі прогалини не губляться серед зелених тестів
 
@@ -125,3 +138,8 @@ Eval SHALL виводити таблицю через diagnostics `node:test` у
 - **WHEN** baseline failure або invalid кейс робить запуск неповним
 - **THEN** звіт містить incomplete та причину помилки
 - **AND** не подає часткове caught/total як валідну оцінку корпусу
+
+#### Scenario: Решта норми
+
+- **WHEN** застосовується ця вимога
+- **THEN** При invalid або baseline failure він MUST позначати вимірювання incomplete і MUST NOT виводити caught/total. Timestamp, випадкові absolute paths і persisted verdict не потрібні.

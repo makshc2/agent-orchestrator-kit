@@ -1,6 +1,6 @@
 {
   "name": "agent-orchestrator-kit",
-  "version": "0.27.1",
+  "version": "0.27.2",
   "description": "Describe a coding task in chat, preview agents and costs, then approve a local OpenSpec workflow for Codex, Claude Code, Cursor or Amp Code.",
   "keywords": [
     "ai-agent",
@@ -90,6 +90,6 @@
     "release:tag": "git tag v$(node -p \"require('./package.json').version\")"
   },
   "devDependencies": {
-    "@fission-ai/openspec": "1.4.1"
+    "@fission-ai/openspec": "2.4.1"
   }
 }

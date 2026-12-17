@@ -4,7 +4,7 @@
 
 The system SHALL accept the sample value and record it.
 
-#### Scenario: Sample value is accepted and recorded
+#### Scenario: Sample value is accepted
 
 - **WHEN** the sample value is submitted
 - **THEN** the system accepts it and records it

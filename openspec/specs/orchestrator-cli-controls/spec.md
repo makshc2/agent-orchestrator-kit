@@ -34,9 +34,7 @@ CLI SHALL надавати команду `agent-orchestrator status`, яка в
 
 CLI SHALL надавати команду `agent-orchestrator gate-check [change-name]`, яка перевіряє review-gate детерміновано (exit code), придатну для виклику з CI або pre-commit hook.
 
-Значення `pipeline.require_spec_review`, `pipeline.require_design_brief`, `pipeline.max_active_changes`, `pipeline.task_contract` і `pipeline.src_glob` CLI MUST читати з `.agents/orchestrator.yaml` лише як прямі дочірні ключі top-level блоку `pipeline:`: рядки-коментарі (`# …`) на будь-якому відступі, включно з колонкою 0, MUST NOT впливати на результат і MUST NOT закривати блок `pipeline:`; той самий ключ під іншою секцією (наприклад `roles.verifier:`) MUST NOT впливати на результат, а хвіст `# …` після значення MUST відкидатися. Reader MUST лишатися рядковим (без YAML-залежності). Якщо у файлі немає блоку `pipeline:`, CLI MUST застосувати попередній regex-reader (перше входження ключа будь-де у файлі), щоб ручно відредаговані конфіги без секції зберегли поведінку.
-
-`--src-glob` і `pipeline.src_glob` SHALL бути списком git pathspec, розділених комами та/або пробілами (наприклад `"bin/,scripts/,templates/"` або `"src/ lib/"`); кожен елемент MUST передаватися git-у окремим pathspec, а значення в лапках MUST читатися цілком, включно з пробілами. Порожній список MUST означати дефолт `src/`.
+Значення `pipeline.require_spec_review`, `pipeline.require_design_brief`, `pipeline.max_active_changes`, `pipeline.task_contract` і `pipeline.src_glob` CLI MUST читати з `.agents/orchestrator.yaml` лише як прямі дочірні ключі top-level блоку `pipeline:`: рядки-коментарі (`# …`) на будь-якому відступі, включно з колонкою 0,
 
 #### Scenario: Gate-check блокує без review approve
 
@@ -124,6 +122,11 @@ CLI SHALL надавати команду `agent-orchestrator gate-check [change
 - **WHEN** виконується `gate-check --base HEAD~1`
 - **THEN** команда завершується з exit code 0 і повідомленням `no changes under bin/,templates/ — nothing to gate`
 
+#### Scenario: Решта норми
+
+- **WHEN** застосовується ця вимога
+- **THEN** MUST NOT впливати на результат і MUST NOT закривати блок `pipeline:`; той самий ключ під іншою секцією (наприклад `roles.verifier:`) MUST NOT впливати на результат, а хвіст `# …` після значення MUST відкидатися. Reader MUST лишатися рядковим (без YAML-залежності). Якщо у файлі немає блоку `pipeline:`, CLI MUST застосувати попередній regex-reader (перше входження ключа будь-де у файлі), щоб ручно відредаговані конфіги без секції зберегли поведінку.
+- **AND** `--src-glob` і `pipeline.src_glob` SHALL бути списком git pathspec, розділених комами та/або пробілами (наприклад `"bin/,scripts/,templates/"` або `"src/ lib/"`); кожен елемент MUST передаватися git-у окремим pathspec, а значення в лапках MUST читатися цілком, включно з пробілами. Порожній список MUST означати дефолт `src/`.
 ### Requirement: sync видаляє застарілі skills та rules
 
 `agent-orchestrator sync` SHALL видаляти з `.cursor/skills/`, `.cursor/rules/`, `.claude/skills/` файли й директорії, яких більше немає у відповідних джерелах `.agents/skills/`, `.agents/rules/` — щоб поведінка була ідентична `sync-local-agent-skills.sh` (`rsync --delete`).
@@ -149,7 +152,7 @@ CLI SHALL надавати команду `agent-orchestrator gate-check [change
 
 ### Requirement: CLI читає pipeline.archive_after_merge
 
-CLI SHALL читати `pipeline.archive_after_merge` з `.agents/orchestrator.yaml` тим самим рядковим reader-ом, що й решту ключів `pipeline.*`: лише як прямий дочірній ключ top-level блоку `pipeline:`, рядки-коментарі й той самий ключ під іншою секцією MUST NOT впливати на результат, хвіст `# …` після значення відкидається, а файл без блоку `pipeline:` читається попереднім regex-fallback-ом (перше входження ключа). Значення — `true` або `false`; відсутній ключ, невалідне значення і відсутній файл MUST давати `true` (значення шаблонів), а `false` — лише явний `archive_after_merge: false`. Прапорець є політикою, а не гейтом: `status` SHALL друкувати рядок `archive_after_merge: <true|false>` одразу під заголовком, коли `.agents/orchestrator.yaml` існує (окремого рядка на change немає; без файлу рядка немає), `archive <name> --if-ready` і CI-job MUST його поважати, а ручний `archive` без `--if-ready` MUST його ігнорувати.
+CLI SHALL читати `pipeline.archive_after_merge` з `.agents/orchestrator.yaml` тим самим рядковим reader-ом, що й решту ключів `pipeline.*`: лише як прямий дочірній ключ top-level блоку `pipeline:`, рядки-коментарі й той самий ключ під іншою секцією MUST NOT впливати на результат, хвіст `# …` після значення відкидається, а файл без блоку `pipeline:` читається попереднім regex-fallback-ом (перше входження ключа). Значення — `true` або `false`; відсутній ключ,
 
 #### Scenario: Дефолт true
 
@@ -180,3 +183,8 @@ CLI SHALL читати `pipeline.archive_after_merge` з `.agents/orchestrator.y
 - **WHEN** виконується `npx agent-orchestrator-kit status`
 - **THEN** stdout містить рядок `archive_after_merge: true` (для профілю `mvp` — `archive_after_merge: false`)
 - **AND** після видалення `.agents/orchestrator.yaml` команда завершується з exit code 0 і не друкує рядка `archive_after_merge`
+
+#### Scenario: Решта норми
+
+- **WHEN** застосовується ця вимога
+- **THEN** невалідне значення і відсутній файл MUST давати `true` (значення шаблонів), а `false` — лише явний `archive_after_merge: false`. Прапорець є політикою, а не гейтом: `status` SHALL друкувати рядок `archive_after_merge: <true|false>` одразу під заголовком, коли `.agents/orchestrator.yaml` існує (окремого рядка на change немає; без файлу рядка немає), `archive <name> --if-ready` і CI-job MUST його поважати, а ручний `archive` без `--if-ready` MUST його ігнорувати.

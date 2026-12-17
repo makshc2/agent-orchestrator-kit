@@ -70,11 +70,11 @@ Works with:
 
 ### Prerequisites
 
-- Node.js ≥ 18 for the kit. The tested OpenSpec 1.4.1 setup requires Node.js ≥ 20.19.
+- Node.js ≥ 18 for the kit. The tested OpenSpec 2.4.1 setup requires Node.js ≥ 22.20.
 - [OpenSpec](https://github.com/fission-ai/openspec) installed in the project:
 
 ```bash
-npm install -D @fission-ai/openspec@1.4.1 agent-orchestrator-kit@latest
+npm install -D @fission-ai/openspec@2.4.1 agent-orchestrator-kit@latest
 npx openspec init --tools none
 ```
 
@@ -828,7 +828,7 @@ rules:
 
 Double-quote every rule: an unquoted item that contains `: ` makes OpenSpec drop the whole list for that artifact, and an unquoted ` #` silently cuts the rule short (YAML reads the rest as a comment). A fresh `init --profile node` or `init --profile generic` installs `openspec/config.yaml.example` with these rules from `templates/openspec-config.yaml.example`; `init --force` overwrites an existing `openspec/config.yaml`.
 
-**OpenSpec version consistency:** pin a reviewed local version using `npm install --save-dev --save-exact @fission-ai/openspec@<version>`, commit the lockfile, and use `npm ci` in CI (or the equivalent frozen-lockfile install for your package manager). Avoid mixing a global CLI with a different local version. This kit's own development baseline stays pinned to 1.4.1; upgrading it and migrating existing main specs are separate work. The preview regression suite also supports checking another installed version via `AOK_TEST_OPENSPEC_MODULES=/path/to/node_modules node --test --test-concurrency=1 test/spec-preflight.test.js` without downloading packages during tests. Kit `update` distributes the new rules and skills, but does not upgrade OpenSpec or rewrite consumer specs/config.
+**OpenSpec version consistency:** pin a reviewed local version using `npm install --save-dev --save-exact @fission-ai/openspec@<version>`, commit the lockfile, and use `npm ci` in CI (or the equivalent frozen-lockfile install for your package manager). Avoid mixing a global CLI with a different local version. This kit's own development baseline is pinned to 2.4.1. Main-spec descriptions longer than 500 characters keep their headings and scenarios; the overflow stays in a continuation scenario so strict validation passes. Do not run `openspec update` over the kit's `/opsx` commands or skills. The preview regression suite also supports checking another installed version via `AOK_TEST_OPENSPEC_MODULES=/path/to/node_modules node --test --test-concurrency=1 test/spec-preflight.test.js` without downloading packages during tests. Kit `update` distributes the new rules and skills, but does not upgrade OpenSpec or rewrite consumer specs/config.
 
 ### Upgrading from older versions
 
