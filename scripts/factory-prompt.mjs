@@ -40,6 +40,10 @@ function pathsFor(cwd, name, t) {
 }
 
 function guidance(output, t) {
+  if (output.phase.startsWith('synthesis-')) return output.next;
+  if (output.analysis?.recovery && ['uncertain', 'planning-blocked'].includes(output.phase)) {
+    return output.operator?.operatorAction ?? output.next;
+  }
   if (output.usd?.spentUsd === null) {
     return t.unknown + ' ' + t.uncertain;
   }
@@ -327,6 +331,18 @@ export async function promptCommand(description, opts, options) {
     // The cycle is synchronous. Keep pipe failures local to the optional journal observer.
     options = { ...options, progress: line => writeSync(2, line + '\n') };
   }
+  if (opts.resumeSynthesis) {
+    if (!opts.continue || !opts.json || opts.adaptive || opts.reviewBaseline) {
+      throw Error('Use --resume-synthesis with --continue NAME --json');
+    }
+    const input = JSON.parse(readFileSync(0, 'utf8'));
+    if (!input || typeof input !== 'object' || Array.isArray(input)
+        || Object.keys(input).some(key => !['reconciliation', 'confirm'].includes(key))
+        || (input.confirm !== undefined && (typeof input.confirm !== 'string' || !/^[a-f0-9]{64}$/.test(input.confirm)))) {
+      throw Error('Invalid synthesis continuation');
+    }
+    options = { ...options, resumeSynthesis: input };
+  }
   if (opts.reviewBaseline) {
     if (!opts.continue || opts.adaptive) throw Error('Use --review-baseline with --continue NAME');
     options = { ...options, reviewBaseline: opts.reviewBaseline };
@@ -354,8 +370,8 @@ export async function promptCommand(description, opts, options) {
     if (result.name) console.log(result.name);
     console.log(result.message);
     if (result.diagnostic) {
-      const { provider, role, reason, exitCode } = result.diagnostic;
-      console.log([provider, role, reason, exitCode].filter(value => value != null).join(' · '));
+      const { provider, role, reason, exitCode, deniedTools } = result.diagnostic;
+      console.log([provider, role, reason, exitCode, deniedTools?.join(',')].filter(value => value != null).join(' · '));
     }
     if (result.usd) console.log(t.spent + ' ' + (result.usd.spentUsd === null ? t.unknown : '$' + result.usd.spentUsd)
       + ', ' + t.ceiling + ' $' + result.usd.ceilingUsd + '.');
@@ -368,5 +384,6 @@ export async function promptCommand(description, opts, options) {
       printLearning(result, console.log);
     }
   }
-  if (!['question', 'analysis-decision', 'preview', 'over-budget', 'quick', 'review', 'verify', 'human-pr'].includes(result.phase)) process.exitCode = 1;
+  if (!['question', 'analysis-decision', 'preview', 'over-budget', 'quick', 'review', 'verify', 'human-pr',
+    'synthesis-preview', 'synthesis-reconciliation'].includes(result.phase)) process.exitCode = 1;
 }

@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual as equal } from 'node:util';
+import { validAnalysisReason } from './factory-analysis-reply.mjs';
 
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const text = value => typeof value === 'string' && value.trim().length > 0;
@@ -142,7 +143,12 @@ function validateBatch(charge, share, run) {
   const totals = { tokens: 0, costMicros: 0 };
   let complete = true;
   for (const [index, item] of charge.items.entries()) {
-    requireValid(exact(item, ['slot', 'outcome', ...meters]) && item.slot === index + 1
+    const keys = ['slot', 'outcome', ...meters];
+    if (Object.hasOwn(item ?? {}, 'invalidReason')) {
+      requireValid(item.outcome === 'invalid' && validAnalysisReason(item.invalidReason));
+      keys.push('invalidReason');
+    }
+    requireValid(exact(item, keys) && item.slot === index + 1
       && ['ok', 'invalid', 'unknown', 'budget'].includes(item.outcome));
     if (item.outcome !== 'ok') complete = false;
     for (const key of meters) {
@@ -162,11 +168,22 @@ export function analysisReport(run) {
   if (!run?.analysis) return undefined;
   const [batch, synthesis] = run.taskBudget.charges;
   const slots = batch?.items ?? run.analysis.slots.map(slot => ({ slot, outcome: run.byRole.Architect.attempts ? 'pending' : 'skipped' }));
-  const publicSlots = slots.map(({ slot, outcome, tokens, costMicros }) => ({ slot, outcome,
-    ...(tokens !== undefined && { tokens }), ...(costMicros !== undefined && { costMicros }) }));
+  const publicSlots = slots.map(({ slot, outcome, tokens, costMicros, invalidReason }) => ({ slot, outcome,
+    ...(tokens !== undefined && { tokens }), ...(costMicros !== undefined && { costMicros }),
+    ...(invalidReason !== undefined && { invalidReason }) }));
   return { slots: publicSlots, synthesis: synthesis
     ? { outcome: synthesis.outcome, tokens: synthesis.tokens, costMicros: synthesis.costMicros }
-    : { outcome: run.byRole.Architect.attempts >= 2 ? 'pending' : 'skipped' } };
+    : { outcome: run.byRole.Architect.attempts >= 2 ? 'pending' : 'skipped' },
+    ...(run.synthesisCheckpoint && { recovery: {
+      state: run.phase === 'budget' ? 'budget-blocked'
+        : run.byRole.Architect.attempts === 2 && !run.pendingSynthesisUsage ? 'needs-reconciliation' : 'ready',
+      ...(run.pendingSynthesisUsage && { recordedUsage: run.pendingSynthesisUsage }),
+    } }),
+    ...(run.synthesisReconciled && { reconciledSynthesis: run.synthesisReconciled }) };
+}
+
+export function synthesisMeasurement(value) {
+  return exact(value, [...meters, 'timeMs']) && [...meters, 'timeMs'].every(key => count(value[key]));
 }
 
 export function effectiveLimits(originalLimits, snapshot) {
@@ -355,6 +372,8 @@ export function validateCharges(run, snapshot) {
   requireValid(!(legacyRaise && raised) && exact(data, legacyRaise ? [...keys, 'raisedTokens'] : raised ? [...keys, 'tokenRaises'] : keys)
     && data.snapshotHash === snapshot.hash && equal(data.executors, snapshot.inputs.config.profile.executors));
   const { originalLimits, charges } = data;
+  const checkpoint = run.synthesisCheckpoint;
+  const reconciled = run.synthesisReconciled;
   if (Object.hasOwn(run, 'analysis')) {
     requireValid(!legacyRaise && snapshot.inputs.tier === 'Strict'
       && exact(run.analysis, ['offerDigest', 'slots']) && equal(run.analysis.slots, [1, 2, 3])
@@ -367,6 +386,27 @@ export function validateCharges(run, snapshot) {
       && entry.after > (raises[index - 1]?.after ?? 0) && entry.after <= charges.length)
     && count(run.planningRepairs) && run.planningRepairs <= 2
     && count(run.repairs) && run.repairs <= maxRounds(run, limits));
+  if (checkpoint !== undefined || reconciled !== undefined) {
+    requireValid(run.analysis && snapshot.version === 3 && charges[0]?.items?.length === 3
+      && charges[0].items.every(item => item?.outcome === 'ok')
+      && meters.every(key => count(charges[0][key]))
+      && new Set(data.calls.slice(0, 3).map(call => call.fingerprint)).size === 3
+      && data.calls.slice(0, 3).every(call => validFingerprint(call.fingerprint)));
+  }
+  if (checkpoint !== undefined) {
+    requireValid(Array.isArray(checkpoint) && checkpoint.length === 3
+      && checkpoint.every(summary => text(summary) && summary.length <= 4096)
+      && charges.length === 1 && !run.planningRepairs && ['uncertain', 'planning-blocked', 'budget'].includes(run.phase)
+      && (run.byRole.Architect.attempts === 1 || (run.phase === 'uncertain' && run.byRole.Architect.attempts === 2)));
+  }
+  if (run.pendingSynthesisUsage !== undefined) {
+    requireValid(checkpoint !== undefined && run.phase === 'uncertain' && run.byRole.Architect.attempts === 2
+      && synthesisMeasurement(run.pendingSynthesisUsage));
+  }
+  if (reconciled !== undefined) {
+    requireValid(exact(reconciled, ['attempts', ...meters, 'timeMs']) && count(reconciled.attempts) && reconciled.attempts > 0
+      && [...meters, 'timeMs'].every(key => count(reconciled[key])) && (checkpoint !== undefined || charges.length >= 2));
+  }
   if (run.automation) requireValid(snapshot.version === 3 && advisoryBudget(snapshot) && limits.initialCostMicros
     && Array.isArray(run.specRounds));
   const uncertain = run.phase === 'uncertain';
@@ -431,6 +471,16 @@ export function validateCharges(run, snapshot) {
       nextRaise++;
     } else if (exceeded || tokenOverrun) {
       requireValid(last && (uncertain || run.phase === 'budget'));
+    }
+    if (index === 0 && reconciled) {
+      timeMs += reconciled.timeMs;
+      requireValid(count(timeMs) && timeMs < deadline);
+      for (const key of meters) {
+        usage[key] += reconciled[key];
+        requireValid(count(usage[key]));
+        byRole.Architect[key] = usage[key];
+      }
+      requireValid(allowance(limits, { usage, byRole, repairs: 0 }, 'Architect'));
     }
   }
   if (snapshot.version === 3) requireValid(cursor === data.calls.length);

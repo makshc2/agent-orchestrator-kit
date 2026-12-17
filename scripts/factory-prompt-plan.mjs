@@ -150,7 +150,7 @@ function decisionOf(value, t) {
     if (!value.answer.trim()) return null;
     if (['yes', 'no'].includes(value.answer)) return { offerDigest: value.offerDigest, answer: value.answer };
   }
-  throw Error(t.bad + ' 3+1 · offerDigest · yes/no');
+  throw Error(t.bad + ' ' + t.analysisName + ' · offerDigest · yes/no');
 }
 
 function quoteMessage(offer, t) {
@@ -159,13 +159,13 @@ function quoteMessage(offer, t) {
   return [
     t.task + ' ' + name + ' — ' + description,
     ...offer.reasons,
-    'Strict · Architect → ' + executors.Architect + '. ' + t.analysis,
+    'Strict · ' + t.analysisName + ' · Architect → ' + executors.Architect + '. ' + t.analysis,
     t.estimate + ' · ' + t.base + ' ' + money(baselineUsd) + ', ' + t.extra + ' ' + money(extraUsd)
       + ', ' + t.total + ' ' + money(combinedUsd) + '. ' + t.ceiling + ' ' + money(ceilingUsd) + '.',
     ...Object.entries(offer.rates).map(([provider, rates]) =>
       t.rates + ' · ' + provider + ' — ' + t.input + ' $' + rates.input + ', ' + t.output + ' $' + rates.output + '.'),
     ...(phasePlans ? [t.base, codexDescription(phasePlans.ordinary, codexTokens.baseline, t),
-      'Strict 3+1', codexDescription(phasePlans.enhanced, codexTokens.combined, t),
+      t.analysisName, codexDescription(phasePlans.enhanced, codexTokens.combined, t),
       'Codex · ' + t.extra + ' ' + tokenSummary(codexTokens.extra, t) + '. ' + t.total + ' ' + tokenSummary(codexTokens.combined, t)] : []),
     t.add + ' (' + t.yes + '/' + t.no + ', yes/no, ' + t.scope + ' — scope, ' + t.cancel + ' — cancel)',
   ].join('\n');

@@ -47,7 +47,7 @@ npx agent-orchestrator-kit sync
 npx agent-orchestrator-kit --version
 ```
 
-`update` refreshes the kit's commands, rules, skills and agents. It preserves your project configuration, existing OpenSpec changes and root instruction files. Review local edits to managed files before updating. If you maintain custom IDE copies, see `sync --owned` in the [reference](docs/reference.md).
+`update` refreshes the kit's commands, rules, skills and agents. It preserves your project configuration, existing OpenSpec changes and root instruction files, except one managed block: `update` and `sync` insert or refresh the `Factory first (highest priority)` block (between `agent-orchestrator-kit:factory-first` markers) and the kit version banner in `AGENTS.md` and `CLAUDE.md`, so projects installed before Factory start new tasks with `.agents/commands/factory-prompt.md`. Text outside the markers is never rewritten. Review local edits to managed files before updating. If you maintain custom IDE copies, see `sync --owned` in the [reference](docs/reference.md).
 
 ### Enable chat in an existing project
 

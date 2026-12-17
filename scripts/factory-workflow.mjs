@@ -166,7 +166,7 @@ function checkSynthesis(state, agents, reviewed) {
     && ['Implementer', 'Reviewer'].includes(agents.reserved);
   if (agents.taskBudget.charges[1]?.outcome !== 'ok'
       || (!resumingCode && !manualVerify && !['review', 'Implementer', 'Reviewer', 'verify'].includes(agents.phase))) {
-    throw Error('A completed 3+1 plan is required before reviewed start');
+    throw Error('In-depth planning must finish before reviewed start');
   }
 }
 

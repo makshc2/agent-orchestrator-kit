@@ -309,7 +309,10 @@ export function validatePhaseCalls(run, intake) {
     }
   }
   for (const key of ['tokens', 'costMicros']) {
-    for (const role of plan.roles) check(sumMeter(totals[role], key) === byRole[role][key]);
+    for (const role of plan.roles) {
+      const measured = role === 'Architect' && run.synthesisReconciled ? [run.synthesisReconciled, ...totals[role]] : totals[role];
+      check(sumMeter(measured, key) === byRole[role][key]);
+    }
     check(sumMeter([byRole.Architect, byRole.Implementer, byRole.Reviewer], key) === run.usage[key]);
   }
   return pending;

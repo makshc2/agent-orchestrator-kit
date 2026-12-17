@@ -11,6 +11,7 @@ import { adapterEnvironment, messagesForAgent } from './factory-agent-messages.m
 import { providerExecutable } from './factory-auth.mjs';
 export { installedProviders } from './factory-auth.mjs';
 import { supportedPair } from './factory-phase-models.mjs';
+import { analysisReplySchema, normalizeAnalysisReply, parseAnalysisReply } from './factory-analysis-reply.mjs';
 
 const codex = fileURLToPath(new URL('./factory-codex-adapter.mjs', import.meta.url));
 const roles = ['Architect', 'Implementer', 'Reviewer'];
@@ -38,6 +39,7 @@ export function loadProviders(absoluteMap) {
     check(closed(routes, roles));
     bind(fileURLToPath(import.meta.url));
     bind(codex);
+    bind(fileURLToPath(new URL('./factory-analysis-reply.mjs', import.meta.url)));
     for (const role of roles) {
       const route = routes[role];
       if (route?.provider === 'grok') {
@@ -76,6 +78,13 @@ function invocation(route, request, cwd, analysis, env) {
   if (provider === 'claude') {
     args.push('--no-session-persistence', '--safe-mode', '--permission-prompts', 'none');
     if (review || analysis) args.push('--tools', 'Read,Grep,Glob');
+    if (analysis) args.push('--json-schema', JSON.stringify(analysisReplySchema));
+    if (request.role === 'Architect' && (request.operation === 'plan' || request.proposals !== undefined)) {
+      const change = './openspec/changes/' + request.name;
+      const planFiles = ['proposal.md', 'design.md', 'tasks.md', 'specs/*/spec.md'];
+      args.push('--tools', 'Read,Grep,Glob,Write,Edit', '--permission-mode', 'dontAsk',
+        '--allowedTools', ...planFiles.map(file => 'Edit(' + change + '/' + file + ')'));
+    }
   } else {
     check(provider === 'cursor' || provider === 'grok-cursor');
     if (review || analysis) args.push('--mode', 'ask');
@@ -83,7 +92,8 @@ function invocation(route, request, cwd, analysis, env) {
   }
   const m = messagesForAgent(request.language);
   // Cursor concatenates progress messages and the final answer in result.
-  const format = (provider === 'claude' ? '' : m.silentTools + ' ') + (review ? m.verdict : m.json);
+  let format = (provider === 'claude' ? '' : m.silentTools + ' ') + (review ? m.verdict : m.json);
+  if (analysis && provider === 'claude') format += ' Submit the final answer using the configured structured output schema.';
   const input = format + '\n' + (analysis ? buildAnalysisPrompt(request, cwd) : buildPrompt(request, cwd));
   return { command: providerExecutable(provider, env), args, input };
 }
@@ -189,23 +199,35 @@ function accounting(result, provider) {
   return { ...parts, costMicros, costSource: costMicros === null ? null : costSource };
 }
 
-function cliReply(result, review, provider, analysis) {
+// `planning` replies come from a write-capable Architect call. A denied tool call did not run,
+// and Factory checks the plan files after the reply, so denials alone do not discard a measured reply.
+function cliReply(result, review, provider, analysis, planning = false) {
   check(result?.type === 'result' && result.is_error === false);
   check(result.subtype === undefined || result.subtype === 'success');
   const denials = result.permission_denials;
-  check(denials === undefined || (Array.isArray(denials) && !denials.length));
+  check(denials === undefined || (Array.isArray(denials) && (planning || !denials.length)));
   check(result.usage == null || (typeof result.usage === 'object' && !Array.isArray(result.usage)));
   const agent = result.session_id;
-  check(text(agent, 128) && typeof result.result === 'string');
+  const structured = analysis && provider === 'claude' && Object.hasOwn(result, 'structured_output');
+  check(text(agent, 128) && (analysis || typeof result.result === 'string'));
   const evidence = accounting(result, provider);
   evidence.fingerprint = createHash('sha256').update(agent.trim()).digest('hex');
+  if (analysis) {
+    const answer = structured ? normalizeAnalysisReply(result.structured_output) : parseAnalysisReply(result.result);
+    if (!answer.invalidReason) return { ...answer, agent, ...evidence };
+    check(evidence.tokens !== null || evidence.costMicros !== null);
+    return { usageOnly: true, invalidReason: answer.invalidReason, ...evidence };
+  }
   try {
     const reply = review ? reviewAnswer(result.result) : JSON.parse(result.result);
     check(closed(reply, ['summary']) || (review && closed(reply, ['summary', 'verdict'])));
     check(text(reply.summary, 4096));
     return { ...reply, agent, ...evidence };
   } catch {
-    check((review || analysis) && (evidence.tokens !== null || evidence.costMicros !== null));
+    if (planning && denials?.length && evidence.tokens !== null && evidence.costMicros !== null) {
+      return { summary: 'Plan call finished with denied tool calls', agent, ...evidence };
+    }
+    check(review && (evidence.tokens !== null || evidence.costMicros !== null));
     return { usageOnly: true, ...evidence };
   }
 }
@@ -260,7 +282,10 @@ function failureDiagnostic(child) {
   const match = categories.find(([pattern]) => pattern.test(text));
   const reason = reply?.permission_denials?.length ? 'PERMISSION_DENIED'
     : match?.[1] ?? (reply?.is_error === true ? 'PROVIDER_ERROR' : exitCode === 0 ? 'INVALID_RESPONSE' : 'PROCESS_FAILED');
-  return { reason, exitCode };
+  // Tool names come from a fixed vocabulary; paths and inputs can be private and are never kept.
+  const deniedTools = [...new Set((Array.isArray(reply?.permission_denials) ? reply.permission_denials : [])
+    .map(denial => denial?.tool_name).filter(name => typeof name === 'string' && /^[A-Za-z_]{1,32}$/.test(name)))].slice(0, 6);
+  return { reason, exitCode, ...(reason === 'PERMISSION_DENIED' && deniedTools.length && { deniedTools }) };
 }
 
 function dispatch(route, request, { cwd = process.cwd(), timeout, env = process.env, reviewEvidence }, analysis) {
@@ -299,7 +324,8 @@ function dispatch(route, request, { cwd = process.cwd(), timeout, env = process.
     if (route.provider === 'codex' || route.provider === 'grok') {
       check(text(reply.agent, 128) && text(reply.summary, 4096) && meter(reply.tokens) && meter(reply.costMicros));
     } else {
-      reply = cliReply(result, review, route.provider, analysis);
+      reply = cliReply(result, review, route.provider, analysis, route.provider === 'claude' && !analysis
+        && request.role === 'Architect' && (request.operation === 'plan' || request.proposals !== undefined));
       if (review && !['APPROVE', 'REQUEST CHANGES'].includes(reply.verdict)) {
         check(reply.tokens !== null || reply.costMicros !== null);
         delete reply.verdict;
@@ -324,6 +350,17 @@ function dispatch(route, request, { cwd = process.cwd(), timeout, env = process.
     if (review && ['APPROVE', 'REQUEST CHANGES'].includes(verdict)) response.verdict = verdict;
     return response;
   } catch {
-    throw Object.assign(Error('Invalid provider response'), { diagnostic: failureDiagnostic(child) });
+    const diagnostic = failureDiagnostic(child);
+    const error = Object.assign(Error('Invalid provider response'), { diagnostic });
+    if (request.proposals !== undefined && diagnostic.reason === 'PERMISSION_DENIED' && child.status === 0) {
+      try {
+        const reply = JSON.parse(child.stdout);
+        if (reply?.type === 'result' && reply.is_error === false && reply.permission_denials?.length) {
+          const { tokens, costMicros } = accounting(reply, route.provider);
+          if (count(tokens) && count(costMicros)) error.synthesisUsage = { tokens, costMicros };
+        }
+      } catch { /* Missing or unreliable usage still requires reconciliation. */ }
+    }
+    throw error;
   }
 }

@@ -73,7 +73,9 @@ function queue(plan, automation, run, workflow, finished) {
 export function codexProjection(plan, limits, { history = [], automation, run, workflow, finished = false, unknown = false } = {}) {
   if (!plan) return;
   const calls = run?.phaseCalls ?? [];
-  const spentMicros = unknown || (run && !Array.isArray(run.phaseCalls)) ? null : sumMeter(calls, 'costMicros');
+  const reconciled = plan.roles.includes('Architect') && run?.synthesisReconciled;
+  const measured = reconciled ? [reconciled, ...calls] : calls;
+  const spentMicros = unknown || (run && !Array.isArray(run.phaseCalls)) ? null : sumMeter(measured, 'costMicros');
   const mixed = !plan.roles.includes('Quick') && plan.roles.length < 3;
   const sources = {};
   const prices = new Map();

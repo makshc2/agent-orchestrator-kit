@@ -26,6 +26,7 @@ import { cliMessages } from '../scripts/factory-cli-messages.mjs';
 import { sessionMessages } from '../scripts/factory-session-messages.mjs';
 import { buildRecoveryBriefing } from './session-recovery.js';
 import { syncInstructionMirrors } from './instruction-mirrors.js';
+import { refreshRootInstructions } from './root-instructions.js';
 import {
   HOOK_CLIENTS,
   enableHooksClient,
@@ -4650,6 +4651,18 @@ function generateOpsxSkills(projectDir) {
   }
 }
 
+// Root AGENTS.md and CLAUDE.md are project-owned and written once by `init`. Refresh only the
+// managed Factory-first block and the version banner, so older installs start with Factory.
+function applyRootInstructions(projectDir) {
+  const changed = refreshRootInstructions(projectDir, KIT_VERSION);
+  for (const file of changed) log.ok(`${file} (Factory-first block, version banner)`);
+  const claudeCopy = join(projectDir, '.claude', 'CLAUDE.md');
+  if (changed.includes('CLAUDE.md') && existsSync(claudeCopy)) {
+    copyFileSync(join(projectDir, 'CLAUDE.md'), claudeCopy);
+    log.ok('.claude/CLAUDE.md');
+  }
+}
+
 function applyInstructionMirrors(projectDir) {
   const result = syncInstructionMirrors(projectDir);
   if (result.changed.length > 0) {
@@ -4806,6 +4819,7 @@ program
     }
 
     applyInstructionMirrors(projectDir);
+    applyRootInstructions(projectDir);
     generateAmpSubagentSkills(projectDir);
     generateOpsxSkills(projectDir);
     generateCodexAgents(projectDir);
@@ -4885,6 +4899,7 @@ program
     const syncCodex = ['codex', 'all'].includes(opts.target);
 
     applyInstructionMirrors(projectDir);
+    applyRootInstructions(projectDir);
     generateAmpSubagentSkills(projectDir);
     generateOpsxSkills(projectDir);
 
@@ -5647,6 +5662,7 @@ factoryCommand.command('prompt [description]').allowExcessArguments(false)
   .option('--review-baseline <directory>', 'match pre-existing setup and unrelated OpenSpec files before resuming a paused automatic code review')
   .option('--adaptive', 'continue an exhausted automatic review with explicit feedback and the same USD ceiling on stdin')
   .option('--continue <name>', 'continue a confirmed Standard or Strict task after specification review')
+  .option('--resume-synthesis', 'preview or confirm synthesis from saved analyses with --continue NAME --json')
   .action(async (description, opts) => {
     const { promptCommand } = await import('../scripts/factory-prompt.mjs');
     try {

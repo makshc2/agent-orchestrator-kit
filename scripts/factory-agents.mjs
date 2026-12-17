@@ -13,9 +13,10 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import {
   advisoryBudget, allowance, analysisConsent, analysisReport, analysisShare, checkBudget, checkedAgents, effectiveLimits,
-  normalizeLimits, projectionHistory, raisedTokenLimits, validateAnalysis, validateCharges,
+  normalizeLimits, projectionHistory, raisedTokenLimits, synthesisMeasurement, validateAnalysis, validateCharges,
 } from './factory-task-budget.mjs';
 import { analyze, coordinator } from './factory-analysis.mjs';
+import { analysisSummaryReason, validAnalysisReason } from './factory-analysis-reply.mjs';
 import { workflowLanguage } from './factory-language.mjs';
 import { adapterEnvironment } from './factory-agent-messages.mjs';
 import { workflow } from './factory-workflow.mjs';
@@ -138,7 +139,7 @@ function dispatch(cwd, adapter, { language, ...request }, timeout) {
 
 function result(phase, run, next) {
   const limits = run?.taskBudget?.effectiveLimits;
-  const unreported = phase === 'uncertain' && limits?.initialCostMicros
+  const unreported = run?.phase === 'uncertain' && limits?.initialCostMicros
     && run.taskBudget.charges.length < roles.reduce((sum, role) => sum + run.byRole[role].attempts, 0);
   const estimate = codexEstimate(run);
   const usd = limits?.initialCostMicros && spending(limits, unreported ? null : run.usage.costMicros, estimate);
@@ -270,14 +271,27 @@ function collectAnalysis(replies, share, pricing, journal, events) {
     usage = account(usage, item, overflow);
     if (reply) {
       const id = reply.fingerprint ?? (text(reply.agent, 128) && hash(reply.agent.trim()));
-      if (!id || sessions.has(id) || reply.usageOnly || !text(reply.summary, 4096)) {
+      let invalidReason;
+      if (reply.usageOnly) {
+        invalidReason = validAnalysisReason(reply.invalidReason) ? reply.invalidReason : 'INVALID_RESPONSE';
+      } else if (!id) {
+        invalidReason = 'INVALID_SESSION_ID';
+      } else if (sessions.has(id)) {
+        invalidReason = 'DUPLICATE_SESSION_ID';
+      } else {
+        invalidReason = analysisSummaryReason(reply.summary);
+      }
+      if (invalidReason) {
         item.outcome = 'invalid';
       } else {
         sessions.add(id);
         proposals.push(reply.summary);
         item.outcome = 'ok';
       }
-      if (meters.some(k => share[k] !== undefined && (item[k] === null || item[k] > share[k]))) item.outcome = 'budget';
+      if (meters.some(k => share[k] !== undefined && (item[k] === null || item[k] > share[k]))) {
+        item.outcome = 'budget';
+      }
+      if (item.outcome === 'invalid') item.invalidReason = invalidReason;
     }
     return item;
   });
@@ -288,7 +302,7 @@ function collectAnalysis(replies, share, pricing, journal, events) {
 
 function conduct(argv, {
   cwd = root, timeout, prechecked = false, start = workflow, checkPlan = checkTier1, commandPrefix = SCRIPT_PREFIX, journal = null, progress: onProgress,
-  providers = false, raiseTokens, extension, reviewBaseline, confirmedPlan, confirmedAnalysis, now = () => performance.now(), learning, projection,
+  providers = false, raiseTokens, extension, reviewBaseline, resumeSynthesis, confirmedPlan, confirmedAnalysis, now = () => performance.now(), learning, projection,
 } = {}) {
   timeout = providerTimeout(timeout);
   const [command, name, adapter, config] = argv;
@@ -518,7 +532,66 @@ function conduct(argv, {
     return handoff(run, name, tier, commandPrefix);
   }
 
-  if (!prechecked && ['Architect', 'planning', 'review', 'Implementer', 'Reviewer'].includes(run.phase)) {
+  let synthesis;
+  if (resumeSynthesis !== undefined) {
+    const uk = context.language === 'uk';
+    if (!state || !automatic || phase !== 'proposal' || !run.synthesisCheckpoint || readHold(cwd, name)) {
+      return result('blocked', run, uk ? 'Немає доступного checkpoint синтезу.' : 'No resumable synthesis checkpoint.');
+    }
+    const needsReconciliation = run.byRole.Architect.attempts === 2;
+    const { confirm } = resumeSynthesis;
+    const reconciliation = run.pendingSynthesisUsage ?? resumeSynthesis.reconciliation;
+    if (run.pendingSynthesisUsage && resumeSynthesis.reconciliation !== undefined
+        && !isDeepStrictEqual(run.pendingSynthesisUsage, resumeSynthesis.reconciliation)) {
+      return result('blocked', run, uk ? 'Дані звірки відрізняються від запису провайдера.' : 'Reconciliation differs from recorded provider usage.');
+    }
+    if (needsReconciliation && reconciliation === undefined) {
+      return result('synthesis-reconciliation', run, uk
+        ? 'Звірте витрати попереднього синтезу й передайте reconciliation з полями tokens, costMicros і timeMs.'
+        : 'Reconcile the previous synthesis and submit reconciliation with tokens, costMicros and timeMs.');
+    }
+    if (needsReconciliation ? !synthesisMeasurement(reconciliation) : reconciliation !== undefined) {
+      return result('blocked', run, uk ? 'Некоректні дані звірки синтезу.' : 'Invalid synthesis reconciliation.');
+    }
+    const usage = needsReconciliation ? account(run.usage, reconciliation) : run.usage;
+    const architect = { ...run.byRole.Architect, ...usage, attempts: 1 };
+    const timeMs = run.timeMs + (reconciliation?.timeMs ?? 0);
+    const remaining = allowance(limits, { ...run, usage, byRole: { ...run.byRole, Architect: architect } }, 'Architect');
+    if (!count(timeMs) || timeMs >= timeLimit || !meters.every(key => count(usage[key])) || !remaining) {
+      return result('budget', run, uk ? 'Залишку лімітів для синтезу не вистачає.' : 'Insufficient allowance for synthesis.');
+    }
+    const sourceDigest = codeSnapshot(cwd, name);
+    const confirmation = hash(JSON.stringify([name, binding, previous, sourceDigest, reconciliation ?? null]));
+    if (confirm !== confirmation) {
+      return { ...result('synthesis-preview', run, uk
+        ? 'Перевірте бюджет і окремо підтвердьте запуск синтезу зі збереженими аналізами.'
+        : 'Review the budget and separately confirm synthesis using the saved analyses.'),
+      confirmation, synthesisBudget: {
+        spentUsd: usage.costMicros / 1e6, ceilingUsd: limits.costMicros / 1e6, remainingUsd: remaining.costMicros / 1e6,
+      } };
+    }
+    const blocked = preflight(map.routes, cwd, context.language);
+    if (blocked) return blocked;
+    if (codeSnapshot(cwd, name) !== sourceDigest) throw Error('Project changed during synthesis confirmation');
+    if (needsReconciliation) {
+      const prior = run.synthesisReconciled ?? { attempts: 0, tokens: 0, costMicros: 0, timeMs: 0 };
+      run.synthesisReconciled = {
+        attempts: prior.attempts + 1, ...account(prior, reconciliation), timeMs: prior.timeMs + reconciliation.timeMs,
+      };
+      run.byRole.Architect = architect;
+      run.usage = usage;
+      run.timeMs = timeMs;
+      run.phase = 'planning-blocked';
+      run.previous = 'Previous synthesis reconciled';
+      delete run.reserved;
+      delete run.pendingSynthesisUsage;
+      save();
+    }
+    synthesis = { proposals: run.synthesisCheckpoint, sessions: new Set(run.taskBudget.calls.slice(0, 3).map(call => call.fingerprint)) };
+    run.phase = 'Architect';
+  }
+
+  if (resumeSynthesis === undefined && !prechecked && ['Architect', 'planning', 'review', 'Implementer', 'Reviewer'].includes(run.phase)) {
     const direct = adapter === join(root, 'scripts/factory-codex-adapter.mjs')
       ? { provider: 'codex' } : { provider: 'adapter', adapter };
     const routes = map?.routes ?? Object.fromEntries(roles.map(role => [role, direct]));
@@ -530,7 +603,6 @@ function conduct(argv, {
 
   note(() => journal?.start({ ...limits, repairs: retryCounts(run, limits).maxRepairs }, providers ? 'adapter' : executorLabel(adapter)));
   updateProjection();
-  let synthesis;
   if (run.analysis && !state) {
     const route = map.routes.Architect;
     const share = analysisShare(allowance(limits, run, 'Architect'), limits);
@@ -572,8 +644,11 @@ function conduct(argv, {
     run.taskBudget.charges.push({ role: 'Architect', ...usage, timeMs: run.timeMs, items });
     run.usage = usage;
     Object.assign(run.byRole.Architect, usage);
-    // Keep the reservation durable until the next one replaces it. Proposals
-    // only exist in this invocation, so a crash here cannot resume synthesis.
+    if (automatic && snapshot?.version === 3 && items.every(item => item.outcome === 'ok')
+        && meters.every(key => count(usage[key])) && sessions.size === 3) {
+      run.synthesisCheckpoint = proposals;
+    }
+    // Persist the accepted batch and its charge before reserving synthesis.
     save();
     const exhausted = over || run.timeMs >= timeLimit || !allowance(limits, run, 'Architect');
     if (exhausted || proposals.length !== 3 || readHold(cwd, name)) {
@@ -807,6 +882,7 @@ function conduct(argv, {
     const route = map?.routes[role];
     note(() => journal?.callOpen(role, run.phase, route?.provider, { attempt, spec, repair: Boolean(feedback) }));
     let recorded = false;
+    const started = budget && now();
     try {
       const request = {
         language: context.language, name, identity, tier, role, changeDir: join(cwd, 'openspec/changes', name),
@@ -823,7 +899,6 @@ function conduct(argv, {
         const spent = run.usage.costMicros;
         request.remaining = { ...remaining, costMicros: Math.min(remaining.costMicros, allocation(limits, spent) - spent) };
       }
-      const started = budget && now();
       const reviewEvidence = {};
       const reply = providers ? dispatchProvider(route, request, { cwd, timeout, reviewEvidence }) : dispatch(cwd, adapter, request, timeout);
       if (selected) {
@@ -846,6 +921,7 @@ function conduct(argv, {
         run.taskBudget.charges.push({ role, tokens: reply.tokens, costMicros: reply.costMicros, timeMs,
           ...(synthesis && { outcome: reused ? 'invalid' : 'ok' }) });
       }
+      if (synthesis) delete run.synthesisCheckpoint;
       synthesis = undefined;
       const overflow = new Set();
       run.usage = account(run.usage, reply, overflow);
@@ -942,6 +1018,13 @@ function conduct(argv, {
       }
     } catch (error) {
       if (!recorded) note(() => journal?.callUnknown());
+      if (synthesis && run.synthesisCheckpoint && error.synthesisUsage) {
+        const measurement = { ...error.synthesisUsage, timeMs: Math.ceil(now() - started) };
+        if (synthesisMeasurement(measurement)) {
+          run.pendingSynthesisUsage = measurement;
+          save();
+        }
+      }
       const saved = loadRun(read(file), context);
       projection.update = finished => updateProjection(finished, saved);
       if (providers && saved.phase === 'uncertain') {

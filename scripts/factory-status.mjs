@@ -192,9 +192,13 @@ export function operatorStatus({
   }
   if (workflow?.prompt?.analysisDecision?.answer === 'yes' && workflow.phase === 'proposal'
       && (!agents || key === 'uncertain' || key === 'planning-blocked' || (key === 'budget' && !recoverable))) {
+    const recovery = agents?.synthesisCheckpoint && !hold && key !== 'budget';
+    const continueSynthesis = c.cmd('prompt --continue') + ' --resume-synthesis --json';
     return {
       running: false, phase, required: true, finished: m.analysis,
-      operatorAction: m.consent + (hold ? m.lift + c.cmd('resume') + '.' : ''),
+      operatorAction: recovery
+        ? (m === statusMessages.uk ? 'Перегляньте продовження синтезу через ' : 'Preview synthesis recovery with ') + continueSynthesis
+        : m.consent + (hold ? m.lift + c.cmd('resume') + '.' : ''),
     };
   }
   if (key === 'quick' && workflow.quickCall && !hold) {
