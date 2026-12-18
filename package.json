@@ -87,10 +87,11 @@
   },
   "scripts": {
     "prepack": "chmod +x bin/agent-orchestrator.js",
-    "prepublishOnly": "npm test",
+    "prepublishOnly": "npm run release:gate",
     "test": "node --test test/*.test.js",
     "link": "npm link",
-    "release:check": "npm test && npm pack --dry-run",
+    "release:gate": "node scripts/release-gate.mjs",
+    "release:check": "npm run release:gate && npm pack --dry-run",
     "release:tag": "git tag v$(node -p \"require('./package.json').version\")"
   },
   "devDependencies": {

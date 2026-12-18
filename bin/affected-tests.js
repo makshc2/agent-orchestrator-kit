@@ -86,7 +86,7 @@ for (const id of ['status', 'live', 'session-messages']) {
 // Inventory only. Changes outside the supported modules require full verification.
 const outside = [
   'adaptive-review', 'apply-test-run-discipline', 'checkpoint-guidance',
-  'hooks-workflow-test-outcomes', 'rule-checks', 'rule-diff', 'session-client',
+  'hooks-workflow-test-outcomes', 'release-gate', 'rule-checks', 'rule-diff', 'session-client',
 ].map(testPath);
 export const kitMap = { edges, modules: [factoryTests, cliTests], outside };
 
