@@ -15,8 +15,13 @@ test('offline packed Factory operates in a separate consumer without kit sources
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const cwd = join(dir, 'consumer');
   mkdirSync(cwd);
+  // `npm publish` and `npm publish --dry-run` run `npm test` with their own npm settings in the environment, and
+  // a nested `npm pack` obeys them: `npm_config_dry_run=true` packs nothing, so the install finds no tarball. The
+  // test starts from such an environment on purpose and gives the consumer a clean npm one.
+  const launched = { ...process.env, npm_command: 'publish', npm_lifecycle_event: 'prepublishOnly', npm_config_dry_run: 'true' };
+  const clean = Object.fromEntries(Object.entries(launched).filter(([key]) => !/^npm_/i.test(key)));
   const env = {
-    ...process.env, npm_config_cache: join(dir, 'cache'), npm_config_offline: 'true',
+    ...clean, npm_config_cache: join(dir, 'cache'), npm_config_offline: 'true',
     npm_config_audit: 'false', npm_config_fund: 'false', npm_config_loglevel: 'error',
     OPENSPEC_TELEMETRY: '0', DO_NOT_TRACK: '1', GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_NOSYSTEM: '1', HOME: join(dir, 'home'), CODEX_HOME: join(dir, 'offline-codex'),
