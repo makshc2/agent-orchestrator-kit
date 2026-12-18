@@ -6,6 +6,8 @@ export const kitCommand = 'node --test --test-concurrency=2 test/*.test.js';
 const safeTest = /^test\/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.test\.js$/;
 const testPath = name => 'test/' + name + '.test.js';
 const script = name => 'scripts/' + name + '.mjs';
+// factory-cycle.test.js is split by theme so that the files run in parallel; whatever reaches one of them reaches all.
+const cycleTests = [':cycle', ':cycle-replies', ':cycle-review', ':cycle-repair', ':cycle-diagnostics'];
 
 // A bare name denotes a Factory script, a colon prefixes a Factory test suffix.
 // Reverse imports and direct tests, including subprocess entry points through the CLI.
@@ -29,9 +31,9 @@ const consumers = {
   timeout: ['retries', 'auth', 'analysis', 'agents', 'providers', 'prompt', 'codex-adapter'],
   discovery: [':status', ':live-cli', ':consumer-cli'],
   projection: ['agents', 'prompt', 'prompt-plan', 'live', ':phase-models', ':task-budget', ':live-cli'],
-  retries: ['projection', 'agents', 'status', 'prompt-plan', 'phase-models', 'task-budget', 'usd', ':cycle'],
-  cycle: ['agents', 'status', 'workflow', ':cycle'],
-  prompt: [':cycle', ':prompt', ':consumer-cli', ':design'],
+  retries: ['projection', 'agents', 'status', 'prompt-plan', 'phase-models', 'task-budget', 'usd', ...cycleTests],
+  cycle: ['agents', 'status', 'workflow', ...cycleTests],
+  prompt: [...cycleTests, ':prompt', ':consumer-cli', ':design'],
   design: ['prompt-plan', 'prompt', ':design'],
   figma: ['design'],
   agents: ['prompt', ':agents', ':consumer-cli', ':live-cli', ':provider-routing', ':status', ':task-budget', ':codex-adapter'],

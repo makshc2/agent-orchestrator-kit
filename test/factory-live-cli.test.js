@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runAgents } from '../scripts/factory-agents.mjs';
 import { statusReply } from './fixtures/factory-auth.js';
+import { installFastNpx } from './fixtures/fast-npx.js';
 import { phaseCharge, phasePlanFor, phaseRow } from '../scripts/factory-phase-models.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -16,6 +17,9 @@ const entry = join(root, 'bin/agent-orchestrator.js');
 const hasProc = existsSync('/proc/self/stat');
 const needProc = hasProc ? false : 'needs /proc to prove a live process';
 const sleep = ms => new Promise(done => setTimeout(done, ms));
+// A timer that loses a race must not keep the process alive: two ref'd sleeps (60 s and 30 s) held this file open for a
+// minute after its last test.
+const capped = (promise, ms, value) => Promise.race([promise, new Promise(done => setTimeout(done, ms, value).unref())]);
 const kit = (cwd, ...args) => spawnSync(process.execPath, [entry, 'factory', ...args], { cwd, encoding: 'utf8', timeout: 30000 });
 const green = () => ({ status: 0, stdout: JSON.stringify({ pass: true, errors: [], warnings: [] }), stderr: '' });
 
@@ -202,7 +206,7 @@ test('1.2(2) status --live shows a call in flight and never writes', { skip: nee
     return parsed?.live?.call?.tokens?.state === 'reported' ? parsed : null;
   });
   assert.deepEqual(done.live.call.tokens, { in: 1, out: 2, total: 3, state: 'reported' });
-  await Promise.race([closed, sleep(60000)]);
+  await capped(closed, 60000);
   assert.doesNotMatch(seen, /PRIVATE/);
 });
 
@@ -260,7 +264,7 @@ test('1.2(4) watch --live prints on a tuple change and not on duration alone', {
   assert.doesNotMatch(out, /PRIVATE/);
 
   helper.kill('SIGKILL');
-  assert.equal(await Promise.race([closed, sleep(30000).then(() => 'timeout')]), 0);
+  assert.equal(await capped(closed, 30000, 'timeout'), 0);
 });
 
 test('watch --live refreshes for a phase charge alone, without a budget or a changed journal', { skip: needProc }, async t => {
@@ -521,11 +525,12 @@ function progressProject(t) {
   const bin = join(home, 'node_modules/.bin');
   mkdirSync(bin, { recursive: true });
   mkdirSync(join(cwd, '.agents'), { recursive: true });
-  for (const tool of ['npx', 'sh', 'git']) {
+  for (const tool of ['sh', 'git']) {
     symlinkSync(process.env.PATH.split(':').map(dir => join(dir, tool)).find(existsSync), join(bin, tool));
   }
   symlinkSync(process.execPath, join(bin, 'node'));
   symlinkSync(join(root, 'node_modules/.bin/openspec'), join(bin, 'openspec'));
+  installFastNpx(bin);
   writeFileSync(join(bin, 'claude'), '#!' + process.execPath + '\n' + statusReply.claude + `
     const fs = require('node:fs');
     const req = JSON.parse(fs.readFileSync(0, 'utf8').trim().split('\\n').pop());

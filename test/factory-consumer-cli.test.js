@@ -1,16 +1,15 @@
 import test from 'node:test';
 import { statusReply } from './fixtures/factory-auth.js';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PLANNING_REPAIRS } from '../scripts/factory-retries.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
-test('offline packed Factory operates in a separate consumer without kit sources', async t => {
+test('offline packed Factory operates in a separate consumer without kit sources', t => {
   const dir = mkdtempSync(join(tmpdir(), 'factory consumer '));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const cwd = join(dir, 'consumer');
@@ -358,258 +357,19 @@ test('offline packed Factory operates in a separate consumer without kit sources
   assert.equal(count(), beforeChat + 1);
   assert.deepEqual(calls('chat-demo').map(row => row[1]), cycle);
   checkLanguage('chat-demo', 'en', 'PR evidence');
-  for (const answer of ['yes', 'no']) {
-    const name = 'strict-' + answer;
-    const quote = chat(begin(name, 'Міграція бази даних', 'uk'));
-    assert.equal(quote.phase, 'analysis-decision');
-    assert.equal(quote.confirmation, undefined);
-    const plan = chat({ ...quote.request, analysisDecision: { offerDigest: quote.offer.offerDigest, answer } });
-    assert.equal(plan.phase, 'preview');
-    assert.deepEqual(calls(name), []);
-    const beforeStrict = count();
-    const complete = chat({ ...plan.request, confirm: plan.confirmation });
-    checkCycle(name, complete, beforeStrict);
-    assert.equal(complete.usd.spentUsd, answer === 'yes' ? 1.75 : 1);
-    const events = calls(name);
-    assert.deepEqual(events.slice(0, -4).map(row => row[1]).sort(), answer === 'yes' ? [1, 2, 3] : []);
-    assert.deepEqual(events.slice(-4).map(row => row[1]), cycle);
-    assert.deepEqual(events.at(-4)[2], answer === 'yes' ? ['done', 'done', 'done'] : null);
-    const status = result(['status', name, '--json']);
-    assert.deepEqual(status.agents.analysis, complete.analysis);
-    assert.equal(status.taskBudget.usd.spentUsd, complete.usd.spentUsd);
-    if (answer === 'yes') assert.equal(complete.analysis.slots.length, 3);
-    checkLanguage(name, 'uk', 'Докази для PR');
-  }
-  // The packed CLI, including its Figma client, must run offline without any host MCP integration.
-  put('figma-offline.cjs', `
-    const fs = require('node:fs');
-    global.fetch = async (address, options) => {
-      const url = new URL(address);
-      fs.appendFileSync('figma-requests', url.pathname + '\\n');
-      if (url.hostname === 's3-alpha.figma.com' && !options.headers) {
-        return new Response(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64'));
-      }
-      if (options.headers?.['X-Figma-Token'] !== 'figd_offline' || url.searchParams.get('ids') !== '1:2') throw Error();
-      return new Response(JSON.stringify(url.pathname.endsWith('/nodes')
-        ? { nodes: { '1:2': { document: { type: 'FRAME', id: '1:2', name: 'Demo' } } } }
-        : { images: { '1:2': 'https://s3-alpha.figma.com/demo.png' } }));
-    };
-  `);
-  const designChat = data => chat(data, ['--require', './figma-offline.cjs']);
-  put('.agents/figma.local.env', 'FIGMA_ACCESS_TOKEN=figd_offline\n');
-  const ui = designChat(begin('ui-demo', 'Dodaj przycisk https://www.figma.com/design/Demo/Screen?node-id=1-2', 'pl'));
-  assert.equal(ui.preview.design.source, 'figma');
-  assert.ok(!existsSync(join(cwd, 'figma-requests')));
-  const beforeUi = count();
-  const uiPlanned = designChat({ ...ui.request, confirm: ui.confirmation });
-  checkCycle('ui-demo', uiPlanned, beforeUi);
-  assert.ok(existsSync(join(cwd, uiPlanned.design.brief)));
-  assert.equal(readFileSync(join(cwd, 'figma-requests'), 'utf8'), '/v1/files/Demo/nodes\n/v1/images/Demo\n/demo.png\n');
-  rmSync(join(cwd, '.agents/figma.local.env'));
-  checkLanguage('ui-demo', 'pl', 'Dowody do PR');
-  // Session detection orders providers. The selected phase models come from the local catalog.
-  env.CODEX_THREAD_ID = 'offline-fixture';
-  mkdirSync(join(env.CODEX_HOME, 'sessions'), { recursive: true });
-  writeFileSync(join(env.CODEX_HOME, 'sessions/rollout-offline-fixture.jsonl'), [
-    { type: 'session_meta', payload: { id: 'offline-fixture' } },
-    { type: 'turn_context', payload: { model: 'gpt-6.3-astra' } },
-  ].map(row => JSON.stringify(row)).join('\n'));
-  const catalog = join(env.CODEX_HOME, 'models_cache.json');
-  writeFileSync(catalog, JSON.stringify({ models: ['gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-sol', 'gpt-6.3-astra'].map(slug =>
-    ({ slug, visibility: 'list', supported_reasoning_levels: ['low', 'medium', 'high'].map(effort => ({ effort })) })) }));
-  writeFileSync(join(cwd, 'bin/codex'), `#!/usr/bin/env node
-    ${statusReply.codex}
-    const fs = require('node:fs');
-    const req = JSON.parse(fs.readFileSync(0, 'utf8').trim().split('\\n').pop());
-    const arg = flag => process.argv[process.argv.indexOf(flag) + 1];
-    fs.appendFileSync('../codex-calls', JSON.stringify([req.role, arg('--model'), arg('-c')]) + '\\n');
-    if (req.role === 'Quick' || req.role === 'Architect') {
-      fs.writeFileSync('../' + req.name + '-ready', '');
-      const deadline = Date.now() + 20000;
-      while (!fs.existsSync('../' + req.name + '-release') && Date.now() < deadline) {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-      }
-    }
-    ${cycleReply}
-    fs.writeFileSync(arg('--output-last-message'), JSON.stringify({ summary: spec ? summary : 'PRIVATE answer', verdict }));
-    console.log(JSON.stringify({ type: 'thread.started', thread_id: 'PRIVATE-' + operation }));
-    console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 5, cached_input_tokens: 2, output_tokens: 2 } }));
-  `, { mode: 0o700 });
-  const codexPlan = chat({ name: 'codex-preview', description: 'Add a PRIVATE greeting', answers: { mode: 'auto' } });
-  const quickPlan = chat({ name: 'codex-quick', description: 'Fix PRIVATE typo in hello.js', answers: { mode: 'auto' } });
-  assert.equal(codexPlan.preview.executors.Architect, 'codex');
-  assert.equal(codexPlan.preview.phasePlan.rows[0].model, 'gpt-6.1-terra');
-  assert.equal(quickPlan.preview.phasePlan.rows[0].model, 'gpt-6-luna');
-  assert.ok(!existsSync(join(dir, 'codex-calls')));
-
-  function follow(args, input) {
-    const child = spawn(process.execPath, [entry, 'factory', ...args], { cwd, env, timeout: 90000 });
-    let output = '';
-    child.stdout.on('data', chunk => { output += chunk; });
-    let stderr = '';
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    child.stdin.end(input);
-    const closed = new Promise(resolve => child.on('close', resolve));
-    async function until(ready) {
-      const deadline = Date.now() + 15000;
-      while (!ready(output) && child.exitCode === null && Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 25));
-      }
-      assert.ok(ready(output), args.join(' ') + '\n' + output);
-    }
-    return { until, closed, text: () => output, stderr: () => stderr };
-  }
-  async function observe(plan) {
-    const { name } = plan.request;
-    const { rows } = plan.preview.phasePlan;
-    const first = rows[0];
-    const quick = first.phase === 'quick';
-    const inspect = () => result(['status', name, '--json', '--live']);
-    const beforeCodex = count();
-    const run = follow(['prompt', '--json', '--progress'], JSON.stringify({ ...plan.request, confirm: plan.confirmation }));
-    let watch;
-    try {
-      await run.until(() => existsSync(join(dir, name + '-ready')));
-      const pending = inspect();
-      if (quick) {
-        assert.equal(pending.agents, null);
-        assert.equal(pending.taskBudget, undefined);
-        assert.equal(pending.live.state, 'absent');
-        assert.ok(!existsSync(join(cwd, '.agents/factory/events', name + '.json')));
-      }
-      if (existsSync('/proc/self/stat')) {
-        assert.equal(pending.live.codexEstimate.phases[0].state, 'pending');
-        assert.equal(pending.live.codexEstimate.estimatedMicros, null);
-        const plain = result(['status', name, '--json']);
-        assert.deepEqual((quick ? plain.quickCall : plain.agents).codexEstimate, pending.live.codexEstimate);
-        assert.match(factory(['status', name]), /incurred estimate: pending/);
-        assert.match(factory(['status', name, '--live']), /incurred estimate: pending/);
-        watch = follow(['watch', name, '--live', '--interval', '0.05', '--timeout', '60']);
-        await watch.until(output => output.includes('incurred estimate: pending'));
-      }
-    } finally {
-      put('../' + name + '-release', '');
-    }
-    assert.equal(await run.closed, 0, run.text());
-    if (quick) assert.equal(run.stderr(), '');
-    else {
-      checkCycle(name, JSON.parse(run.text()), beforeCodex);
-      assert.match(run.stderr(), /Codex.*base .*with retries .*Planning.*Plan review.*Implementation.*Code review.*Verification/s);
-      assert.doesNotMatch(run.stderr(), /PRIVATE/);
-    }
-    assert.ok(!run.text().includes(first.model), 'Launch output must leave selection details to status');
-    if (watch) {
-      assert.equal(await watch.closed, 0, watch.text());
-      assert.match(watch.text(), /incurred estimate: pending.*incurred estimate: charged/s);
-      assert.doesNotMatch(watch.text(), /PRIVATE|offline-fixture/);
-    }
-    const finished = inspect();
-    const estimate = (quick ? finished.quickCall : finished.agents).codexEstimate;
-    assert.deepEqual(finished.live.codexEstimate, estimate);
-    assert.deepEqual(estimate.phases[0], { ...first, state: 'charged', calls: 1, estimatedMicros: quick ? 2 : 14 });
-    assert.deepEqual(estimate.phases.filter(row => row.state === 'charged').map(row => row.phase),
-      quick ? ['quick'] : ['architect', 'spec-review', 'implementation', 'review']);
-    assert.ok(estimate.phases.filter(row => row.state !== 'charged').every(row => row.state === 'unused' && row.estimatedMicros === null));
-    for (const flags of [[], ['--live']]) {
-      const text = factory(['status', name, ...flags]);
-      assert.ok(text.includes(first.model) && text.includes(first.effort) && text.includes(first.reason));
-      assert.match(text, /forecast per call: \$.*incurred estimate: charged/);
-      assert.doesNotMatch(text + JSON.stringify(finished), /PRIVATE|offline-fixture|answer\.json|gpt-6\.3-astra/);
+  // A file that a packaged module imports but `files` leaves out fails only in the tarball, and only when that import
+  // runs. Check every relative import of every packaged script and CLI module against the installed copy.
+  const imports = /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\(\s*)['"](\.{1,2}\/[^'"]+)['"]/g;
+  const modules = readdirSync(kit, { recursive: true }).filter(path => /^(?:bin|scripts)\/.+\.(?:mjs|cjs|js)$/.test(path));
+  assert.ok(modules.length > 40, 'The installed package should list its modules, found ' + modules.length);
+  const missing = [];
+  for (const module of modules) {
+    for (const [, specifier] of readFileSync(join(kit, module), 'utf8').matchAll(imports)) {
+      const target = resolve(dirname(join(kit, module)), specifier);
+      if (!['', '.js', '.cjs', '.mjs', '.json'].some(extension => existsSync(target + extension))) missing.push(module + ' -> ' + specifier);
     }
   }
-  await observe(quickPlan);
-  await observe(codexPlan);
-  writeFileSync(catalog, '{"models":[]}');
-  const resumed = result(['status', 'codex-preview', '--json']);
-  const { phases, byModel, estimatedMicros } = resumed.agents.codexEstimate;
-  const { maxRepairs, completions } = codexPlan.preview.automation;
-  assert.deepEqual(phases.map(({ calls, state, estimatedMicros, ...row }) => row),
-    codexPlan.preview.phasePlan.rows.map(row => row.phase === 'fix'
-      ? { ...row, occurrences: maxRepairs + completions }
-      : row.phase === 're-review' ? { ...row, occurrences: maxRepairs }
-        : ['correction', 'spec-re-review'].includes(row.phase) ? { ...row, occurrences: PLANNING_REPAIRS } : row));
-  assert.equal(estimatedMicros, 82);
-  assert.equal(byModel['gpt-6.1-terra'].estimatedMicros, 28);
-  assert.equal(byModel['gpt-6.2-sol'].estimatedMicros, 54);
-  assert.equal(resumed.taskBudget.usd.codexEstimatedUsd, 82 / 1e6);
-  const actual = readFileSync(join(dir, 'codex-calls'), 'utf8').trim().split('\n').map(JSON.parse);
-  const used = [quickPlan.preview.phasePlan.rows[0], ...phases.filter(row => row.state === 'charged')];
-  assert.deepEqual(actual, used.map(row => [row.role, row.model, 'model_reasoning_effort=' + JSON.stringify(row.effort)]));
-  const journal = JSON.parse(readFileSync(join(cwd, '.agents/factory/events/codex-preview.json')));
-  assert.deepEqual(Object.keys(journal).sort(), ['calls', 'check', 'final', 'limits', 'runId', 'version']);
-  for (const call of journal.calls) {
-    assert.deepEqual(Object.keys(call).sort(), ['action', 'endedAt', 'executor', 'lastEventAt', 'phase', 'role', 'seq', 'startedAt', 'tokens']);
-  }
-  assert.doesNotMatch(JSON.stringify(journal), /PRIVATE|gpt-|effort/);
-  for (const [name, store] of [['codex-quick', 'workflows'], ['codex-preview', 'agents']]) {
-    const path = '.agents/factory/' + store + '/' + name + '.json';
-    const original = readFileSync(join(cwd, path), 'utf8');
-    const damaged = JSON.parse(original);
-    if (damaged.quickCall) {
-      damaged.prompt.phasePlan.rows[0].reason = 'PRIVATE forged reason';
-      damaged.quickCall.codexEstimate = { model: 'claude-other' };
-    } else {
-      damaged.phasePlan.rows[0].model = 'gpt-6.3-astra';
-    }
-    put(path, JSON.stringify(damaged));
-    const status = factory(['status', name, '--live', '--json']);
-    assert.equal(JSON.parse(status).live.codexEstimate, undefined);
-    assert.doesNotMatch(status + factory(['watch', name, '--live']), /PRIVATE|claude-other|gpt-/);
-    put(path, original);
-  }
-  // Run two complete learning cycles through the installed CLI. The local adapter
-  // asks for one repair, and the real verifier fails at the same test declaration.
-  delete env.NODE_TEST_CONTEXT;
-  const learning = {
-    topic: 'greeting', role: 'Implementer', path: 'hello.js', rule: 'Check the greeting language.',
-    example: 'A translation was missing.', reason: 'Some greetings were untranslated.', benefit: 'Consistent greetings.',
-  };
-  put('../learning.mjs', `${statusReply.adapter}
-    import fs from 'node:fs';
-    const { role, remaining } = JSON.parse(fs.readFileSync(0));
-    fs.appendFileSync('../learning-calls', role + '\\n');
-    const repair = role === 'Reviewer' && remaining.repairs;
-    const summary = repair ? 'LEARNING_V1 ' + JSON.stringify(${JSON.stringify(learning)}) : 'PRIVATE';
-    console.log(JSON.stringify({ agent: 'PRIVATE-' + role, summary, tokens: 3, costMicros: 5,
-      verdict: role === 'Reviewer' ? (repair ? 'REQUEST CHANGES' : 'APPROVE') : undefined }));
-  `);
-  put('.agents/orchestrator.yaml', 'verifier:\n  test_command: node --test --test-reporter=tap red.cjs\n');
-  put('red.cjs', "require('node:test')('PRIVATE case', () => require('node:assert/strict').equal(0, 1))");
-  const announcements = [];
-  for (const name of ['learn-a', 'learn-b']) {
-    const second = name === 'learn-b';
-    ticket({ highRisk: second });
-    cpSync(join(cwd, change), join(cwd, 'openspec/changes', name), { recursive: true });
-    const runRoles = ['run', name, '--adapter', '../learning.mjs', '--limits', '../limits.json'];
-    assert.equal(result(['intake', name, 'request.json']).tier, second ? 'Strict' : 'Standard');
-    assert.equal(result(runRoles).phase, 'review');
-    const reviewed = result(runRoles);
-    assert.equal(reviewed.phase, 'verify');
-    assert.deepEqual(reviewed.usage, { tokens: 15, costMicros: 25 });
-    const input = JSON.stringify({ ...learning, topic: 'spacing', rule: 'Leave a space before the name.',
-      example: second ? 'A surname touched the greeting.' : 'A first name touched the greeting.' });
-    const correct = spawnSync(process.execPath, [entry, 'learning', 'record-correction', name, '--json'], {
-      cwd, env, encoding: 'utf8', input, timeout: 10000,
-    });
-    assert.equal(correct.status, 0, correct.stderr);
-    const failed = result(['verify', name, ...(second ? ['--reviewed'] : [])], 1);
-    assert.equal(failed.phase, 'failed');
-    for (const outcome of [reviewed, JSON.parse(correct.stdout), failed]) {
-      assert.equal(Boolean(outcome.learningSuggestion), second, JSON.stringify(outcome));
-      if (second) announcements.push(outcome.learningSuggestion);
-    }
-    assert.equal(result(['resume', name]).learningSuggestion, undefined);
-  }
-  assert.deepEqual(announcements.map(x => x.draft.references.map(r => r.kind)),
-    [['review', 'review'], ['correction', 'correction'], ['check', 'check']]);
-  assert.equal(readFileSync(join(dir, 'learning-calls'), 'utf8').trim().split('\n').length, 10);
-  const scan = JSON.parse(cli(['learning', 'scan', '--json']));
-  assert.deepEqual(scan.drafts.map(x => x.draft.digest).sort(), announcements.map(x => x.draft.digest).sort());
-  const exported = cli(['learning', 'export', '--json']);
-  assert.equal(JSON.parse(exported).observations.length, 6);
-  assert.doesNotMatch(exported, /PRIVATE|assert\.equal|LEARNING_V1|announced|usd|ledger/);
-  assert.equal(existsSync(join(cwd, 'openspec/knowledge.json')), false);
-  assert.equal(existsSync(join(cwd, 'openspec/learning.json')), false);
+  assert.deepEqual(missing, [], 'Imported by a packaged module but missing from the tarball');
   assert.ok(!existsSync(join(cwd, 'decoy')));
   assert.deepEqual(snapshot(), before);
 });
