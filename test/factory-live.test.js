@@ -81,6 +81,25 @@ test('Parallel planning events close by sequence even when completion order diff
   assert.deepEqual(calls.map(c => c.action), ['result-unknown', 'result-recorded', 'result-recorded']);
 });
 
+test('A call closes at the end time its caller knows, and at the present when that time cannot be right', t => {
+  const cwd = project(t);
+  let clock = 1_000_000;
+  t.mock.method(Date, 'now', () => clock);
+  const journal = live.openJournal(cwd, 'demo', 'ends');
+  journal.start({ repairs: 1 }, 'claude');
+  const ids = [1, 2, 3, 4, 5, 6].map(() => journal.callOpen('Architect', 'uncertain'));
+  clock += 5000;
+  journal.callClosed({ total: 1 }, ids[0], clock - 3000);
+  journal.callClosed({ total: 2 }, ids[1], clock - 9000);
+  journal.callClosed({ total: 3 }, ids[2], clock + 1);
+  journal.callUnknown(ids[3], clock - 1000);
+  journal.callUnknown(ids[4], 'soon');
+  journal.callClosed({ total: 6 }, ids[5], -1);
+  const calls = live.readLive(cwd, 'demo').journal.calls;
+  assert.deepEqual(calls.map(c => c.endedAt), [1_002_000, 1_005_000, 1_005_000, 1_004_000, 1_005_000, 1_005_000]);
+  assert.deepEqual(calls.map(c => c.lastEventAt), calls.map(c => c.endedAt));
+});
+
 test('1.1(1) the journal has a closed schema and states every token outcome', t => {
   const cwd = project(t);
   const journalOf = live.openJournal(cwd, 'demo', 'run-1');

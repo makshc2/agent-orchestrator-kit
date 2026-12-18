@@ -7,10 +7,12 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { currentPlan, designDigest, readPlan, runKit } from './factory.mjs';
 import { validDiagnostic } from '../bin/hooks/workflow/check-diagnostics.js';
-import { fingerprint } from '../bin/hooks/workflow/fingerprint.js';
+import { treeFingerprint } from '../bin/hooks/workflow/fingerprint.js';
 import { readVerifierConfig } from '../bin/hooks/workflow/evidence.js';
 
 const self = fileURLToPath(import.meta.url);
+// Marks an approval whose code digest is the content digest of codeSnapshot().
+export const APPROVAL_BASIS = 'content';
 const hash = value => createHash('sha256').update(value).digest('hex');
 function check(valid) {
   if (!valid) throw Error('Invalid Factory review evidence');
@@ -55,10 +57,12 @@ export function draft(dir) {
 // A reply that cannot become a review record. The reason is a fixed category and never quotes the reply.
 // A retryable reason means the reviewer may answer again; the plan itself is unchanged.
 export class SpecReviewRejected extends Error {
-  constructor(reason, retry = true) {
+  constructor(reason, retry = true, detail) {
     super('Spec review reply could not be accepted');
     this.reason = reason;
     this.retry = retry;
+    // Counts and task numbers only, never a word of the reply: it goes to the failure log and the status.
+    if (detail) this.detail = detail;
   }
 }
 
@@ -75,7 +79,13 @@ function reviewLines(summary, rows) {
   if (tasksOnly.length !== rows.length || !tasksOnly.every((line, index) => {
     const match = TASK_LINE.exec(line);
     return match[1] === rows[index][2] && match[3].trim();
-  })) throw new SpecReviewRejected('REVIEW_TASK_LINES');
+  })) {
+    const wrong = tasksOnly.findIndex((line, index) => TASK_LINE.exec(line)[1] !== rows[index]?.[2]);
+    const where = wrong >= 0 ? '; line ' + (wrong + 1) + ' is task ' + TASK_LINE.exec(tasksOnly[wrong])[1] + ', expected ' + (rows[wrong]?.[2] ?? 'none')
+      : tasksOnly.length < rows.length ? '; the reply ends before task ' + rows[tasksOnly.length][2] : '';
+    const cut = /\[truncated\]\s*$/.test(summary) ? '; the reply was cut at the length limit' : '';
+    throw new SpecReviewRejected('REVIEW_TASK_LINES', true, tasksOnly.length + ' of ' + rows.length + ' task lines' + where + cut);
+  }
   return tasksOnly;
 }
 
@@ -102,14 +112,16 @@ export function recordReview(cwd, name, dir, revision, reply, previous) {
   return approved ? readPlan(dir).digest : null;
 }
 
-// Keep the sync CLI boundary while using the verifier's async full snapshot.
+// Keep the sync CLI boundary while using the verifier's async content snapshot.
 if (process.argv[1] && resolve(process.argv[1]) === self) {
   const cwd = process.cwd();
-  const state = await fingerprint(cwd, process.argv[2], readVerifierConfig(cwd).options);
+  const state = await treeFingerprint(cwd, process.argv[2], readVerifierConfig(cwd).options);
   if (state.unstable || !state.digest) process.exitCode = 1;
   else process.stdout.write(state.digest);
 }
 
+// The digest of the project files, independent of git state, environment variables and PATH (see treeFingerprint).
+// Every code binding of the Factory (approval, local checks, diagnostics) is made from it.
 export function codeSnapshot(cwd, name) {
   const digest = execFileSync(process.execPath, [self, name], {
     cwd, encoding: 'utf8', timeout: 90000, stdio: ['ignore', 'pipe', 'ignore'],
@@ -243,6 +255,8 @@ export function closeVerification(dir) {
 
 // Both CLI resume and the live conductor consult the same saved approval.
 // No process id, role label or manually supplied --reviewed flag is a verdict.
+// An approval saved before the content digest (no basis) was bound to the environment of the process that made it, so
+// no other process could ever compare it. It keeps counting while everything else about it holds.
 export function currentApproval(cwd, name, agents, run) {
   try {
     const proof = agents?.approval;
@@ -253,6 +267,6 @@ export function currentApproval(cwd, name, agents, run) {
       && proof.attempt === agents.byRole.Reviewer.attempts && reviewer?.role === 'Reviewer'
       && reviewer.fingerprint === proof.fingerprint && !calls.slice(0, -1).some(c => c.fingerprint === proof.fingerprint)
       && currentPlan(join(cwd, 'openspec/changes', name), proof.plan)
-      && proof.code === codeSnapshot(cwd, name));
+      && (proof.basis !== APPROVAL_BASIS || proof.code === codeSnapshot(cwd, name)));
   } catch { return false; }
 }

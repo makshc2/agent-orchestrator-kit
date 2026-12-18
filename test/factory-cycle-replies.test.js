@@ -23,6 +23,8 @@ test('a spec review reply that cannot be recorded is asked for once more and its
     assert.equal(row.retry, true);
     assert.deepEqual([row.tokens, row.costMicros], [12, 10000]);
     assert.match(row.excerpt, words, scenario);
+    // Why a reply was refused is counted, not quoted: a number of lines and the first task that is wrong.
+    assert.equal(row.note, scenario === 'spec-retry' ? '0 of 2 task lines; the reply ends before task 1.1' : undefined, scenario);
     assert.equal(statSync(join(p.cwd, '.agents/factory/failures/demo.jsonl')).mode & 0o077, 0);
     assert.doesNotMatch(JSON.stringify(result), /PRIVATE_/, scenario);
     const status = p.run(['status', 'demo', '--json']);

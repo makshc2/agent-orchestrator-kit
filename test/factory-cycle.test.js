@@ -1,14 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { project, failureRows } from './fixtures/factory-cycle-project.js';
 import { captureBaseline, reviewBoundary, projectChecks, reviewFailures, PLANNING_REPAIRS } from '../scripts/factory-retries.mjs';
 import { readPlan } from '../scripts/factory.mjs';
-import { bindDiagnostic, codeSnapshot, currentDiagnostic, handoffContext } from '../scripts/factory-cycle.mjs';
+import { APPROVAL_BASIS, bindDiagnostic, codeSnapshot, currentApproval, currentDiagnostic, handoffContext } from '../scripts/factory-cycle.mjs';
 import { callOrder } from '../scripts/factory-phase-models.mjs';
 
 // Planning and approval. The fake provider, the project and the other cycle scenarios live in
@@ -112,15 +112,49 @@ test('one confirmation runs both reviews and full verification, keeps verdicts w
   assert.equal(p.run(['resume', 'demo']).phase, 'human-pr');
   assert.equal(p.resume().phase, 'human-pr');
   assert.deepEqual(p.calls(), expected);
+  // The hand-off holds whoever asks and whatever git does: another shell, staging and committing the same files.
+  const saved = () => JSON.parse(readFileSync(join(p.cwd, '.agents/factory/workflows/demo.json'), 'utf8')).phase;
+  const shell = { AW_OTHER_SHELL: '1', _: '/elsewhere', SHLVL: '7' };
+  assert.equal(p.run(['status', 'demo', '--json'], undefined, 0, shell).workflow.phase, 'human-pr');
+  assert.equal(p.run(['resume', 'demo'], undefined, 0, shell).phase, 'human-pr');
+  assert.equal(saved(), 'human-pr');
+  p.git('add', '-A');
+  assert.equal(p.run(['status', 'demo', '--json']).workflow.phase, 'human-pr');
+  p.git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'the finished work');
+  assert.equal(p.run(['status', 'demo', '--json'], undefined, 0, shell).workflow.phase, 'human-pr');
+  assert.equal(p.run(['resume', 'demo'], undefined, 0, shell).phase, 'human-pr');
+  assert.equal(saved(), 'human-pr');
+  assert.equal(p.resume().phase, 'human-pr');
+  assert.deepEqual(p.calls(), expected);
   p.put('hello.cjs', 'module.exports = "changed";\n');
   const status = p.run(['status', 'demo', '--json']);
   assert.equal(status.workflow.phase, 'inspect');
   assert.notEqual(status.operator.phase, 'human-pr');
+  assert.equal(p.run(['status', 'demo', '--json'], undefined, 0, shell).workflow.phase, 'inspect');
   const stale = p.resume(1);
   assert.equal(stale.phase, 'blocked');
   assert.notEqual(stale.operator.phase, 'human-pr');
   assert.notEqual(p.run(['status', 'demo', '--json']).workflow.phase, 'human-pr');
   assert.deepEqual(p.calls(), expected);
+});
+
+test('what the agents could not check is shown with the finished task, once, and never stops or changes it', t => {
+  const p = project(t, 'untested');
+  const result = p.approve();
+  assert.equal(result.phase, 'human-pr');
+  const expected = ['Dark mode — no browser here — open the page in dark mode.',
+    'Real login — no domain here — sign in from a domain machine.'];
+  assert.deepEqual(result.untested, expected);
+  // The person is told what is left and asked; nothing is done and nothing is withheld because of the list.
+  assert.match(result.message, /Not verified by the agent \(information only, nothing is blocked\):\n1\. Dark mode.*\n2\. Real login.*\nWill you check these yourself, or should I do what the agent asks/s);
+  assert.match(result.message, /Human PR review/);
+  assert.deepEqual(p.run(['status', 'demo', '--json']).agents.untested, expected);
+  assert.equal(p.run(['resume', 'demo']).phase, 'human-pr');
+  assert.deepEqual(p.calls(), ['plan', 'spec-review', 'implement', 'Reviewer', 'verify']);
+  // A task that reported nothing carries no list and no question.
+  const clean = project(t, 'approve').approve();
+  assert.equal(clean.untested, undefined);
+  assert.doesNotMatch(clean.message, /Not verified by the agent/);
 });
 
 test('a plan that fails its check after the last repair can be fixed by hand and continues without planning again', t => {
@@ -198,6 +232,45 @@ test('pre-existing edits are outside review only while unchanged and unstaged', 
   writeFileSync(join(cwd, '.gitignore'), 'changed');
   assert.equal(reviewBoundary(cwd, 'demo', imported), '');
   assert.throws(() => captureBaseline(cwd, 'demo', backup));
+});
+
+test('an approval follows the files; one saved before the content digest keeps counting while the rest of it holds', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'factory-approval-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const dir = join(cwd, 'openspec/changes/demo');
+  mkdirSync(join(dir, 'specs/demo'), { recursive: true });
+  mkdirSync(join(cwd, '.agents'), { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd });
+  const put = (file, text) => writeFileSync(join(cwd, file), text);
+  put('.agents/orchestrator.yaml', 'verifier:\n  test_command: node check.cjs\n');
+  put('hello.cjs', 'one');
+  for (const file of ['proposal.md', 'design.md', 'apply-notes.md', 'specs/demo/spec.md']) writeFileSync(join(dir, file), 'Plan');
+  writeFileSync(join(dir, 'review.md'), 'Verdict: APPROVE\n');
+  writeFileSync(join(dir, 'tasks.md'), '- [x] 1.1 Done\n- [x] 1.2 [factory-verify] Verify');
+  const { digest } = readPlan(dir);
+  const run = { digest, startedAt: 7 };
+  const approved = code => ({
+    phase: 'verify', approvedDigest: digest, plan: { startedAt: 7 }, byRole: { Reviewer: { attempts: 3 } },
+    taskBudget: { calls: [{ role: 'Reviewer', fingerprint: 'f1' }] },
+    approval: { plan: digest, code, fingerprint: 'f1', attempt: 3, basis: APPROVAL_BASIS },
+  });
+  const agents = approved(codeSnapshot(cwd, 'demo'));
+  assert.equal(currentApproval(cwd, 'demo', agents, run), true);
+  // The same files staged and committed are the same code.
+  execFileSync('git', ['add', '-A'], { cwd });
+  execFileSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'x'], { cwd });
+  assert.equal(currentApproval(cwd, 'demo', agents, run), true);
+  put('hello.cjs', 'two');
+  assert.equal(currentApproval(cwd, 'demo', agents, run), false);
+  put('hello.cjs', 'one');
+  assert.equal(currentApproval(cwd, 'demo', agents, run), true);
+  // Without the basis the digest came from another process and cannot be compared; the other conditions still decide.
+  const legacy = approved('0'.repeat(64));
+  delete legacy.approval.basis;
+  assert.equal(currentApproval(cwd, 'demo', legacy, run), true);
+  assert.equal(currentApproval(cwd, 'demo', { ...legacy, approvedDigest: 'f'.repeat(64) }, run), false);
+  assert.equal(currentApproval(cwd, 'demo', { ...legacy, phase: 'Implementer' }, run), false);
+  assert.equal(currentApproval(cwd, 'demo', approved('0'.repeat(64)), run), false, 'a stale content digest counts when it has the basis');
 });
 
 test('resumed diagnostics require the current plan, code, round, inventory and last attempt', t => {

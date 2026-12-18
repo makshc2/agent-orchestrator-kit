@@ -25,26 +25,29 @@ const consumers = {
   workflow: ['agents', 'prompt', ':workflow', ':learning', ':status', ':design', ':codex-adapter',
     ':agents', ':task-budget', ':consumer-cli', 'test/learning-cli.test.js', 'test/affected-tests.test.js'],
   'prompt-plan': ['prompt', ':prompt', ':phase-models'],
-  'phase-models': ['projection', 'discovery', 'agents', 'analysis', 'codex-adapter', 'prompt-plan', 'prompt', 'providers', 'task-budget', 'usd', 'workflow',
+  'phase-models': ['projection', 'discovery', 'agents', 'analysis', 'codex-adapter', 'prompt-plan', 'prompt', 'providers', 'task-budget', 'usd', 'workflow', 'design-agent',
     ':phase-models', ':workflow', ':live-cli', ':status', ':live', ':consumer-cli', ':task-budget'],
   auth: ['providers', 'prompt-plan', 'prompt', 'agents', 'codex-adapter', ':auth'],
-  timeout: ['retries', 'auth', 'analysis', 'agents', 'providers', 'prompt', 'codex-adapter'],
+  timeout: ['retries', 'auth', 'analysis', 'agents', 'providers', 'prompt', 'codex-adapter', 'design-agent'],
   discovery: [':status', ':live-cli', ':consumer-cli'],
   projection: ['agents', 'prompt', 'prompt-plan', 'live', ':phase-models', ':task-budget', ':live-cli'],
   retries: ['projection', 'agents', 'status', 'prompt-plan', 'phase-models', 'task-budget', 'usd', ...cycleTests],
   cycle: ['agents', 'status', 'workflow', ...cycleTests],
   prompt: [...cycleTests, ':prompt', ':consumer-cli', ':design'],
-  design: ['prompt-plan', 'prompt', ':design'],
+  design: ['prompt-plan', 'prompt', 'design-agent', ':design'],
+  'design-agent': ['prompt', ':design', ':codex-adapter'],
   figma: ['design'],
   agents: ['prompt', ':agents', ':consumer-cli', ':live-cli', ':provider-routing', ':status', ':task-budget', ':codex-adapter'],
   analysis: ['agents'],
-  providers: ['analysis', 'agents', 'prompt', 'prompt-plan', ':providers', ':codex-adapter'],
+  providers: ['analysis', 'agents', 'prompt', 'prompt-plan', 'design-agent', ':providers', ':codex-adapter'],
   'codex-adapter': ['providers', 'agents', ':codex-adapter'],
   'analysis-reply': ['providers', 'agents', 'codex-adapter', 'task-budget', ':providers'],
   'explicit-files': ['providers', ':explicit-files'],
-  'failure-log': ['agents', 'status', ':failure-log'],
+  'failure-log': ['agents', 'status', 'design-agent', ':failure-log'],
   'task-name': ['prompt-plan', ':task-name'],
   'task-budget': ['discovery', 'status', 'workflow', 'prompt-plan', 'agents', ':task-budget'],
+  targets: ['prompt-plan', ':targets'],
+  untested: ['agents', 'status', ':untested'],
   usd: ['status', 'agents', 'prompt', 'prompt-plan', ':spend-attribution'],
   // learning-store.makeObservation calls validName from factory-status.
   status: ['discovery', 'test/learning-store.test.js', 'test/learning.test.js', 'workflow', 'agents', 'prompt-plan', 'prompt', ':status', ':live', ':learning', ':provider-routing',
@@ -71,7 +74,7 @@ gate-check-config-parser-and-src-glob historical-spend hooks-adapters hooks-bind
 hooks-delivery hooks-install hooks-integration hooks-recovery hooks-skills hooks-store
 hooks-workflow-cli hooks-workflow-completion hooks-workflow-contract hooks-workflow-integration
 hooks-workflow-outcomes hooks-workflow-owned-sync hooks-workflow-policy-wiring hooks-workflow-scope
-hooks-workflow-scoped-jobs hooks-workflow-verification-evidence
+hooks-workflow-scoped-jobs hooks-workflow-tree-fingerprint hooks-workflow-verification-evidence
 hooks-workflow-worker instruction-mirrors instruction-text-consistency learning-ledger
 ledger-directory-access metrics-ledger-integrity metrics-readable opsx-quick
 profile-tests project-knowledge remove-metrics-self-report restore-recovery-briefing

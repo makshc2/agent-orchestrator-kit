@@ -426,6 +426,33 @@ test('an analysis may be longer than a review, and both are cut instead of refus
   assert.match(reviewReplySchema.properties.summary.description, /At most 4096 characters/);
 });
 
+// The reviewer of 2026-12-18 answered with 16 task lines and 4.4 thousand characters. The plain cut at the limit removed
+// the last task, the reply was rejected for a missing line and the paid review was lost.
+test('a spec review longer than its limit keeps every task line: passing lines give way first, blockers last', () => {
+  const rows = Array.from({ length: 16 }, (_, index) => {
+    const id = Math.floor(index / 4) + 1 + '.' + (index % 4 + 1);
+    const blocker = [5, 9].includes(index);
+    return [id, blocker ? '✗' : '✓', (blocker ? 'Блокер: ' : 'Добре: ') + (blocker ? 'б'.repeat(600) : 'д'.repeat(250 + index))];
+  });
+  const table = rows.map(([id, mark, words]) => id + ' | ' + mark + ' | ' + words).join('\n');
+  assert.ok(table.length > 4096);
+  const fitted = normalizeReviewReply({ summary: table, verdict: 'REQUEST CHANGES' });
+  assert.equal(fitted.verdict, 'REQUEST CHANGES');
+  assert.ok(fitted.summary.length <= 4096);
+  assert.ok(!fitted.summary.includes('[truncated]'));
+  const lines = fitted.summary.split('\n');
+  assert.deepEqual(lines.map(line => line.slice(0, 7)), rows.map(([id, mark]) => id + ' | ' + mark));
+  assert.deepEqual(lines.filter(line => line.includes('✗')), rows.filter(row => row[1] === '✗').map(([id, mark, words]) => id + ' | ' + mark + ' | ' + words));
+  assert.ok(lines.filter(line => line.includes('✓')).every(line => line.endsWith('…') || line.length < 270));
+  // A table that fits is not touched, and so is a reply that is not a table: those keep the plain cut.
+  assert.equal(normalizeReviewReply({ summary: rows.slice(0, 3).map(([id, mark, words]) => id + ' | ' + mark + ' | ' + words).join('\n'), verdict: 'APPROVE' }).summary.includes('…'), false);
+  const prose = normalizeReviewReply({ summary: 'ж'.repeat(5000), verdict: 'APPROVE' });
+  assert.ok(prose.summary.endsWith('\n[truncated]') && prose.summary.length === 4096);
+  // Too many tasks for even the shortest lines: nothing can keep them all, so the plain cut applies.
+  const crowd = Array.from({ length: 150 }, (_, index) => '1.' + (index + 1) + ' | ✓ | ' + 'ц'.repeat(60)).join('\n');
+  assert.ok(normalizeReviewReply({ summary: crowd, verdict: 'APPROVE' }).summary.endsWith('\n[truncated]'));
+});
+
 // Only the CLI metadata is real. The local wrapper supplies an anonymous
 // session and a valid role answer, never the original prompt or answer.
 test('versioned CLI samples retain cache categories without fabricating a total or a price', t => {

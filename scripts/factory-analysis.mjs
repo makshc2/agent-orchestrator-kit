@@ -48,7 +48,9 @@ function requestsForSlots(route, request) {
   return slots.map((slot, i) => ({ ...request[i], slot }));
 }
 
-export function analyze(route, request, { cwd, timeout, onFailure }) {
+// `onEnd(slot, at)` tells when one analysis really ended. The batch returns all three together, so this is the only way
+// to give each call its own end time and duration in the journal.
+export function analyze(route, request, { cwd, timeout, onFailure, onEnd }) {
   timeout = providerTimeout(timeout);
   const child = spawnTimed(process.execPath, [coordinator, 'batch'], {
     cwd, input: JSON.stringify({ route, request, timeout }), encoding: 'utf8',
@@ -56,8 +58,10 @@ export function analyze(route, request, { cwd, timeout, onFailure }) {
   });
   if (child.error?.code === 'ETIMEDOUT') onFailure?.({ reason: 'ETIMEDOUT', exitCode: null });
   if (child.error || child.status !== 0) return slots.map(() => null);
-  const replies = JSON.parse(child.stdout);
+  const parsed = JSON.parse(child.stdout);
+  const replies = Array.isArray(parsed) ? parsed : parsed?.replies;
   if (!Array.isArray(replies) || replies.length !== slots.length) throw Error('Invalid analysis result');
+  replies.forEach((_, index) => onEnd?.(index + 1, Array.isArray(parsed?.ends) ? parsed.ends[index] : null));
   return replies.map((reply, index) => {
     if (!reply?.diagnostic) return reply;
     onFailure?.({ slot: index + 1, ...reply.diagnostic }, reply.excerpt);
@@ -73,8 +77,11 @@ if (process.argv[1] && resolve(process.argv[1]) === coordinator) {
       process.stdout.write(JSON.stringify(result));
     } else if (process.argv[2] === 'batch') {
       const requests = requestsForSlots(route, request);
-      const results = await Promise.allSettled(requests.map(item => worker(route, item, timeout)));
-      process.stdout.write(JSON.stringify(results.map(result => result.status === 'fulfilled' ? result.value : null)));
+      const ends = requests.map(() => null);
+      const results = await Promise.allSettled(requests.map(async (item, index) => {
+        try { return await worker(route, item, timeout); } finally { ends[index] = Date.now(); }
+      }));
+      process.stdout.write(JSON.stringify({ replies: results.map(result => result.status === 'fulfilled' ? result.value : null), ends }));
     } else process.exitCode = 1;
   } catch (error) {
     if (process.argv[2] === 'worker' && error.diagnostic) {

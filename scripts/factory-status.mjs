@@ -14,6 +14,7 @@ import {
 } from './factory-task-budget.mjs';
 import { codexEstimate, quickEstimate, spending } from './factory-usd.mjs';
 import { readFailures } from './factory-failure-log.mjs';
+import { finalUntested } from './factory-untested.mjs';
 
 export const INSTALLED_PREFIX = 'npx agent-orchestrator-kit factory ';
 export const SCRIPT_PREFIX = 'node scripts/factory-workflow.mjs ';
@@ -512,6 +513,8 @@ function agentStatus(run) {
     reserved: role => AGENT_ROLES.includes(role), repairs: count, planningRepairs: count,
   });
   if (record(run.usage)) report.usage = pick(run.usage, counters);
+  const untested = finalUntested(run);
+  if (untested.length && run.phase === 'verify') report.untested = untested;
   if (record(run.byRole)) report.byRole = Object.fromEntries(AGENT_ROLES.filter(role => record(run.byRole[role]))
     .map(role => [role, pick(run.byRole[role], { attempts: count, ...counters })]));
   return report;
@@ -622,6 +625,13 @@ export function reportFromSnapshot(name, found, command, options) {
       && [design.assets, design.warnings].every(n => Number.isSafeInteger(n) && n >= 0)) {
     report.design = { source: design.source, brief: 'openspec/changes/' + name + '/design-brief.md',
       assets: design.assets, warnings: design.warnings };
+    // What the design agent's call used. It is outside the run's own totals and was taken off the run ceiling.
+    const agent = design.agent;
+    if (record(agent) && ['codex', 'claude', 'cursor'].includes(agent.executor)
+        && ['tokens', 'costMicros'].every(key => agent[key] === null || count(agent[key])) && count(agent.timeMs) && count(agent.takenMicros)) {
+      const { executor, tokens, costMicros, timeMs, takenMicros } = agent;
+      report.design.agent = { executor, tokens, costUsd: costMicros === null ? null : costMicros / 1e6, timeMs, ceilingTakenUsd: takenMicros / 1e6 };
+    }
   }
   const estimate = report.agents?.phase && report.workflow?.phase && ['Standard', 'Strict'].includes(workflow.tier)
     ? withProcessProof(codexEstimate(agents, workflow), running) : undefined;

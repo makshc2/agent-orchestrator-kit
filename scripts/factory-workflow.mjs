@@ -90,6 +90,18 @@ function save(file, state) {
   renameSync(tmp, file);
 }
 
+// What the design agent's call used, kept with the design. Counts only: no text from the provider is stored.
+function designAgentRecord(value) {
+  const meter = n => n === null || (Number.isSafeInteger(n) && n >= 0);
+  const keys = ['executor', 'tokens', 'costMicros', 'timeMs', 'takenMicros'];
+  if (!value || typeof value !== 'object' || Object.keys(value).length !== keys.length || !keys.every(key => Object.hasOwn(value, key))
+      || !['codex', 'claude', 'cursor'].includes(value.executor) || !meter(value.tokens) || !meter(value.costMicros)
+      || !meter(value.timeMs) || value.timeMs === null || !meter(value.takenMicros) || value.takenMicros === null) {
+    throw Error('Invalid design agent record');
+  }
+  return Object.fromEntries(keys.map(key => [key, value[key]]));
+}
+
 function checkQuickCheckpoint(state) {
   const { prompt, quickCall } = state;
   // Legacy Quick prompts store limits directly. Nested limits require a schedule
@@ -283,7 +295,8 @@ export function workflow([action, name, ...args], {
       if (design) {
         const digest = designDigest(join(cwd, 'openspec/changes', name));
         if (!digest) throw Error('Missing captured design');
-        state.design = { source: design.source, assets: design.assets, warnings: design.warnings.length, digest };
+        state.design = { source: design.source, assets: design.assets, warnings: design.warnings.length, digest,
+          ...(design.agent && { agent: designAgentRecord(design.agent) }) };
       }
       if (Object.hasOwn(prompt, 'limits') || Object.hasOwn(prompt, 'phasePlan') || Object.hasOwn(prompt, 'analysisDecision')) {
         analysisConsent(state, normalizeLimits(prompt.limits));
@@ -328,6 +341,14 @@ export function workflow([action, name, ...args], {
   const expected = interrupted ? nextAttempt(state.reservation) : state.success;
   if (positive(expected) && record.attempts === expected && record.passed === true && taskStatus(cwd, name) === 'missing') {
     return finish('inspect', 'Inspect missing tasks', true, 'tasks-missing');
+  }
+  // A finished hand-off stays finished while the approved code and plan are unchanged. The evidence report below also
+  // binds the git HEAD and the environment of the asking process, so a commit or another shell must not withdraw it.
+  if (cycle && !interrupted && state.phase === 'human-pr' && positive(expected) && record.attempts === expected
+      && record.passed === true && record.planDrift === false && positive(record.startedAt)
+      && taskStatus(cwd, name) === 'done' && currentPlan(changeDir, record.digest)
+      && currentApproval(cwd, name, agents, state.run)) {
+    return finish('human-pr', 'Human PR review');
   }
   if (fresh(record, expected)) {
     state.success = expected;

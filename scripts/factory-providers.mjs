@@ -12,7 +12,7 @@ import { providerExecutable } from './factory-auth.mjs';
 export { installedProviders } from './factory-auth.mjs';
 import { supportedPair } from './factory-phase-models.mjs';
 import { explicitReadRules } from './factory-explicit-files.mjs';
-import { analysisReplySchema, normalizeAnalysisReply, normalizeReviewReply, parseAnalysisReply, reviewReplySchema } from './factory-analysis-reply.mjs';
+import { analysisReplySchema, designReplySchema, normalizeAnalysisReply, normalizeReviewReply, parseAnalysisReply, reviewReplySchema } from './factory-analysis-reply.mjs';
 
 const codex = fileURLToPath(new URL('./factory-codex-adapter.mjs', import.meta.url));
 const roles = ['Architect', 'Implementer', 'Reviewer'];
@@ -85,7 +85,7 @@ function invocation(route, request, cwd, analysis, env) {
   if (provider === 'claude') {
     args.push('--no-session-persistence', '--safe-mode', '--permission-prompts', 'none');
     if (review || analysis) args.push('--tools', 'Read,Grep,Glob');
-    if (analysis) args.push('--json-schema', JSON.stringify(analysisReplySchema));
+    if (analysis) args.push('--json-schema', JSON.stringify(request.kind === 'design' ? designReplySchema : analysisReplySchema));
     if (review && !analysis) args.push('--json-schema', JSON.stringify(reviewReplySchema));
     const allowed = [];
     if (request.role === 'Architect' && (request.operation === 'plan' || request.proposals !== undefined)) {

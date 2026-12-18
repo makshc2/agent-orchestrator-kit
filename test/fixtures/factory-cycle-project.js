@@ -64,6 +64,7 @@ function claude(scenario) {
         if (scenario !== 'unfinished') put('tasks.md', read('tasks.md').replace('[ ] 1.1', '[x] 1.1'));
       }
     } else put('tasks.md', read('tasks.md').replace('[ ] 1.1', '[x] 1.1'));
+    if (scenario === 'untested') answer.summary = 'Implemented.\nNOT_TESTED_V1 Dark mode — no browser here — open the page in dark mode.';
   } else if (step === 'Reviewer') {
     const asked = calls.filter(call => call === 'Reviewer').length;
     if (asked) fs.writeFileSync('../review-previous-' + asked, previous ?? '');
@@ -75,6 +76,10 @@ function claude(scenario) {
       answer.verdict = 'REQUEST CHANGES';
       answer.summary = 'Return the greeting instead of the audience.';
     } else answer.verdict = 'APPROVE';
+    if (scenario === 'untested') {
+      answer.summary = 'Looks right.\nNOT_TESTED_V1 Real login — no domain here — sign in from a domain machine.\n'
+        + 'NOT_TESTED_V1 dark mode — no browser here — open the page in dark mode.';
+    }
     // A reply that is no verdict: prose without any result, or a verdict nobody defined.
     const unusable = scenario === 'code-always' || (scenario === 'code-twice' ? asked < 2
       : ['code-prose', 'code-verdict', 'code-checks'].includes(scenario) && !asked);
@@ -146,9 +151,10 @@ export function project(t, scenario, tier = 'Standard') {
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture');
   const calls = () => existsSync(join(dir, 'calls')) ? readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n') : [];
   const read = file => readFileSync(join(cwd, 'openspec/changes/demo', file), 'utf8');
-  function run(args, input, expected = 0) {
+  // `other` adds environment variables: an operator asks from another shell than the one that ran the task.
+  function run(args, input, expected = 0, other = {}) {
     const child = spawnSync(process.execPath, [join(root, 'bin/agent-orchestrator.js'), 'factory', ...args], {
-      cwd, env, encoding: 'utf8', input: JSON.stringify(input), timeout: 90000,
+      cwd, env: { ...env, ...other }, encoding: 'utf8', input: JSON.stringify(input), timeout: 90000,
     });
     assert.equal(child.status, expected, [args.join(' '), child.error, child.stderr, child.stdout, calls()].join('\n'));
     if (args[0] === 'verify' && expected === 1) {
@@ -165,7 +171,7 @@ export function project(t, scenario, tier = 'Standard') {
   assert.deepEqual(calls(), []);
   const approve = code => run(prompt, { ...preview.request, confirm: preview.confirmation }, code);
   const resume = code => run([...prompt, '--continue', 'demo'], undefined, code);
-  return { approve, calls, read, run, resume, put, cwd, previous: () => readFileSync(join(dir, 'previous'), 'utf8'),
+  return { approve, calls, read, run, resume, put, cwd, git, previous: () => readFileSync(join(dir, 'previous'), 'utf8'),
     outside: file => readFileSync(join(dir, file), 'utf8') };
 }
 

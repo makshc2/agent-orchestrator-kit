@@ -256,7 +256,8 @@ export async function currentNarrowTools(refs, projectDir, env = process.env) {
   }
 }
 
-async function snapshot(projectDir, changeId, options, env, readTestCommand) {
+// What counts as a project input, shared by the full verification snapshot and the content-only one.
+function inputRules(changeId, options) {
   const progress = 'openspec/changes/' + changeId + '/';
   const tasks = progress + 'tasks.md';
   const ignored = new Set(PROGRESS_NAMES.map(name => progress + name));
@@ -264,18 +265,15 @@ async function snapshot(projectDir, changeId, options, env, readTestCommand) {
   const excluded = path => ignored.has(path) || path === '.git' || path.startsWith('.git/') || toolCache(path)
     || path === '.agents/.hook-state' || path.startsWith('.agents/.hook-state/')
     || outputs.some(output => path === output || path.startsWith(output + '/'));
-  const head = readHead(projectDir);
-  const index = indexEntries(projectDir, tasks, excluded);
-  const others = gitPaths(projectDir, ['--others', '--exclude-standard']).filter(path => !excluded(path));
-  const config = resolve(projectDir, '.agents/orchestrator.yaml');
-  const command = readTestCommand(optional(() => readFileSync(config, 'utf8')));
-  const tools = toolPaths(projectDir, toolNames(command), env);
-  const paths = new Set([...index.map(([path]) => path), ...others, ...(options.ignoredInputs ?? []), tasks]);
+  return { progress, tasks, excluded };
+}
+
+// The files to read: every listed path, plus the package manifests and node_modules next to them.
+function inputRoots(projectDir, paths, roots) {
   const dirs = new Set(['.']);
   for (const path of paths) {
     for (let dir = dirname(path); !dirs.has(dir) && dir !== dirname(dir); dir = dirname(dir)) dirs.add(dir);
   }
-  const roots = new Set([config, ...tools.filter(Boolean)]);
   for (const path of paths) roots.add(resolve(projectDir, path));
   for (const dir of dirs) {
     if (dir.split('/').includes('node_modules')) continue;
@@ -284,6 +282,19 @@ async function snapshot(projectDir, changeId, options, env, readTestCommand) {
       if (lstatSync(path, { throwIfNoEntry: false })) roots.add(path);
     }
   }
+  return roots;
+}
+
+async function snapshot(projectDir, changeId, options, env, readTestCommand) {
+  const { progress, tasks, excluded } = inputRules(changeId, options);
+  const head = readHead(projectDir);
+  const index = indexEntries(projectDir, tasks, excluded);
+  const others = gitPaths(projectDir, ['--others', '--exclude-standard']).filter(path => !excluded(path));
+  const config = resolve(projectDir, '.agents/orchestrator.yaml');
+  const command = readTestCommand(optional(() => readFileSync(config, 'utf8')));
+  const tools = toolPaths(projectDir, toolNames(command), env);
+  const paths = new Set([...index.map(([path]) => path), ...others, ...(options.ignoredInputs ?? []), tasks]);
+  const roots = inputRoots(projectDir, paths, new Set([config, ...tools.filter(Boolean)]));
   const environment = sha256(JSON.stringify(Object.keys(env).sort()
     .filter(name => name !== PROOF_MARKER && env[name] !== undefined)
     .map(name => [name, String(env[name])])));
@@ -325,5 +336,48 @@ export async function fingerprint(projectDir, changeId, options = {}, env = proc
     return { ...second, unstable, ...(unstable && { changed: changedPaths(first, second) }) };
   } catch {
     return { unstable: true, digest: null, head: null, environment: null, tasksDigest: null, handoffDigest: null };
+  }
+}
+
+// The content of the project and nothing else: no git state (HEAD, staged blobs), no environment variables, no tools
+// found on PATH, no Node version. A Factory approval is bound to this digest. The same files must keep it when they
+// are staged or committed, or when another shell, terminal or toolchain asks; only an edit of a file may change it.
+async function treeSnapshot(projectDir, changeId, options) {
+  const { progress, tasks, excluded } = inputRules(changeId, options);
+  const listed = [...gitPaths(projectDir, []), ...gitPaths(projectDir, ['--others', '--exclude-standard'])];
+  const paths = new Set([...listed.filter(path => !excluded(path)), ...(options.ignoredInputs ?? []), tasks]);
+  const config = resolve(projectDir, '.agents/orchestrator.yaml');
+  const roots = inputRoots(projectDir, paths, new Set([config]));
+  // A path inside the project is named relative to it, so moving the folder does not change the digest.
+  const name = path => {
+    const rel = relative(projectDir, path).split(sep).join('/');
+    return rel === '' || rel.startsWith('..') ? path : rel;
+  };
+  // A file that is not there adds nothing, whether or not git still lists it.
+  const entries = (await walk(projectDir, roots, tasks, excluded)).filter(([, value]) => value !== null)
+    .map(([path, value]) => [name(path), value]);
+  const settings = Object.keys(options).sort().map(key => [key, options[key]]);
+  const raw = path => {
+    const file = resolve(projectDir, path);
+    if (!optional(() => lstatSync(file))) return null;
+    if (!statSync(file).isFile()) throw new Error('Invalid progress file');
+    return sha256(readFileSync(file));
+  };
+  return {
+    digest: sha256(JSON.stringify({ scope: 'tree', entries, settings })),
+    files: Object.fromEntries(entries.map(([path, value]) => [path, sha256(JSON.stringify(value)).slice(0, 12)])),
+    tasksDigest: raw(tasks),
+    handoffDigest: raw(progress + 'handoff.md'),
+  };
+}
+
+export async function treeFingerprint(projectDir, changeId, options = {}) {
+  try {
+    const first = await treeSnapshot(projectDir, changeId, options);
+    const second = await treeSnapshot(projectDir, changeId, options);
+    const unstable = JSON.stringify(first) !== JSON.stringify(second);
+    return { ...second, unstable, ...(unstable && { changed: changedPaths(first, second) }) };
+  } catch {
+    return { unstable: true, digest: null, files: null, tasksDigest: null, handoffDigest: null };
   }
 }

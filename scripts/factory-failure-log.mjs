@@ -36,7 +36,7 @@ export function logFailure(cwd, name, entry) {
       exitCode: Number.isSafeInteger(entry.exitCode) ? entry.exitCode : undefined,
       deniedTools: tools.length ? tools : undefined,
       tokens: whole(entry.tokens), costMicros: whole(entry.costMicros),
-      phase: clean(entry.phase, 40), excerpt: clean(entry.excerpt, 1500),
+      phase: clean(entry.phase, 40), excerpt: clean(entry.excerpt, 1500), note: clean(entry.note, 200),
       paths: Array.isArray(entry.paths) ? entry.paths.map(path => clean(path, 200)).filter(Boolean).slice(0, 20) : undefined,
     };
     mkdirSync(dir, { recursive: true, mode: 0o700 });

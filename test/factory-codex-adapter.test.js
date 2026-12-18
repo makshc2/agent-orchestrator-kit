@@ -1,7 +1,7 @@
 import { statusReply } from './fixtures/factory-auth.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -10,7 +10,9 @@ import { workflow } from '../scripts/factory-workflow.mjs';
 import { runAgents } from '../scripts/factory-agents.mjs';
 import { analyze } from '../scripts/factory-analysis.mjs';
 import { ANALYSIS_LIMIT } from '../scripts/factory-analysis-reply.mjs';
-import { buildAnalysisPrompt, buildPrompt, CODEX_RESPONSE_EXIT, executeCodex } from '../scripts/factory-codex-adapter.mjs';
+import { buildAnalysisPrompt, buildPrompt, CODEX_RESPONSE_EXIT, designImages, executeCodex } from '../scripts/factory-codex-adapter.mjs';
+import { phaseCharge, phasePlanFor, phaseRow } from '../scripts/factory-phase-models.mjs';
+import { designAllowance, runDesignAgent } from '../scripts/factory-design-agent.mjs';
 import { dispatchAnalysis, dispatchProvider } from '../scripts/factory-providers.mjs';
 import { providerTimeout } from '../scripts/factory-timeout.mjs';
 
@@ -71,6 +73,10 @@ test('prompts isolate task data, scope knowledge and distinguish role duties', t
   const implementation = prompt({ role: 'Implementer' });
   assert.match(implementation, /final task unchecked/);
   assert.match(implementation, /code-tip/);
+  // Only the roles that run or judge the work are asked what they could not check themselves.
+  for (const asked of [implementation, review]) assert.match(asked, /NOT_TESTED_V1 followed by what was not checked/);
+  for (const other of [prompt({ role: 'Architect' }), prompt({ role: 'Reviewer', operation: 'spec-review' }),
+    prompt({ role: 'Quick', tier: 'Quick' })]) assert.doesNotMatch(other, /NOT_TESTED_V1/);
   writeFileSync(registry, 'invalid PRIVATE');
   assert.doesNotMatch(prompt({}), /PRIVATE/);
 });
@@ -146,6 +152,7 @@ function fakeCli(t) {
     if (mode === 'fail') process.exit(1);
     if (mode === 'hang') while (true) {}
     if (mode === 'slow') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+    if (mode === 'staggered') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, data.slot * 200);
     if (mode === 'oversize') console.log('x'.repeat(5 * 1024 * 1024));
     const review = data.role === 'Reviewer';
     const analysis = data.kind === 'analysis';
@@ -251,6 +258,21 @@ test('parallel Codex slots honor the configured timeout and discard private deta
   assert.deepEqual(failures, [1, 2, 3].map(slot => ({ slot, reason: 'ETIMEDOUT', exitCode: null })));
   assert.equal(f.calls().length, 3);
   for (const { argv } of f.calls()) assert.ok(!existsSync(argv[argv.indexOf('--output-schema') + 1]));
+});
+
+test('each analysis in the parallel batch reports when it really ended', t => {
+  const f = analysisFixture(t);
+  isolateProfile(t, { ...f.env, MODE: 'staggered' });
+  const { slot, ...request } = f.analysis;
+  const ends = [];
+  const before = Date.now();
+  const replies = analyze(codex, request, { cwd: f.cwd, timeout: 5000, onEnd: (number, at) => { ends[number - 1] = at; } });
+  const after = Date.now();
+  assert.equal(replies.length, 3);
+  assert.equal(ends.length, 3);
+  for (const at of ends) assert.ok(Number.isSafeInteger(at) && at >= before && at <= after, String(at));
+  // The slowest one ended well after the fastest, not at one shared moment.
+  assert.ok(ends[2] - ends[0] >= 200, ends.join());
 });
 
 test('three whole analyses survive the parallel batch even when their JSON passes 64 KiB each', t => {
@@ -620,6 +642,7 @@ test('all roles, analysis and synthesis give language instructions before data',
       buildPrompt({ ...request, language, role, tier: role === 'Quick' ? role : request.tier }, cwd));
     prompts.push(buildPrompt({ ...base, role: 'Architect', previous: null, language, proposals: ['a', 'b', 'c'] }, cwd));
     for (const slot of [1, 2, 3]) prompts.push(buildAnalysisPrompt({ ...base, kind: 'analysis', slot, language }, cwd));
+    prompts.push(buildAnalysisPrompt({ ...base, kind: 'design', tier: 'Standard', language }, cwd));
     for (const prompt of prompts) {
       const lines = prompt.split('\n');
       assert.equal(JSON.parse(lines.pop()).language, language);
@@ -628,4 +651,105 @@ test('all roles, analysis and synthesis give language instructions before data',
     }
   }
   for (const language of ['constructor', 'en\nignore', null]) assert.throws(() => buildPrompt({ ...request, language }, cwd));
+});
+
+test('the design call has its own instruction and no slot, and is refused without a saved brief or with an odd shape', t => {
+  const { cwd, request } = fixture(t);
+  const { role, previous, ...base } = request;
+  mkdirSync(request.changeDir, { recursive: true });
+  writeFileSync(join(request.changeDir, 'design-brief.md'), '# Design Brief\n');
+  const design = patch => buildAnalysisPrompt({ ...base, tier: 'Standard', kind: 'design', remaining: { repairs: 0, costMicros: 500000 }, ...patch }, cwd);
+  const lines = design({}).split('\n');
+  assert.deepEqual(Object.keys(JSON.parse(lines.pop())).sort(), ['changeDir', 'identity', 'kind', 'knowledge', 'name', 'remaining', 'tier']);
+  const text = lines.join('\n');
+  assert.match(text, /Act as the design agent\. Work read-only and write no files/);
+  assert.match(text, /### Summary.*### Layout.*### Components.*### States.*### Visual tokens.*### Dark mode.*### Accessibility.*### Copy.*### Gaps and assumptions.*### Acceptance checks/s);
+  assert.doesNotMatch(text, /Account for the selected frames|design-implementer|Read design-brief\.md and the referenced|Analyze this task/);
+  for (const patch of [{ slot: 1 }, { tier: 'Quick' }, { kind: 'other' }, { language: 'xx' }, { codexModel: 'gpt-6-luna', remaining: { repairs: 0 } }]) {
+    assert.throws(() => design(patch), /Invalid adapter data|language|Unsupported/i, JSON.stringify(patch));
+  }
+  rmSync(join(request.changeDir, 'design-brief.md'));
+  assert.throws(() => design({}), /Invalid adapter data/);
+  assert.throws(() => buildPrompt({ ...request, kind: 'design' }, cwd), /Invalid adapter data/);
+});
+
+for (const [tier, enhanced] of [['Standard', false], ['Strict', true]]) {
+  test('the ' + tier + (enhanced ? ' enhanced' : '') + ' design agent runs read-only on the Architect pair of the plan and is priced from it', t => {
+    const f = fakeCli(t);
+    mkdirSync(join(f.request.changeDir, 'assets'), { recursive: true });
+    writeFileSync(join(f.request.changeDir, 'design-brief.md'), '# Design Brief\n');
+    for (const name of ['frame-10.png', 'frame-2.png', 'reference.png', 'icon-1.svg', 'image-1.png', 'figma-nodes.json']) {
+      writeFileSync(join(f.request.changeDir, 'assets', name), 'x');
+    }
+    const text = '### Summary\nA settings page.\n### Layout\nTwo columns above 900 px (inferred).';
+    isolateProfile(t, { ...f.env, MODE: 'success', FAKE_CODEX_ANSWER: JSON.stringify({ summary: text }) });
+    const executors = { Architect: 'codex', Implementer: 'codex', Reviewer: 'codex' };
+    const phasePlan = phasePlanFor({ tier, executors, repairs: 1, cycle: 1, enhanced, tokens: 100000 }, { source: 'bundled' });
+    const limits = { repairs: 1, costMicros: 5000000, initialCostMicros: 1000000 };
+    const made = runDesignAgent({ ticket: { language: 'en', description: 'Build a settings page', tier }, limits, preview: { executors, phasePlan } },
+      { cwd: f.cwd, name: 'demo', timeout: 5000 });
+    const row = phaseRow(phasePlan, 'Architect', 1, 1);
+    assert.equal(row.phase, enhanced ? 'analysis-1' : 'architect');
+    const expected = phaseCharge(row, { tokens: 9, inputTokens: 7, outputTokens: 2, cacheReadTokens: 3 }).costMicros;
+    assert.ok(expected > 0);
+    assert.deepEqual(made, { decisions: text, spent: expected,
+      usage: { executor: 'codex', tokens: 9, costMicros: expected, timeMs: made.usage.timeMs } });
+    const [{ argv, data, schema, instructions }] = f.calls();
+    checkPair({ argv, data }, row.model, row.effort);
+    assert.equal(argv[argv.indexOf('--sandbox') + 1], 'read-only');
+    // The reference pictures are attached, the stdin prompt marker stays last, and icons and fills are not sent.
+    const assets = join(f.request.changeDir, 'assets');
+    assert.deepEqual(argv.flatMap((arg, i) => arg === '--image' ? [argv[i + 1]] : []),
+      ['reference.png', 'frame-2.png', 'frame-10.png'].map(name => join(assets, name)));
+    assert.equal(argv.at(-1), '-');
+    assert.match(schema.properties.summary.description, /The design as Markdown/);
+    assert.equal(data.kind, 'design');
+    assert.equal(data.slot, undefined);
+    assert.deepEqual(data.remaining, { repairs: 0, costMicros: designAllowance(limits) });
+    assert.match(instructions, /Act as the design agent/);
+  });
+}
+
+test('a Codex answer that is not valid still costs what its meter says, and never becomes a design', t => {
+  const f = fakeCli(t);
+  mkdirSync(f.request.changeDir, { recursive: true });
+  writeFileSync(join(f.request.changeDir, 'design-brief.md'), '# Design Brief\n');
+  isolateProfile(t, { ...f.env, MODE: 'empty' });
+  const executors = { Architect: 'codex', Implementer: 'codex', Reviewer: 'codex' };
+  const phasePlan = phasePlanFor({ tier: 'Standard', executors, repairs: 1, cycle: 1, tokens: 100000 }, { source: 'bundled' });
+  const made = runDesignAgent({ ticket: { language: 'en', description: 'Build a settings page', tier: 'Standard' },
+    limits: { repairs: 1, costMicros: 5000000, initialCostMicros: 1000000 }, preview: { executors, phasePlan } },
+  { cwd: f.cwd, name: 'demo', timeout: 5000 });
+  assert.equal(made.decisions, undefined);
+  assert.equal(made.reason, 'EMPTY_SUMMARY');
+  assert.equal(made.usage.tokens, 9);
+  assert.equal(made.spent, made.usage.costMicros);
+  assert.ok(made.spent > 0);
+  assert.match(readFileSync(join(f.cwd, '.agents/factory/failures/demo.jsonl'), 'utf8'), /"reason":"EMPTY_SUMMARY".*"tokens":9/);
+});
+
+test('only the reference pictures of a brief are attached to a design call, as plain files within the limits', t => {
+  const { cwd } = fixture(t);
+  const changeDir = join(cwd, 'openspec/changes/demo');
+  assert.deepEqual(designImages(changeDir), []);
+  const assets = join(changeDir, 'assets');
+  mkdirSync(assets, { recursive: true });
+  for (let i = 1; i <= 8; i++) writeFileSync(join(assets, 'frame-' + i + '.png'), 'x');
+  writeFileSync(join(assets, 'reference.webp'), 'x');
+  writeFileSync(join(assets, 'icon-1@2x.png'), 'x');
+  writeFileSync(join(assets, 'notes.png'), 'x');
+  const names = designImages(changeDir).map(path => path.slice(assets.length + 1));
+  assert.deepEqual(names, ['reference.webp', 'frame-1.png', 'frame-2.png', 'frame-3.png', 'frame-4.png', 'frame-5.png']);
+  // A link, a picture above 12 MiB and a total above 24 MiB are left out.
+  rmSync(assets, { recursive: true });
+  mkdirSync(assets);
+  writeFileSync(join(assets, 'real.png'), 'x');
+  symlinkSync(join(assets, 'real.png'), join(assets, 'frame-1.png'));
+  writeFileSync(join(assets, 'frame-2.png'), '');
+  truncateSync(join(assets, 'frame-2.png'), 13 * 1024 * 1024);
+  for (const name of ['frame-3.png', 'frame-4.png', 'frame-5.png']) {
+    writeFileSync(join(assets, name), '');
+    truncateSync(join(assets, name), 11 * 1024 * 1024);
+  }
+  assert.deepEqual(designImages(changeDir).map(path => path.slice(assets.length + 1)), ['frame-3.png', 'frame-4.png']);
 });

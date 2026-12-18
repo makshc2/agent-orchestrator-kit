@@ -1,14 +1,14 @@
 import { messagesForAgent } from './factory-agent-messages.mjs';
 import { CODEX_TIMEOUT_EXIT, spawnProvider } from './factory-timeout.mjs';
 import { providerExecutable } from './factory-auth.mjs';
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { join, resolve } from 'node:path';
 import { codexPricingFor } from '../bin/openai-cost-estimate.js';
 import { readCodexModel } from '../bin/session-client.js';
 import { supportedPair } from './factory-phase-models.mjs';
-import { ANALYSIS_LIMIT, analysisReplySchema, parseAnalysisReply } from './factory-analysis-reply.mjs';
+import { ANALYSIS_LIMIT, analysisReplySchema, designReplySchema, parseAnalysisReply } from './factory-analysis-reply.mjs';
 import {
   CANONICAL_ROLE_TOKENS, closed, readKnowledge, renderKnowledge, validKnowledgePath,
 } from '../bin/project-knowledge.js';
@@ -62,6 +62,11 @@ function designInstructions(changeDir, role, m) {
   return [m.brief, m['design' + role]];
 }
 
+// Only the roles that run or judge the work are asked what they could not check; a plan review is not one of them.
+function untestedInstructions(role, operation, m) {
+  return role === 'Implementer' || (role === 'Reviewer' && operation !== 'spec-review') ? [m.untested] : [];
+}
+
 function renderPrompt(request, cwd, role, instructions) {
   const m = messagesForAgent(request.language);
   const { name, changeDir } = request;
@@ -71,7 +76,9 @@ function renderPrompt(request, cwd, role, instructions) {
   const knowledge = renderKnowledge(registry ?? [], knowledgeRole, scope(changeDir, path));
   return [
     instructions,
-    ...designInstructions(changeDir, request.operation === 'spec-review' ? 'Architect' : role, m),
+    // The design agent's own instruction already covers how it reads the brief and the project.
+    ...(request.kind === 'design' ? [] : designInstructions(changeDir, request.operation === 'spec-review' ? 'Architect' : role, m)),
+    ...untestedInstructions(role, request.operation, m),
     role === 'Quick' ? m.quickLimit : m.limit,
     m.summary,
     m.instruction,
@@ -114,7 +121,16 @@ export function buildPrompt(request, cwd = process.cwd()) {
   return renderPrompt(request, cwd, role, instructions);
 }
 
+// A read-only call that works out the design of a task whose brief is already on disk. It has no slot: it is one call.
+export function buildDesignPrompt(request, cwd = process.cwd()) {
+  validateContext(request, cwd, ['kind']);
+  check(request.kind === 'design' && ['Standard', 'Strict'].includes(request.tier));
+  check(lstatSync(join(request.changeDir, 'design-brief.md'), { throwIfNoEntry: false })?.isFile());
+  return renderPrompt(request, cwd, 'Architect', messagesForAgent(request.language).designAgent);
+}
+
 export function buildAnalysisPrompt(request, cwd = process.cwd()) {
+  if (request?.kind === 'design') return buildDesignPrompt(request, cwd);
   validateContext(request, cwd, ['kind', 'slot']);
   check(request.kind === 'analysis' && request.tier === 'Strict' && [1, 2, 3].includes(request.slot));
   return renderPrompt(request, cwd, 'Architect',
@@ -200,6 +216,28 @@ function telemetry(jsonl, model, effort, analysis) {
   return { agent, tokens, costMicros: null, ...breakdown };
 }
 
+// Codex only sees a picture when it is attached, and a design call has to see the reference. The reference pictures of
+// the brief are attached, never icons or fills: plain files, at most six, 12 MiB each and 24 MiB in all.
+export function designImages(changeDir) {
+  const dir = join(changeDir, 'assets');
+  let names;
+  try { names = readdirSync(dir); } catch { return []; }
+  const rank = name => name.startsWith('reference.') ? 0 : 1;
+  const wanted = names.filter(name => /^(?:reference|frame-\d+)\.(?:png|jpe?g|webp)$/.test(name))
+    .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b, 'en', { numeric: true }));
+  const files = [];
+  let total = 0;
+  for (const name of wanted) {
+    const path = join(dir, name);
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    if (!info?.isFile() || info.size > 12 * 1024 * 1024 || total + info.size > 24 * 1024 * 1024) continue;
+    total += info.size;
+    files.push(path);
+    if (files.length === 6) break;
+  }
+  return files;
+}
+
 export function executeCodex(request, options = {}) {
   return runCodex(request, buildPrompt(request, options.cwd), options, false);
 }
@@ -215,7 +253,8 @@ function runCodex(request, prompt, { cwd = process.cwd(), timeout, env = process
   const model = request.codexModel ?? (priced ? codexPricingFor(readCodexModel(env))?.model : null);
   check(!priced || model);
   const review = request.role === 'Reviewer';
-  const schema = analysis ? analysisReplySchema : schemaFor(review);
+  const images = analysis && request.kind === 'design' ? designImages(request.changeDir) : [];
+  const schema = analysis ? request.kind === 'design' ? designReplySchema : analysisReplySchema : schemaFor(review);
   const dir = mkdtempSync(join(tmpdir(), 'factory-codex-'));
   let codexSucceeded = false;
   let usage;
@@ -229,6 +268,7 @@ function runCodex(request, prompt, { cwd = process.cwd(), timeout, env = process
       '--sandbox', review || analysis ? 'read-only' : 'workspace-write',
       ...(model ? ['--model', model] : []),
       ...(effort ? ['-c', 'model_reasoning_effort=' + JSON.stringify(effort)] : []),
+      ...images.flatMap(file => ['--image', file]),
       '--output-schema', schemaPath, '--output-last-message', last, '-',
     ], {
       cwd, env, input: prompt, timeout,

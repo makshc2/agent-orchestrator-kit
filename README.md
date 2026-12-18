@@ -122,7 +122,7 @@ Replace the example with **Copy link to selection** in Figma. Include desktop an
 
 For Figma, run `npx agent-orchestrator-kit figma-setup` once per checkout. Set `FIGMA_ACCESS_TOKEN` in the ignored `.agents/figma.local.env` file with [file content read access](https://developers.figma.com/docs/rest-api/file-endpoints/). Keep the token out of chat. Check setup with `npx agent-orchestrator-kit figma-status`.
 
-The preview includes the selected frames, design work and estimated cost. **Only after approval** does Factory read the selected nodes and export local references. The brief and assets live under `openspec/changes/NAME/` and can appear in Git diffs. Review them before sharing. The Architect, design implementer and independent reviewer use this snapshot through the normal Standard or Strict gates. [See the Figma setup and limits](docs/reference.md#figma-token-optional).
+The preview includes the selected frames, design work and estimated cost. **Only after approval** does Factory read the selected nodes and export local references. The brief and assets live under `openspec/changes/NAME/` and can appear in Git diffs. Review them before sharing. A read-only design agent then reads the brief and your project's own UI and adds its decisions to the brief: it fills what a reference does not show (states, breakpoints, dark mode, accessibility) or, with no reference, designs from your project. Its cost comes off the run ceiling, and if it fails you only get a warning. The Architect, design implementer and independent reviewer use this snapshot through the normal Standard or Strict gates. [See the Figma setup and limits](docs/reference.md#figma-token-optional).
 
 ## Budgets and Codex pricing
 

@@ -158,3 +158,17 @@ New runs SHALL record attempts per role at reservation and aggregate valid usage
 
 - **WHEN** valid replies omit a known price by returning null and only tokens are capped
 - **THEN** token accounting continues and the affected cost totals remain null
+
+### Requirement: Unchecked work report
+
+An Implementer or code Reviewer reply MAY list work that could not be checked as `NOT_TESTED_V1` lines. Factory SHALL keep at most eight sanitized, unique items and show them with the finished task, in its result, message and `factory status`, as information, then ask whether the person checks them or wants the agent's steps done. These items MUST NOT stop, fail or change a task, and Factory MUST NOT run them itself.
+
+#### Scenario: Items shown once
+
+- **WHEN** the Implementer lists a browser check and the approving Reviewer lists a login check, one of them twice in other letter case
+- **THEN** the finished result lists each item once and asks whether the person checks them or wants the steps done
+
+#### Scenario: Never a gate
+
+- **WHEN** a task finished with listed items is resumed
+- **THEN** it stays ready for human review and no further call is made

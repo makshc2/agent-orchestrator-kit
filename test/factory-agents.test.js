@@ -468,6 +468,18 @@ test('Strict analysis overlaps three isolated sessions, charges one interval, ch
   assert.deepEqual(f.calls().slice(5).map(c => c.role), ['Implementer', 'Reviewer']);
 });
 
+test('Strict analysis gives every parallel call its own end time in the journal', t => {
+  const f = enhanced(t, 'if (slot) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, slot * 200);');
+  assert.equal(f.invoke().phase, 'review');
+  const [first, second, third] = readLive(f.cwd, 'demo').journal.calls;
+  for (const call of [first, second, third]) {
+    assert.equal(call.action, 'result-recorded');
+    assert.ok(call.endedAt >= call.startedAt);
+  }
+  assert.ok(third.endedAt - first.endedAt >= 200, [first, second, third].map(call => call.endedAt - call.startedAt).join());
+  assert.ok(first.endedAt <= second.endedAt && second.endedAt <= third.endedAt);
+});
+
 test('A missing launch decision or changed checkpoint cannot authorize analysis or a continuation', t => {
   const f = enhanced(t);
   assert.equal(f.invoke({ confirmedAnalysis: undefined }).phase, 'blocked');

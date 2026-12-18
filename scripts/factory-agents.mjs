@@ -2,7 +2,7 @@ import { codexProjection } from './factory-projection.mjs';
 import { captureBaseline, reviewBoundary, retryPolicy, retryCounts, maxRounds, maxPlanningRepairs, retryPlan, affordable, remember, projectChecks, evidenceNote, reviewFailures, MAX_REVIEW_FAILURES } from './factory-retries.mjs';
 import { providerTimeout, spawnProvider } from './factory-timeout.mjs';
 import { preflight } from './factory-auth.mjs';
-import { draft, recordReview, checkProgress, unfinishedTasks, handoffContext, bindDiagnostic, currentDiagnostic, codeSnapshot, currentApproval } from './factory-cycle.mjs';
+import { draft, recordReview, checkProgress, unfinishedTasks, handoffContext, bindDiagnostic, currentDiagnostic, codeSnapshot, currentApproval, APPROVAL_BASIS } from './factory-cycle.mjs';
 import { readVerifierConfig } from '../bin/hooks/workflow/evidence.js';
 import { currentPlan } from './factory.mjs';
 import { spawnSync } from 'node:child_process';
@@ -16,6 +16,7 @@ import {
   normalizeLimits, projectionHistory, raisedTokenLimits, synthesisMeasurement, unacceptedSpecReview, validateAnalysis, validateCharges,
 } from './factory-task-budget.mjs';
 import { analyze } from './factory-analysis.mjs';
+import { finalUntested, parseUntested, recordUntested } from './factory-untested.mjs';
 import { logFailure } from './factory-failure-log.mjs';
 import { analysisSummaryReason, validAnalysisReason } from './factory-analysis-reply.mjs';
 import { workflowLanguage } from './factory-language.mjs';
@@ -155,9 +156,11 @@ function result(phase, run, next) {
     && run.taskBudget.charges.length < roles.reduce((sum, role) => sum + run.byRole[role].attempts, 0);
   const estimate = codexEstimate(run);
   const usd = limits?.initialCostMicros && spending(limits, unreported ? null : run.usage.costMicros, estimate);
+  // What the agents could not check themselves is shown with a finished task. It is information and never a stop.
+  const untested = phase === 'human-pr' ? finalUntested(run) : [];
   return { phase, usage: run?.usage ?? null, byRole: run?.byRole ?? null, next,
     ...(run?.analysis && { analysis: analysisReport(run) }),
-    ...(usd && { usd }), ...(estimate && { codexEstimate: estimate }) };
+    ...(usd && { usd }), ...(estimate && { codexEstimate: estimate }), ...(untested.length && { untested }) };
 }
 
 function account(usage, reply, overflow) {
@@ -289,7 +292,7 @@ function recordCall(run, role, reply, slot = null) {
     costSource: costMicros === null ? null : estimated ? 'estimated' : 'reported' });
 }
 
-function collectAnalysis(replies, share, pricing, journal, events) {
+function collectAnalysis(replies, share, pricing, journal, events, ends = []) {
   const sessions = new Set();
   const proposals = [];
   const overflow = new Set();
@@ -299,8 +302,8 @@ function collectAnalysis(replies, share, pricing, journal, events) {
       if (pricing) reply.costMicros = codexCostMicros(reply, pricing);
       note(() => journal?.callClosed({
         total: reply.tokens, in: reply.inputTokens, out: reply.outputTokens, cached: reply.cacheReadTokens,
-      }, events[index]));
-    } else note(() => journal?.callUnknown(events[index]));
+      }, events[index], ends[index]));
+    } else note(() => journal?.callUnknown(events[index], ends[index]));
     const tokens = reply?.tokens ?? null;
     const costMicros = reply?.costMicros ?? null;
     const item = { slot: index + 1, tokens, costMicros, outcome: 'unknown' };
@@ -691,10 +694,12 @@ function conduct(argv, {
     const started = now();
     let diagnostic;
     const failures = [];
+    // The three analyses run side by side and come back together; each one still ended at its own time.
+    const ends = [];
     const replies = analyze(route, requests, { cwd, timeout, onFailure(failure, excerpt) {
       diagnostic ??= { provider: route.provider, role: 'Architect', ...failure };
       failures.push({ ...failure, excerpt });
-    } });
+    }, onEnd(slot, at) { ends[slot - 1] = at; } });
     rows.forEach((row, index) => {
       if (!row) return;
       const charge = phaseCharge(row, replies[index]);
@@ -703,7 +708,7 @@ function conduct(argv, {
     });
     const elapsed = now() - started;
     if (elapsed < 0 || !count(Math.ceil(elapsed))) throw Error('Invalid dispatch time');
-    const { items, usage, over, sessions, proposals } = collectAnalysis(replies, share, pricing, journal, events);
+    const { items, usage, over, sessions, proposals } = collectAnalysis(replies, share, pricing, journal, events, ends);
     for (const failure of failures) logFailure(cwd, name, { role: 'Architect', phase: 'analysis', ...failure });
     for (const item of items) {
       if (item.outcome === 'ok' || failures.some(failure => failure.slot === item.slot)) continue;
@@ -1037,6 +1042,10 @@ function conduct(argv, {
         total: reply.tokens, in: reply.inputTokens ?? null, out: reply.outputTokens ?? null, cached: reply.cacheReadTokens,
       }));
       recorded = true;
+      // The latest implementation and the review that accepts it say what they could not check; older rounds are history.
+      if (!spec && !reply.usageOnly && (role === 'Implementer' || (role === 'Reviewer' && automatic))) {
+        run.untestedBy = recordUntested(run.untestedBy, role, parseUntested(reply.summary), reply.verdict === 'APPROVE');
+      }
       if (role === 'Architect') {
         feedback = reused ? null : planningFeedback(checkPlan, cwd, name, journal);
         if (automatic && feedback === '') {
@@ -1116,7 +1125,8 @@ function conduct(argv, {
         } catch (error) {
           // The call is charged. Whatever went wrong while recording it, never leave it reserved.
           const known = typeof error?.reason === 'string';
-          specRejected = { reason: known ? error.reason : 'REVIEW_RECORD_FAILED', retry: known && error.retry !== false };
+          specRejected = { reason: known ? error.reason : 'REVIEW_RECORD_FAILED', retry: known && error.retry !== false,
+            ...(known && typeof error.detail === 'string' && { detail: error.detail }) };
         }
         if (!specRejected) {
           run.previous = reply.summary;
@@ -1144,7 +1154,7 @@ function conduct(argv, {
         run.phase = advance(run, role, reply, limits);
         if (automatic && changesRequested && run.phase === 'blocked') run.reviewRejected = true;
         if (automatic && run.phase === 'verify') {
-          run.approval = { plan: run.plan.digest, code, fingerprint: reply.agent, attempt: row.attempts };
+          run.approval = { plan: run.plan.digest, code, fingerprint: reply.agent, attempt: row.attempts, basis: APPROVAL_BASIS };
         }
       }
       if (specRejected) {
@@ -1164,7 +1174,8 @@ function conduct(argv, {
         delete run.reserved;
         save();
         logFailure(cwd, name, { role: 'Reviewer', phase: 'spec-review', attempt: run.specRounds.length, reason: specRejected.reason,
-          retry, tokens: reply.tokens, costMicros: reply.costMicros, excerpt: reply.excerpt ?? reply.summary });
+          retry, tokens: reply.tokens, costMicros: reply.costMicros, excerpt: reply.excerpt ?? reply.summary,
+          note: specRejected.detail });
         if (retry) continue;
         const stopped = handoff(run, name, tier, commandPrefix);
         stopped.diagnostic = { provider: route.provider, role, reason: specRejected.reason, exitCode: 0 };

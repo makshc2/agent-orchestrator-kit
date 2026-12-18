@@ -36,3 +36,7 @@ The workflow MUST persist local checkpoints, reserve verification attempts befor
 #### Scenario: Stale completion
 - **WHEN** a completed run loses current evidence
 - **THEN** resume withdraws PR readiness
+
+#### Scenario: Finished run read after a commit or from another shell
+- **WHEN** a completed run waiting for human review is read or resumed after its files were staged or committed, or from another terminal or toolchain, and the approved plan and the project file content are unchanged
+- **THEN** status and resume keep it ready for human review

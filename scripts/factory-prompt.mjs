@@ -1,12 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { lstatSync, mkdirSync, readFileSync, rmdirSync, writeFileSync, writeSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, rmSync, rmdirSync, writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { detectLanguage, storedLanguage } from './factory-language.mjs';
-import { designMessages } from './factory-design-messages.mjs';
+import { designMessages, fillDesign } from './factory-design-messages.mjs';
 import { promptText } from './factory-messages.mjs';
 import { planPrompt, promptAmount } from './factory-prompt-plan.mjs';
-import { captureDesign, checkDesignPath, saveDesign } from './factory-design.mjs';
+import { captureDesign, checkDesignPath, saveDesign, withDecisions, withFailure } from './factory-design.mjs';
+import { ceilingAfter, runDesignAgent } from './factory-design-agent.mjs';
 import { FigmaError } from '../bin/figma.js';
 import { designChanged } from './factory.mjs';
 import { runAgents } from './factory-agents.mjs';
@@ -16,7 +17,7 @@ import { dispatchProvider } from './factory-providers.mjs';
 import { recordQuickCall, workflow } from './factory-workflow.mjs';
 import { INSTALLED_PREFIX, factoryStoreIssue, markRunning, readHold, validName } from './factory-status.mjs';
 import { freeName } from './factory-task-name.mjs';
-import { launchReport, quickEstimate, spending } from './factory-usd.mjs';
+import { dollars, launchReport, quickEstimate, spending } from './factory-usd.mjs';
 import { codexProjection, projectionText } from './factory-projection.mjs';
 import { codexArgs, phaseCharge, phaseRow } from './factory-phase-models.mjs';
 
@@ -40,7 +41,18 @@ function pathsFor(cwd, name, t) {
   return { base, dir, ...files };
 }
 
+// What the agents could not check is information for the person: it never stops or changes anything.
+function untestedBlock(output, t) {
+  const items = Array.isArray(output.untested) ? output.untested.filter(item => typeof item === 'string' && item) : [];
+  return output.phase === 'human-pr' && items.length
+    ? ['', t.untestedTitle + ':', ...items.map((item, index) => (index + 1) + '. ' + item), t.untestedAsk].join('\n') : '';
+}
+
 function guidance(output, t) {
+  return guide(output, t) + untestedBlock(output, t);
+}
+
+function guide(output, t) {
   if (output.phase.startsWith('synthesis-')) return output.next;
   if (output.analysis?.recovery && ['uncertain', 'planning-blocked'].includes(output.phase)) {
     return output.operator?.operatorAction ?? output.next;
@@ -210,9 +222,40 @@ async function withDesign(plan, options) {
   return checkAccess(refreshed, cwd) ?? startApproved(refreshed, freshPaths(cwd, name, t), options, capture);
 }
 
+// The design agent adds its decisions to the brief that was just saved, before intake freezes the design, and what it
+// cost comes off the run ceiling. Whatever it does or fails to do, the run starts: the brief as captured is enough.
+function designAgent(plan, saved, capture, options) {
+  const { cwd } = options;
+  const { name } = plan.request;
+  const { language } = plan.ticket;
+  const end = markRunning(cwd, name, 'run');
+  let made;
+  try {
+    made = runDesignAgent(plan, { cwd, timeout: options.timeout, name });
+  } catch {
+    // A help that breaks is a warning, not the end of a task the person already approved and paid the capture for.
+    made = { reason: 'INTERNAL_ERROR', spent: 0 };
+  } finally { end(); }
+  let warnings;
+  if (made.decisions) {
+    const next = withDecisions(capture, name, language, made.decisions);
+    writeFileSync(join(cwd, 'openspec/changes', name, 'design-brief.md'), next.brief, { mode: 0o600 });
+    warnings = next.warnings;
+  } else warnings = withFailure(capture, language, made.reason).warnings;
+  const { limits, takenMicros } = ceilingAfter(plan.limits, made.spent);
+  const known = made.usage && (made.usage.tokens !== null || made.usage.costMicros !== null || takenMicros > 0);
+  return { design: { ...saved, warnings, ...(known && { agent: { ...made.usage, takenMicros } }) }, limits };
+}
+
+function agentLine(agent, limits, language) {
+  return fillDesign(designMessages[language].agentSpent, agent.tokens ?? '?',
+    agent.costMicros === null ? '?' : dollars(agent.costMicros), dollars(limits.costMicros));
+}
+
 function startApproved(plan, paths, options, capture) {
   const { cwd } = options;
-  const { ticket, limits, request: { name } } = plan;
+  const { ticket, request: { name } } = plan;
+  let { limits } = plan;
   const t = promptText(ticket.language);
   mkdirSync(paths.base, { recursive: true, mode: 0o700 });
   mkdirSync(paths.dir, { mode: 0o700 });
@@ -220,6 +263,13 @@ function startApproved(plan, paths, options, capture) {
   if (capture) {
     try { design = { source: ticket.design.source, ...saveDesign(cwd, name, capture, ticket.language) }; }
     catch (error) {
+      rmdirSync(paths.dir);
+      throw error;
+    }
+    try { ({ design, limits } = designAgent(plan, design, capture, options)); }
+    catch (error) {
+      // Nothing of this task exists yet except the brief just saved: take it back so the same name can be used again.
+      rmSync(join(cwd, 'openspec/changes', name), { recursive: true, force: true });
       rmdirSync(paths.dir);
       throw error;
     }
@@ -235,10 +285,11 @@ function startApproved(plan, paths, options, capture) {
     ? { limits, ...(cycle && { cycle, binaryDigest: plan.binaryDigest, automation: plan.preview.automation }), ...(phasePlan && { phasePlan }), ...(analysisDecision && { analysisDecision }) } : limits;
   const intake = workflow(['intake', name, paths.ticket], { cwd, commandPrefix: INSTALLED_PREFIX, prompt, design });
   if (intake.tier !== ticket.tier || intake.failed) throw Error(t.changed);
-  const result = ticket.tier === 'Quick' ? quickRun(plan, paths, options)
+  const result = ticket.tier === 'Quick' ? quickRun({ ...plan, limits }, paths, options)
     : launch(name, paths, { ...options, prechecked: true, confirmedPlan: phasePlan,
       ...(enhanced && { confirmedAnalysis: analysisDecision }) });
-  const message = design ? [t.saved + ' ' + design.brief, ...design.warnings, guidance(result, t)].join('\n') : guidance(result, t);
+  const message = design ? [t.saved + ' ' + design.brief, ...design.warnings,
+    ...(design.agent ? [agentLine(design.agent, limits, ticket.language)] : []), guidance(result, t)].join('\n') : guidance(result, t);
   return { ...result, name, message, ...(design && { design }) };
 }
 

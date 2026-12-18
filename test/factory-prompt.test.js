@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { continuePrompt, promptStep } from '../scripts/factory-prompt.mjs';
 import { forecast, quoteAnalysis } from '../scripts/factory-prompt-plan.mjs';
+import { expectedTimeMs, expectedTokens } from '../scripts/factory-targets.mjs';
 import { statusReport } from '../scripts/factory-status.mjs';
 import { codexCostMicros, codexPricingFor, RATES } from '../bin/openai-cost-estimate.js';
 import { ANALYSIS_LIMIT } from '../scripts/factory-analysis-reply.mjs';
@@ -454,9 +455,15 @@ test('an over-budget 3+1 estimate can be declined at the same cap and only the o
   assert.deepEqual(p.log(), []);
   assert.equal(p.step(approve(ordinary)).phase, 'held');
   assert.deepEqual(p.log().map(row => row[0]), ['Architect']);
-  assert.deepEqual(read(join(p.store, 'workflows/demo.json')).prompt.limits, {
+  const saved = read(join(p.store, 'workflows/demo.json'));
+  assert.deepEqual(saved.prompt.limits, {
     repairs: 2, costMicros: 1800000, initialCostMicros: 1570000,
   });
+  // The status target is the expected total of the whole run; the USD forecast keeps its smaller reference pass.
+  assert.equal(saved.taskBudget.calculation.limits.tokens, expectedTokens('Strict', 4));
+  assert.equal(saved.taskBudget.calculation.limits.timeMs, expectedTimeMs('Strict', 4));
+  assert.ok(saved.taskBudget.calculation.limits.tokens > 4 * ordinary.preview.forecast.tokens);
+  assert.equal(ordinary.preview.forecast.tokens, 180000);
 });
 
 test('interactive auto and guided quote without defaults, repeat blanks, cancel on EOF, reset edits and allow decline', t => {

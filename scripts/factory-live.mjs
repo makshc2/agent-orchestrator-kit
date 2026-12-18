@@ -16,6 +16,11 @@ const METERS = ['tokens', 'costMicros'];
 const NAME = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 
 const count = value => Number.isSafeInteger(value) && value >= 0;
+// A caller that knows when a call really ended may say so; anything that does not fit between the start and now is ignored.
+const endTime = (call, endedAt) => {
+  const now = Date.now();
+  return count(endedAt) && endedAt >= call.startedAt && endedAt <= now ? endedAt : now;
+};
 const plain = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const closed = (value, allowed) => plain(value) && Object.keys(value).every(key => allowed.includes(key));
 const caps = value => closed(value, METERS) && Object.keys(value).length > 0
@@ -227,10 +232,10 @@ export function openJournal(cwd, name, runId) {
       emit('running', role);
       return seq;
     }),
-    callClosed: guard(({ total, in: input, out, cached } = {}, id) => {
+    callClosed: guard(({ total, in: input, out, cached } = {}, id, endedAt) => {
       const call = pending(id);
       if (!call) return;
-      const at = Date.now();
+      const at = endTime(call, endedAt);
       const reported = count(total);
       const split = reported && count(input) && count(out) && input + out === total;
       call.action = 'result-recorded';
@@ -242,11 +247,11 @@ export function openJournal(cwd, name, runId) {
       flush();
       emit('finished', call.role);
     }),
-    callUnknown: guard(id => {
+    callUnknown: guard((id, endedAt) => {
       const call = pending(id);
       if (!call) return;
       call.action = 'result-unknown';
-      call.endedAt = call.lastEventAt = Date.now();
+      call.endedAt = call.lastEventAt = endTime(call, endedAt);
       call.tokens = { in: null, out: null, total: null, state: 'unknown' };
       flush();
       emit('unrecorded', call.role);

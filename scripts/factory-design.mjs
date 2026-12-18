@@ -1,4 +1,4 @@
-import { designMessages } from './factory-design-messages.mjs';
+import { designMessages, fillDesign } from './factory-design-messages.mjs';
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -85,22 +85,22 @@ export function designFor(description, answer, cwd, language = 'uk') {
     frames.set(frameUrl(frame), frame);
     return '';
   });
-  const roles = { intake: 'local', Implementer: 'design-implementer', Reviewer: 'visual and code review' };
+  const roles = { intake: 'design-agent', Implementer: 'design-implementer', Reviewer: 'visual and code review' };
   const visual = visualTask(text.replace(urlPattern, ' '));
   const existing = /(?:без (?:макет|фігм|figma)|наявн\S* стил|existing design system|without (?:figma|a mockup))/iu.test(text);
   if (answer === 'project' || (!answer && !frames.size && existing && visual)) {
-    return { source: 'project', roles, extraTokens: 10000 };
+    return { source: 'project', roles, extraTokens: 60000 };
   }
   if (/(?:figma\.com\/(?:design|file|proto|board)\/|\[Figma\])/i.test(withoutLinks) || frames.size > 6
       || (answer !== undefined && frames.size && withoutLinks.trim())) {
     return { question: m.invalid + '. ' + sourceQuestion };
   }
-  if (frames.size) return { source: 'figma', frames: [...frames.values()], roles, extraTokens: 20000 + 10000 * frames.size };
+  if (frames.size) return { source: 'figma', frames: [...frames.values()], roles, extraTokens: 40000 + 10000 * frames.size };
   const image = answer ?? (visual ? text.match(imagePattern)?.[1] : null);
   if (image) {
     const path = image.replace(/^\.\//, '');
     const file = localImage(cwd, path);
-    if (file) return { source: 'image', path, sha256: file.sha256, roles, extraTokens: 20000 };
+    if (file) return { source: 'image', path, sha256: file.sha256, roles, extraTokens: 50000 };
     return { question: m.invalid + '. ' + sourceQuestion };
   }
   return answer !== undefined || visual ? { question: sourceQuestion } : null;
@@ -112,7 +112,7 @@ export function designReason(design, language = 'uk') {
     ? 'Figma — ' + design.frames.map(f => f.fileKey + ' / ' + f.nodeId + (f.version ? ' v' + f.version : '')).join(', ')
       + '. ' + m.capture + ' (figma-setup)'
     : design.source === 'image' ? m.image + ' ' + design.path : m.project;
-  return [source, 'Design Intake — ' + m.effort + ' +' + design.extraTokens + '. Design Implementer + Reviewer ≥ Standard.'];
+  return [source, 'Design Intake + Design Agent — ' + m.effort + ' +' + design.extraTokens + '. Design Implementer + Reviewer ≥ Standard.'];
 }
 
 export async function captureDesign(design, name, { cwd, fetch, language = 'en' }) {
@@ -146,15 +146,56 @@ export async function captureDesign(design, name, { cwd, fetch, language = 'en' 
   } else {
     content = { source: m.project, references: [], structure: m.reuse, tokens: m.project, warnings: [m.missing] };
   }
+  const captured = new Date().toISOString();
+  const brief = composeBrief({ name, captured, content, language });
+  return { brief, assets, warnings: content.warnings, content, captured };
+}
+
+// The brief is written once from what was captured and, when the design agent returns a design, once more with its
+// decisions between the constraints and the confidence notes. Both writes happen before the design is frozen.
+export function composeBrief({ name, captured, content, language = 'en', decisions }) {
+  const m = designMessages[language];
   const { source, structure, tokens, references, warnings } = content;
-  const brief = [
-    '# Design Brief', '', '**Change:** ' + name, '**Captured:** ' + new Date().toISOString(), '',
+  return [
+    '# Design Brief', '', '**Change:** ' + name, '**Captured:** ' + captured, '',
     '## Source', '', source, '', '## Structure', '', structure, '', '## Tokens', '', tokens, '',
     '## Reference images', '', ...references.map(ref => '- ' + ref), ...(references.length ? [] : ['—']), '',
     '## Constraints', '', m.safe, m.reuse, '',
+    ...(decisions ? ['## Design decisions', '', m.agentBrief, '', decisions, ''] : []),
     '## Confidence notes', '', ...warnings.map(w => '- ' + w), '- ' + m.verify, '',
   ].join('\n');
-  return { brief, assets, warnings };
+}
+
+const DESIGN_LIMIT = 12000;
+const DESIGN_MINIMUM = 40;
+const secret = /figd_|FIGMA_(?:API_KEY|ACCESS_TOKEN)\s*=/i;
+
+// What the design agent wrote becomes part of a file that Git may keep and that every later role reads as data. So it
+// is only text: no control characters, no heading that could pass for a section of the brief, a bounded length, and
+// nothing that looks like a Figma token. Anything else is not a design and the captured brief stays as it was.
+export function cleanDecisions(raw) {
+  if (typeof raw !== 'string') return { reason: 'SUMMARY_NOT_STRING' };
+  const text = raw.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+    .replace(/^#{1,2}(?=[ \t])/gm, '###').trim();
+  if (text.length < DESIGN_MINIMUM) return { reason: 'EMPTY_DESIGN' };
+  if (secret.test(text)) return { reason: 'UNSAFE_TEXT' };
+  if (text.length <= DESIGN_LIMIT) return { text };
+  const marker = '\n[truncated]';
+  return { text: text.slice(0, DESIGN_LIMIT - marker.length).replace(/[\uD800-\uDBFF]$/, '').trimEnd() + marker };
+}
+
+// With a design from the agent the capture is rewritten. For an existing-style task the agent replaces the note that
+// said there was no reference to follow, because now there is a design.
+export function withDecisions(capture, name, language, decisions) {
+  const m = designMessages[language];
+  const content = { ...capture.content, warnings: capture.content.warnings.filter(warning => warning !== m.missing) };
+  return { ...capture, content, warnings: content.warnings,
+    brief: composeBrief({ name, captured: capture.captured, content, language, decisions }) };
+}
+
+// The agent did not give a design. The person is told, and the brief stays exactly as it was captured.
+export function withFailure(capture, language, reason) {
+  return { ...capture, warnings: [...capture.warnings, fillDesign(designMessages[language].agentFailed, reason)] };
 }
 
 export function checkDesignPath(cwd, language = 'uk') {

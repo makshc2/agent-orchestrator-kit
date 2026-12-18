@@ -17,6 +17,7 @@ import { providerAvailability } from './factory-auth.mjs';
 import { installedProviders, supportsAnalysis } from './factory-providers.mjs';
 import { AGENT_ROLES, validName } from './factory-status.mjs';
 import { createBudget } from './factory-task-budget.mjs';
+import { expectedTimeMs, expectedTokens } from './factory-targets.mjs';
 import { ceiling, dollars, usdMicros } from './factory-usd.mjs';
 
 const cost = { claude: estimateClaudeCostUsd, cursor: estimateCursorCostUsd };
@@ -244,21 +245,25 @@ export function planPrompt(input, cwd) {
   if (guided && answers.ceilingUsd === undefined) return ask('ceilingUsd', t.cap, null, defaultCap / 1e6);
   const cap = answers.ceilingUsd === undefined ? defaultCap : promptAmount(answers.ceilingUsd, t);
   const ticket = { ...scope, language, tier, budget: verify, ...(design && { design }) };
+  // The USD forecast and the Codex phase plan work from the volume of one reference pass over the files. It is not
+  // the target shown in the status: that one is the expected total of the whole run (see factory-targets.mjs).
   let tokens = 25000 * scope.files;
   const history = [];
   let samples = 0;
   let taskLimits;
   if (!quick) {
-    const base = (floor, timeMs) => ({
-      tokens: Math.max(floor, 25000 * scope.files) + (design?.extraTokens ?? 0), timeMs, repairs, verify,
+    const base = level => ({
+      tokens: expectedTokens(level, scope.files) + (design?.extraTokens ?? 0), timeMs: expectedTimeMs(level, scope.files), repairs, verify,
     });
     ticket.taskBudget = {
-      profile: { executors, Standard: base(80000, 300000), Strict: base(180000, 600000) },
+      profile: { executors, Standard: base('Standard'), Strict: base('Strict') },
       global: { tokens: 250000000, timeMs: 3600000, repairs, verify }, mode: 'advisory',
     };
     const { calculation } = createBudget(cwd, name, tier, ticket.taskBudget, verify, history);
     taskLimits = calculation.limits;
-    tokens = calculation.limits.tokens;
+    // Only a measured history of earlier runs can lift the reference pass, as before.
+    const reference = Math.max(tier === 'Strict' ? 180000 : 80000, 25000 * scope.files) + (design?.extraTokens ?? 0);
+    tokens = Math.min(calculation.ceilings.tokens, Math.max(reference, calculation.history.maximum?.tokens ?? 0));
     samples = calculation.history.accepted;
   }
   const words = request.description.toLowerCase().match(/[\p{L}\d]+/gu) ?? [];
