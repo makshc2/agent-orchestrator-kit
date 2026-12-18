@@ -124,7 +124,7 @@ Check the immediate launch output. When available, `diagnostic` contains the pro
 |---|---|
 | `WORKSPACE_TRUST` | Open `cursor-agent` interactively in the exact working directory and inspect the project before deciding whether to trust it. Trust in a different checkout may not apply. |
 | `AUTH`, `ACCESS_DENIED`, `MODEL_ACCESS` | Check the active account, organization policy and model access. For Claude use `claude --safe-mode auth status`. |
-| `PERMISSION_DENIED` | Check the role's required actions and the allowed tools. A denied read-only call in an analysis slot or in the planning call does not discard the reply or its cost. `deniedTools` lists the tool names. To let a role read a file or folder outside the project, write its full path in the task (see [Files outside the project](#files-outside-the-project)). |
+| `PERMISSION_DENIED` | Check the role's required actions and the allowed tools. For Claude, a denied call in an analysis slot, the planning call, the implementation or either review does not discard the reply or its cost: a review keeps its verdict. Cursor still rejects a reply with denied calls. `deniedTools` lists the tool names. To let a role read a file or folder outside the project, write its full path in the task (see [Files outside the project](#files-outside-the-project)). |
 | `BILLING`, `RATE_LIMIT` | Check the provider account and quota. |
 | `CLI_ARGUMENTS`, `ENOENT`, `EACCES` | Check the CLI version, executable, working directory and PATH. |
 | `NETWORK`, `ETIMEDOUT`, `SIGNAL`, `ENOBUFS` | Check connectivity, process limits, timeout and output size. |

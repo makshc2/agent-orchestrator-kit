@@ -303,7 +303,7 @@ test('reply-usage: exceeding the balance or missing a capped price takes priorit
 for (const [reason, patch] of [
   ['failed process', 'exit-2'], ['broken envelope', 'corrupt'], ['error result', { is_error: true }],
   ['wrong type', { type: 'error' }], ['failure subtype', { subtype: 'error' }], ['non-string result', { result: {} }],
-  ['permission denial', { permission_denials: ['PRIVATE'] }], ['invalid session', { session_id: ' ' }],
+  ['malformed denials', { permission_denials: 'PRIVATE' }], ['invalid session', { session_id: ' ' }],
   ['invalid tokens', { usage: { total_tokens: -1 } }], ['invalid cost', { costMicros: 1.5 }],
   ['no counters', { usage: null, costMicros: null }], ['bad Codex telemetry', 'bad-usage'],
 ]) {
@@ -312,6 +312,18 @@ for (const [reason, patch] of [
     checkReview(t, patch === 'bad-usage' ? 'codex' : 'claude', reply, { tokens: 0, costMicros: 0, state: 'unknown' });
   });
 }
+
+test('reply-usage: a denied tool call is no reason to lose a Claude review or its cost', t => {
+  const denied = { permission_denials: [{ tool_name: 'Read', tool_input: 'PRIVATE' }] };
+  checkReview(t, 'claude', { result: 'APPROVE', ...denied });
+  const f = fixture(t, { map: { ...routes, Reviewer: { provider: 'claude' } }, replies: { Reviewer: denied } });
+  assert.equal(f.run().phase, 'review');
+  f.approve();
+  const output = f.run();
+  assert.equal(output.phase, 'verify');
+  assert.deepEqual(output.byRole.Reviewer, { attempts: 1, tokens: 7, costMicros: 9 });
+  assert.equal(f.calls().length, 3);
+});
 
 test('a direct Grok review exceeding its budget is charged before rejecting its verdict', t => {
   const f = fixture(t, {

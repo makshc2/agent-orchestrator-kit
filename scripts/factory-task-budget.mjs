@@ -1,10 +1,10 @@
-import { validatePolicy, retryCounts, maxRounds, reviewFailures } from './factory-retries.mjs';
+import { validatePolicy, retryCounts, maxRounds, maxPlanningRepairs, reviewFailures } from './factory-retries.mjs';
 import { callOrder, validatePhaseCalls, validatePhasePlan } from './factory-phase-models.mjs';
 import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual as equal } from 'node:util';
-import { validAnalysisReason } from './factory-analysis-reply.mjs';
+import { ANALYSIS_LIMIT, validAnalysisReason } from './factory-analysis-reply.mjs';
 
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const text = value => typeof value === 'string' && value.trim().length > 0;
@@ -384,7 +384,7 @@ export function validateCharges(run, snapshot) {
   requireValid(Array.isArray(charges) && Array.isArray(raises) && (!raised || raises.length > 0)
     && raises.every((entry, index) => exact(entry, ['after', 'tokens']) && count(entry.after)
       && entry.after > (raises[index - 1]?.after ?? 0) && entry.after <= charges.length)
-    && count(run.planningRepairs) && run.planningRepairs <= 2
+    && count(run.planningRepairs) && run.planningRepairs <= maxPlanningRepairs(run)
     && count(run.repairs) && run.repairs <= maxRounds(run, limits));
   if (checkpoint !== undefined || reconciled !== undefined) {
     requireValid(run.analysis && snapshot.version === 3 && charges[0]?.items?.length === 3
@@ -395,7 +395,7 @@ export function validateCharges(run, snapshot) {
   }
   if (checkpoint !== undefined) {
     requireValid(Array.isArray(checkpoint) && checkpoint.length === 3
-      && checkpoint.every(summary => text(summary) && summary.length <= 4096)
+      && checkpoint.every(summary => text(summary) && summary.length <= ANALYSIS_LIMIT)
       && charges.length === 1 && !run.planningRepairs && ['uncertain', 'planning-blocked', 'budget'].includes(run.phase)
       && (run.byRole.Architect.attempts === 1 || (run.phase === 'uncertain' && run.byRole.Architect.attempts === 2)));
   }

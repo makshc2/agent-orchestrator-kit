@@ -28,12 +28,23 @@ export function slugOf(description) {
   return main.join('-') || 'task';
 }
 
-function taken(cwd, name) {
+export function taken(cwd, name) {
   if (['.agents/factory/agents/' + name + '.json', '.agents/factory/prompts/' + name, '.agents/factory/' + name + '.json',
-    'openspec/changes/' + name].some(path => existsSync(join(cwd, path)))) return true;
+    '.agents/factory/workflows/' + name + '.json', 'openspec/changes/' + name].some(path => existsSync(join(cwd, path)))) return true;
   try {
     return readdirSync(join(cwd, 'openspec/changes/archive')).some(entry => entry === name || entry.endsWith('-' + name));
   } catch { return false; }
+}
+
+// The first free name after a taken one: a short number at the end counts up (task-2, task-3) when the name without
+// it is taken too; anything else, such as login-17-12, gets -2.
+export function freeName(cwd, name) {
+  const match = /^(.+)-([2-9]|[1-9]\d)$/.exec(name);
+  const counted = match && taken(cwd, match[1]);
+  const base = counted ? match[1] : name;
+  for (let n = counted ? Number(match[2]) + 1 : 2; ; n++) {
+    if (!taken(cwd, base + '-' + n)) return base + '-' + n;
+  }
 }
 
 // Default Factory task name: the main English words of the description, then the planning date, day first,

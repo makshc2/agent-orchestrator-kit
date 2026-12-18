@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { RATES } from '../bin/openai-cost-estimate.js';
+import { PLANNING_REPAIRS } from '../scripts/factory-retries.mjs';
 import {
   phasePlanFor, phaseRow, readCatalog, supportedPair, validatePhasePlan,
 } from '../scripts/factory-phase-models.mjs';
@@ -139,10 +140,11 @@ test('projection prices full retries once per available attempt and excludes oth
       row.usdPerMillion = { input: 2, cacheRead: 1, output: 8 };
       return Array(3).fill({ ...row, inputTokens: 60000, cacheReadTokens: 0, outputTokens: 10000, tokens: 70000 });
     });
-    const value = codexProjection(plan, { costMicros: 5000000 }, { automation, history });
+    const value = codexProjection(plan, { costMicros: 6000000 }, { automation, history });
     assert.equal(value.mixed, mixed);
     assert.equal(value.baseMicros, mixed ? 1200000 : 800000);
-    assert.equal(value.retryMicros, mixed ? 4000000 : 6000000);
+    // Every retry is one call at $0.20: 6 plan corrections and 6 plan reviews, 12 fixes (Codex only) and 10 code reviews.
+    assert.equal(value.retryMicros, mixed ? 5600000 : 7600000);
     assert.equal(value.baseRisk, false);
     assert.equal(value.retryRisk, !mixed);
     assert.equal(plan.repairs, 1);
@@ -151,7 +153,7 @@ test('projection prices full retries once per available attempt and excludes oth
       const row = plan.rows.find(r => r.phase === phase);
       return row ? row.inputTokens * 2 + row.outputTokens * 8 : 0;
     };
-    assert.equal(fallback.retryMicros - fallback.baseMicros, 2 * (full(mixed ? 'synthesis' : 'architect') + full('spec-review'))
+    assert.equal(fallback.retryMicros - fallback.baseMicros, PLANNING_REPAIRS * (full(mixed ? 'synthesis' : 'architect') + full('spec-review'))
       + 12 * full('implementation') + 10 * full('review'));
   }
 });

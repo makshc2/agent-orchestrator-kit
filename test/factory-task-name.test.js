@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { slugOf, taskName } from '../scripts/factory-task-name.mjs';
+import { freeName, slugOf, taskName } from '../scripts/factory-task-name.mjs';
 import { validName } from '../scripts/factory-status.mjs';
 
 const day = new Date(2026, 11, 7, 12);
@@ -61,4 +61,19 @@ test('an existing task, prompt, change or archived change gets a numeric suffix'
   mkdirSync(join(cwd, '.agents/factory/prompts', base + '-4'), { recursive: true });
   assert.equal(taskName('Kerberos auth', cwd, day), base + '-5');
   assert.ok(validName(base + '-5'));
+});
+
+test('the suggested free name counts a taken numbered name up, and a date-like ending gets -2', t => {
+  const cwd = project(t);
+  const change = name => mkdirSync(join(cwd, 'openspec/changes', name), { recursive: true });
+  change('kerberos-sso-17-12-2026');
+  assert.equal(freeName(cwd, 'kerberos-sso-17-12-2026'), 'kerberos-sso-17-12-2026-2');
+  change('kerberos-sso-17-12-2026-2');
+  assert.equal(freeName(cwd, 'kerberos-sso-17-12-2026-2'), 'kerberos-sso-17-12-2026-3');
+  change('kerberos-sso-17-12-2026-3');
+  assert.equal(freeName(cwd, 'kerberos-sso-17-12-2026'), 'kerberos-sso-17-12-2026-4');
+  // Only a number that follows a taken name is a counter: login-17-12 ends in a date, not in a counter.
+  change('login-17-12');
+  assert.equal(freeName(cwd, 'login-17-12'), 'login-17-12-2');
+  for (const name of ['kerberos-sso-17-12-2026-4', 'login-17-12-2']) assert.ok(validName(name), name);
 });

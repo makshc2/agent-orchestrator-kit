@@ -2,6 +2,7 @@ import { retryCounts } from './factory-retries.mjs';
 import { checkProgress, currentApproval } from './factory-cycle.mjs';
 import { statusMessages } from './factory-status-messages.mjs';
 import { storedLanguage } from './factory-language.mjs';
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
@@ -20,6 +21,19 @@ export const HOLD_KINDS = ['pause', 'stop'];
 export const AGENT_ROLES = ['Architect', 'Implementer', 'Reviewer'];
 
 const record = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+// Read-only: why Factory may not save its private state in this project, or null. Checked before the user confirms
+// a task and again, with the .gitignore merge, right before the first write.
+export function factoryStoreIssue(cwd) {
+  for (const path of ['.agents', '.agents/factory', '.agents/factory/workflows', '.gitignore']) {
+    if (lstatSync(join(cwd, path), { throwIfNoEntry: false })?.isSymbolicLink()) return 'STATE_LINKED';
+  }
+  let tracked;
+  try {
+    tracked = execFileSync('git', ['ls-files', '--', '.agents/factory/'], { cwd, encoding: 'utf8', stdio: 'pipe' });
+  } catch { return 'NO_GIT'; }
+  return tracked ? 'STATE_TRACKED' : null;
+}
 
 export function validName(name) {
   return typeof name === 'string' && /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name) && name.length <= 100 && name !== 'archive';
@@ -85,6 +99,13 @@ export const AGENT_PHASES = {
 };
 const RESUMABLE = ['planning', 'review', 'Implementer', 'Reviewer'];
 
+// An automatic planning stop that a corrected plan can lift: the local check failed, not the reviewer, and the plan
+// was not written by a synthesis that reused an analysis session.
+export function fixablePlan(run) {
+  return run?.phase === 'planning-blocked' && run.previous === 'Planning check failed' && Array.isArray(run.specRounds)
+    && run.taskBudget?.charges?.at?.(-1)?.outcome !== 'invalid';
+}
+
 function catalog(workflow) {
   const code = workflow?.triage?.language;
   return typeof code === 'string' && Object.hasOwn(statusMessages, code) ? statusMessages[code] : statusMessages.en;
@@ -130,6 +151,7 @@ export function operatorStatus({
   // A charged spec review without an accepted reply can be asked once more with the same command.
   const continuation = automatic && ((useAgents && ['review', 'verify'].includes(key)) || key === 'verified'
     || (useAgents && unacceptedSpecReview(agents)));
+  const fixable = automatic && useAgents && fixablePlan(agents);
   const incomplete = automatic && useAgents && key === 'blocked' && Array.isArray(agents.incomplete)
     && agents.incomplete.length && agents.incomplete.every(id => typeof id === 'string' && /^\d+\.\d+$/.test(id));
   const rejected = automatic && useAgents && key === 'blocked' && agents.reviewRejected === true;
@@ -153,7 +175,7 @@ export function operatorStatus({
     : 'Reviewer requested changes. Repair allowance exhausted. Inspect previous in ')
     + '.agents/factory/agents/' + name + '.json'
     : incomplete ? (m === statusMessages.uk ? 'Виправлення вичерпано. Відкриті пункти ' : 'Repair allowance exhausted. Open tasks ')
-    + agents.incomplete.join(', ') : continuation ? rerun(c) : reviewedStart ? rerun(c) + m.manual + by : table[key][1](c, { reason, role, manual: by, recoverable });
+    + agents.incomplete.join(', ') : fixable ? fill(m.planFix, c.gate, c.run) : continuation ? rerun(c) : reviewedStart ? rerun(c) + m.manual + by : table[key][1](c, { reason, role, manual: by, recoverable });
   const reviewingPlan = automatic && role === 'Reviewer' && agents?.byRole?.Implementer?.attempts === 0;
   const phase = reviewingPlan ? 'agents:Spec Reviewer' : useAgents ? 'agents:' + (key === 'uncertain' && role !== 'role' ? role : key) : key;
   const inFlight = key === (useAgents ? 'uncertain' : 'verifying');
@@ -196,7 +218,7 @@ export function operatorStatus({
   // Deep planning is already paid for when only the spec review reply was lost: that one call may be asked again.
   const reviewRetry = useAgents && unacceptedSpecReview(agents);
   if (workflow?.prompt?.analysisDecision?.answer === 'yes' && workflow.phase === 'proposal' && !reviewRetry
-      && (!agents || key === 'uncertain' || key === 'planning-blocked' || (key === 'budget' && !recoverable))) {
+      && (!agents || key === 'uncertain' || (key === 'planning-blocked' && !fixable) || (key === 'budget' && !recoverable))) {
     const recovery = agents?.synthesisCheckpoint && !hold && key !== 'budget';
     const continueSynthesis = c.cmd('prompt --continue') + ' --resume-synthesis --json';
     return {

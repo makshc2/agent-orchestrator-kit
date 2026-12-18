@@ -64,6 +64,10 @@ Factory SHALL dispatch three independent read-only sessions concurrently for an 
 - **THEN** Tier 1 checks and bounded repairs apply to that plan without repeating analysis
 - **AND** implementation waits for independent specification review and reviewed start, followed by independent code review and verification
 
+#### Scenario: Full analyses
+- **WHEN** an analysis reply describes a solution, its risks and tests in up to 16000 characters
+- **THEN** synthesis receives it whole, also after a pause before synthesis, and only text beyond that bound is cut with a marker
+
 #### Scenario: Incomplete analysis
 - **WHEN** a worker fails, returns an invalid proposal or duplicates a session identity
 - **THEN** Factory accounts for trustworthy usage from all started workers and stops before synthesis or implementation

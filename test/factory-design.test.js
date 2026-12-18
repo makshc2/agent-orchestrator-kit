@@ -252,7 +252,9 @@ test('confirmed intake batches exports and resolves only used design data once t
   assert.match(read(join(p.cwd, 'Implementer.prompt')), /design-implementer.*Playwright/);
   assert.match(read(join(p.cwd, 'Implementer.prompt')), /\[Figma 1\] \[Figma 2\] \[Figma 1\]/);
   assert.match(read(join(p.cwd, 'Reviewer.prompt')), /Перевір код, візуальну відповідність/);
-  assert.throws(() => p.step(approve(plan)), /вже існує/);
+  const again = p.step(approve(plan));
+  assert.equal(again.phase, 'project-blocked');
+  assert.match(again.message, /^Назва задачі вже зайнята: demo\./);
   assert.equal(calls.length, 9);
 });
 

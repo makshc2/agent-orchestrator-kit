@@ -702,6 +702,60 @@ The CLI SHALL print hello.
   assert.equal(result.phase, 'review');
 });
 
+test('the architect learns which scenarios a MODIFIED requirement dropped, from the real offline check', t => {
+  const spec = (scenarios, text = 'The extension SHALL log the user in.') => '### Requirement: Login\n' + text + '\n'
+    + scenarios.map(name => '\n#### Scenario: ' + name + '\n- **WHEN** it runs\n- **THEN** it works\n').join('');
+  const f = fixture(t, { behavior: `
+    fs.mkdirSync(req.changeDir + '/specs/ext', { recursive: true });
+    process.chdir(req.changeDir);
+    fs.writeFileSync('proposal.md', '## Why\\nLogin is slow for every user.\\n## What Changes\\nSilent login.\\n## Non-goals\\nNone.\\n## Acceptance criteria\\nWorks.\\n');
+    fs.writeFileSync('tasks.md', '## 1. Login\\n- [ ] 1.1 Login\\n  Files: a.js\\n  Do: Log in.\\n  Done-when: It works.\\n');
+    const kept = req.previous?.includes('"Cancelled by user"') ? 'Cancelled by user' : 'Cancelled in window';
+    fs.writeFileSync('specs/ext/spec.md', '## MODIFIED Requirements\\n' + ${JSON.stringify(spec(['Default', '@']))}.replace('@', kept)
+      .replace('log the user in.', 'log the user in silently.'));
+  ` });
+  mkdirSync(join(f.cwd, 'openspec/specs/ext'), { recursive: true });
+  writeFileSync(join(f.cwd, 'openspec/specs/ext/spec.md'), '# ext Specification\n\n## Purpose\nDescribe how the extension signs users in, in every browser.\n\n## Requirements\n'
+    + spec(['Default', 'Cancelled by user']));
+  symlinkSync(new URL('../node_modules', import.meta.url), join(f.cwd, 'node_modules'), 'junction');
+  writeFileSync(join(f.cwd, 'package.json'), '{"name":"pilot","version":"1.0.0"}');
+  const result = f.invoke({ checkPlan: undefined });
+  assert.deepEqual(f.calls().map(c => c.role), ['Architect', 'Architect']);
+  const [header, detail] = f.calls()[1].previous.split('\n');
+  assert.equal(header, "openspec validate --strict failed: Change 'demo' has issues");
+  assert.match(detail, /^\[ERROR\] ext\/spec\.md: MODIFIED "Login" omits scenario\(s\) the current spec still has: "Cancelled by user"/);
+  assert.equal(result.phase, 'review');
+});
+
+test('a long plan check report reaches the architect as whole findings and the rest is counted', t => {
+  const f = fixture(t);
+  const findings = Array.from({ length: 12 }, (_, i) => 'finding ' + i + ' ' + 'x'.repeat(480));
+  let checks = 0;
+  const output = f.invoke({ checkPlan: () => ++checks === 1 ? report('openspec validate --strict failed: Change \'demo\' has issues', ...findings) : green() });
+  assert.equal(output.phase, 'review');
+  const { previous } = f.calls()[1];
+  assert.ok(previous.length <= 4096);
+  const lines = previous.split('\n');
+  assert.equal(lines[0], "openspec validate --strict failed: Change 'demo' has issues");
+  assert.deepEqual(lines.slice(1, -1), findings.slice(0, lines.length - 2));
+  assert.equal(lines.at(-1), '[' + (13 - lines.length + 1) + ' more findings not shown. The check runs again after this repair.]');
+  // One finding longer than the limit is shown from its start, never dropped.
+  const g = fixture(t);
+  let again = 0;
+  g.invoke({ checkPlan: () => ++again === 1 ? report('y'.repeat(5000)) : green() });
+  assert.equal(g.calls()[1].previous, 'y'.repeat(4084) + ' [truncated]');
+  // A report of a large plan passes 64 KiB with every validator line and is still read, not treated as unusable.
+  const h = fixture(t);
+  const many = Array.from({ length: 300 }, (_, i) => '[ERROR] s' + i + '/spec.md: ' + 'z'.repeat(280));
+  const large = report("openspec validate --strict failed: Change 'demo' has issues", ...many);
+  assert.ok(Buffer.byteLength(large.stdout) > 65536);
+  let third = 0;
+  assert.equal(h.invoke({ checkPlan: () => ++third === 1 ? large : green() }).phase, 'review');
+  assert.ok(h.calls()[1].previous.length <= 4096);
+  assert.match(h.calls()[1].previous, /^openspec validate --strict failed: Change 'demo' has issues\n\[ERROR\] s0\/spec\.md: /);
+  assert.match(h.calls()[1].previous, /\n\[\d+ more findings not shown\. The check runs again after this repair\.\]$/);
+});
+
 test('planning replaces findings, reserves usage before checking and preserves code repairs', t => {
   for (const pass of [true, false]) {
     const f = fixture(t, { strict: true });
@@ -727,7 +781,7 @@ test('planning replaces findings, reserves usage before checking and preserves c
 test('invalid or unavailable checks stop privately without partial feedback', t => {
   for (const child of [null, { ...green(), error: Error('PRIVATE ETIMEDOUT') },
     { ...green(), status: 1 }, { status: 1, stdout: 'PRIVATE' }, report('bad\0data'),
-    report('PRIVATE', 'x'.repeat(4090)), report('  '), { ...green(), stderr: 'x'.repeat(65537) },
+    report('  '), { ...green(), stderr: 'x'.repeat(4 * 1024 * 1024 + 1) },
     report('openspec validate --strict failed: npm error PRIVATE'),
     report('projected main specs: OpenSpec validation did not return a complete JSON report: PRIVATE')]) {
     const f = fixture(t);

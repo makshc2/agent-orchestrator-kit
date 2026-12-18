@@ -14,7 +14,8 @@ import { providerTimeout } from './factory-timeout.mjs';
 import { preflight } from './factory-auth.mjs';
 import { dispatchProvider } from './factory-providers.mjs';
 import { recordQuickCall, workflow } from './factory-workflow.mjs';
-import { INSTALLED_PREFIX, markRunning, readHold, validName } from './factory-status.mjs';
+import { INSTALLED_PREFIX, factoryStoreIssue, markRunning, readHold, validName } from './factory-status.mjs';
+import { freeName } from './factory-task-name.mjs';
 import { launchReport, quickEstimate, spending } from './factory-usd.mjs';
 import { codexProjection, projectionText } from './factory-projection.mjs';
 import { codexArgs, phaseCharge, phaseRow } from './factory-phase-models.mjs';
@@ -126,9 +127,32 @@ export function continuePrompt(name, options) {
   return { ...output, name, message: guidance(output, t) };
 }
 
+// What would refuse the launch after the user confirms is checked at every step before it, without writing anything:
+// a name that an existing task or change already uses, and Factory state that Git tracks or cannot hold.
+function projectBlock(plan, cwd) {
+  if (plan.phase === 'unavailable' || !plan.request) return;
+  const { name, language } = plan.request;
+  const t = promptText(language);
+  const block = (reason, message, extra) => ({ phase: 'project-blocked', reason, request: plan.request,
+    message: message + ' ' + t.notStarted + (extra?.next ? '\n' + extra.next : ''), ...extra });
+  const issue = factoryStoreIssue(cwd);
+  if (issue === 'NO_GIT') return block(issue, t.noGit);
+  if (issue === 'STATE_LINKED') return block(issue, t.stateLinked);
+  if (issue === 'STATE_TRACKED') {
+    return block(issue, t.stateTracked, { next: 'git rm -r --cached .agents/factory && git commit -m "Stop tracking Factory state"' });
+  }
+  if (validName(name) && exists(cwd, name)) {
+    const suggestedName = freeName(cwd, name);
+    const free = validName(suggestedName) ? ' ' + t.freeName + ' ' + suggestedName + '.' : '';
+    return block('NAME_TAKEN', t.nameTaken + ' ' + name + '.' + free, validName(suggestedName) ? { suggestedName } : {});
+  }
+}
+
 export function promptStep(input, options) {
   const { cwd, prepareStore } = options;
   const plan = planPrompt(input, cwd);
+  const project = projectBlock(plan, cwd);
+  if (project) return project;
   if (!plan.preview) return plan;
   const t = promptText(plan.request.language);
   const { ticket, limits, confirmation, binaryDigest, ...publicPlan } = plan;
@@ -155,11 +179,15 @@ function checkAccess(plan, cwd) {
   return preflight(routes, cwd, plan.request.language);
 }
 
+function exists(cwd, name) {
+  const store = join(cwd, '.agents/factory');
+  return [join(store, 'prompts', name), join(store, 'workflows', name + '.json'), join(store, 'agents', name + '.json'),
+    join(cwd, 'openspec/changes', name)].some(path => info(path));
+}
+
 function freshPaths(cwd, name, t) {
   const paths = pathsFor(cwd, name, t);
-  if ([paths.dir, paths.workflow, paths.agents, join(cwd, 'openspec/changes', name)].some(path => info(path))) {
-    throw Error(t.exists + ' factory status ' + name);
-  }
+  if (exists(cwd, name)) throw Error(t.exists + ' factory status ' + name);
   return paths;
 }
 
@@ -252,7 +280,7 @@ async function interactive(description, options) {
     let request = { description: task, language };
     while (true) {
       const step = await promptStep(request, options);
-      if (['unavailable', 'auth-blocked'].includes(step.phase)) return step;
+      if (['unavailable', 'auth-blocked', 'project-blocked'].includes(step.phase)) return step;
       request = step.request;
       if (step.phase === 'question') {
         const choices = step.choices?.map((item, i) => (i + 1) + ') ' + (t[item] ?? item)).join('  ') ?? '';
@@ -293,7 +321,7 @@ async function interactive(description, options) {
       if (['no', ''].includes(line)) return { cancelled: t.cancelled };
       if (step.confirmation && line === 'yes') {
         const result = await promptStep({ ...request, confirm: step.confirmation }, options);
-        if (!result.request) return result;
+        if (!result.request || result.phase === 'project-blocked') return result;
         request = result.request;
         if (result.phase === 'design-blocked') {
           const keys = ['retry', 'source', 'cancel'];

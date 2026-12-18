@@ -1,7 +1,7 @@
 import { cliMessages } from './factory-cli-messages.mjs';
 import { codexCostMicros } from '../bin/openai-cost-estimate.js';
 import { sumMeter } from './factory-phase-models.mjs';
-import { retryCounts } from './factory-retries.mjs';
+import { maxPlanningRepairs, retryCounts } from './factory-retries.mjs';
 
 const count = n => Number.isSafeInteger(n) && n >= 0;
 const same = (a, b) => a.phase === b.phase && a.model === b.model && a.effort === b.effort;
@@ -60,7 +60,7 @@ function queue(plan, automation, run, workflow, finished) {
         base.push(plan.enhanced ? 'synthesis' : 'architect');
       }
       base.push(specs ? 'spec-re-review' : 'spec-review');
-      p = 2 - (run?.planningRepairs ?? 0) - Number(correction);
+      p = maxPlanningRepairs(run ?? { automation }) - (run?.planningRepairs ?? 0) - Number(correction);
     }
     if (phase !== 'Reviewer') base.push(run?.byRole.Implementer.attempts ? 'fix' : 'implementation');
     base.push((run?.byRole.Reviewer.attempts ?? 0) > specs ? 're-review' : 'review');

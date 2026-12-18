@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+## [0.27.4] - 2026-12-18
+
+### Added
+
+- Factory checks the project before you confirm a task, at every step and without writing anything. A name already used by a Factory task or an OpenSpec change, Factory state tracked by Git, or a folder outside Git returns `project-blocked` in the task language with a reason (`NAME_TAKEN`, `STATE_TRACKED`, `NO_GIT`). A taken name comes with a free one in `suggestedName`; tracked state comes with the fix command in `next`. Before, these refusals came only after the confirmation, as English text on stderr with empty JSON output.
+- A plan that fails its local check after the last repair can be fixed by hand. `factory prompt --continue NAME --json` checks it again for free; a green plan goes on to its independent review under the same ceiling, with no new planning call. The stop names `gate-check --review NAME` for the errors.
+
+### Changed
+
+- The automatic cycle repairs the plan by itself up to six times instead of two, shared between failed plan checks and plan reviews that ask for changes, within the ceiling. The forecast still prices two. A direct `run` keeps two.
+- A plan edited after its check, for example by hand during a pause or during its review, no longer stops the task: it is checked again, a green plan is reviewed as edited and a red one goes back to the Architect. A code review during which the code changed counts as a failed review (`CODE_CHANGED`) and is asked once more for the current code.
+- Strict analyses keep up to 16000 characters each instead of 4096, so their risks and tests reach synthesis. The limit is one constant shared by the reply check, the saved checkpoint and the synthesis input; only text beyond it is cut, with a marker.
+
+### Fixed
+
+- The Architect receives the full OpenSpec error text after a failed plan check: each issue of `openspec validate NAME --strict --type change --json` on its own line with its file, for example the scenarios a MODIFIED requirement dropped. Before, it got only "Change 'NAME' has issues" and repaired blind. A long report keeps whole findings and counts the rest. With every line in it, the check report of a large plan can pass 64 KiB, so Factory reads up to 4 MiB of it before treating it as unusable. The plan rules now say that a MODIFIED requirement must repeat every existing scenario under its current name.
+- A denied tool call no longer discards a paid Claude plan or code review: the verdict and the cost are kept. Cursor stays strict.
+- `factory prompt --continue NAME --resume-synthesis` runs the synthesis. It always failed before the call, and the task became `uncertain` and asked to reconcile a call that had never happened.
+
 ## [0.27.3] - 2026-12-17
 
 ### Added

@@ -246,14 +246,13 @@ function summaryObject(raw, lenient) {
   throw Error('No summary object');
 }
 
-// `planning` replies come from a write-capable Architect call or an analysis slot. A denied tool call did not run;
-// Factory checks the plan files after the reply and validates the analysis answer itself, so denials alone
-// do not discard a measured reply and its cost.
-function cliReply(result, review, provider, analysis, planning = false, implementation = false) {
+// `deniable` replies survive a denied tool call. The call did not run, the reply is measured and paid for, and it is
+// judged on its own: an analysis or a review by its answer, a plan or an implementation from the files afterwards.
+function cliReply(result, review, provider, analysis, deniable = false, implementation = false) {
   check(result?.type === 'result' && result.is_error === false);
   check(result.subtype === undefined || result.subtype === 'success');
   const denials = result.permission_denials;
-  check(denials === undefined || (Array.isArray(denials) && (planning || !denials.length)));
+  check(denials === undefined || (Array.isArray(denials) && (deniable || !denials.length)));
   check(result.usage == null || (typeof result.usage === 'object' && !Array.isArray(result.usage)));
   const agent = result.session_id;
   const structured = analysis && provider === 'claude' && Object.hasOwn(result, 'structured_output');
@@ -287,7 +286,7 @@ function cliReply(result, review, provider, analysis, planning = false, implemen
     check(text(reply.summary, 4096));
     return { ...reply, agent, ...evidence };
   } catch {
-    if (planning && denials?.length && evidence.tokens !== null && evidence.costMicros !== null) {
+    if (deniable && denials?.length && evidence.tokens !== null && evidence.costMicros !== null) {
       return { summary: 'Plan call finished with denied tool calls', agent, ...evidence };
     }
     // The implementation itself is in the files and is checked and reviewed from them. A paid call whose closing
@@ -407,10 +406,9 @@ function dispatch(route, request, { cwd = process.cwd(), timeout, env = process.
     if (route.provider === 'codex' || route.provider === 'grok') {
       check(text(reply.agent, 128) && text(reply.summary, 4096) && meter(reply.tokens) && meter(reply.costMicros));
     } else {
-      // A denied read-only call in an analysis slot did not run either (for example Glob outside the project).
-      // A denied call did not run. Planning, analysis and implementation are checked from their files afterwards.
+      // Typical denials: Glob or Read outside the project in an analysis slot or a review.
       reply = cliReply(result, review, route.provider, analysis, route.provider === 'claude'
-        && (analysis || request.role === 'Implementer'
+        && (analysis || review || request.role === 'Implementer'
           || (request.role === 'Architect' && (request.operation === 'plan' || request.proposals !== undefined))),
       request.role === 'Implementer');
       if (review && !['APPROVE', 'REQUEST CHANGES'].includes(reply.verdict)) {

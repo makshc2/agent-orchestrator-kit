@@ -98,6 +98,25 @@ test('CLI gate reports a projected MODIFIED length finding even when delta valid
   });
 });
 
+test('CLI gate names each scenario a MODIFIED requirement drops, not only that the change has issues', () => {
+  withProject((root) => {
+    put(root, 'openspec/specs/auth/spec.md', PREFIX + req('Login', 'The system SHALL authenticate the user.') + '\n#### Scenario: Cancelled\n- **WHEN** closed\n- **THEN** nothing changes\n');
+    put(root, 'openspec/changes/update/specs/auth/spec.md', '## MODIFIED Requirements\n\n' + req('Login', 'The system SHALL authenticate the user silently.')
+      + '\n#### Scenario: Closed\u200b by user\n- **WHEN** closed\n- **THEN** nothing changes\n');
+    put(root, 'openspec/changes/update/proposal.md', '# Update\n\n## Why\n\nLogin must not ask the user again when the browser already knows them.\n\n## What Changes\n\n- Silent login.\n\n## Non-goals\n\n- Other features.\n\n## Acceptance criteria\n\n- Valid specs.\n');
+    put(root, 'openspec/changes/update/tasks.md', '- [ ] 1.1 Update login\n  Files: src/auth.js\n  Do: update login\n  Done-when: authentication tests pass\n');
+    const env = { ...process.env, OPENSPEC_TELEMETRY: '0', DO_NOT_TRACK: '1' };
+    const gate = spawnSync(process.execPath, [join(ROOT, 'bin/agent-orchestrator.js'), 'gate-check', '--review', 'update', '--json'], { cwd: root, encoding: 'utf-8', env, timeout: 30000 });
+    const report = JSON.parse(gate.stdout);
+    assert.equal(gate.status, 1, gate.stdout + gate.stderr);
+    assert.equal(report.errors[0], "openspec validate --strict failed: Change 'update' has issues");
+    const detail = report.errors.find((message) => message.startsWith('[ERROR] auth/spec.md: '));
+    assert.ok(detail?.includes('"Cancelled"'), JSON.stringify({ VERSION, report }));
+    // Text from the plan is data: no control or format character reaches the report.
+    assert.ok(report.errors.every((message) => !/[\p{Cc}\p{Cf}]/u.test(message)), JSON.stringify(report));
+  });
+});
+
 test('existing main specs outside the change are validated and clearly identified', () => {
   withProject((root) => {
     put(root, 'openspec/specs/legacy/spec.md', '# Legacy without required sections\n');

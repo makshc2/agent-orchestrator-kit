@@ -1,4 +1,4 @@
-import { retryPlan, maxRounds, reviewFailures } from './factory-retries.mjs';
+import { retryPlan, maxRounds, maxPlanningRepairs, reviewFailures } from './factory-retries.mjs';
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -234,7 +234,8 @@ export function callOrder(run) {
   const first = run.analysis ? 2 : 1;
   const retry = run.specRetry;
   check(retry === undefined || (count(retry) && retry >= first && retry <= a && !Object.hasOwn(run, 'phasePlan')));
-  check(count(a) && a <= first + 2 && Array.isArray(revisions) && revisions.length <= (retry === undefined ? 3 : 4));
+  const repairs = maxPlanningRepairs(run);
+  check(count(a) && a <= first + repairs && Array.isArray(revisions) && revisions.length <= repairs + (retry === undefined ? 1 : 2));
   let spec = 0;
   const planning = [];
   for (let attempt = 1; attempt <= a; attempt++) {
@@ -284,7 +285,7 @@ export function validatePhaseCalls(run, intake) {
   const i = attempts('Implementer');
   const r = attempts('Reviewer') - (run.specRounds?.length ?? 0) - reviewFailures(run).length + (run.unreviewed?.length ?? 0);
   const at = callOrder(run);
-  check([a, i, r].every(count) && a <= (plan.enhanced ? 4 : 3) && i <= maxRounds(run, plan) + 1 && r <= i && i - r <= 1);
+  check([a, i, r].every(count) && a <= (plan.enhanced ? 2 : 1) + maxPlanningRepairs(run) && i <= maxRounds(run, plan) + 1 && r <= i && i - r <= 1);
   const activePlan = retryPlan(run);
   const totals = Object.fromEntries(plan.roles.map(role => [role, []]));
   const pending = [];

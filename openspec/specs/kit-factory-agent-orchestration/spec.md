@@ -38,14 +38,18 @@ The conductor SHALL checkpoint each launch before execution, retain completed pr
 - **THEN** report its recorded verification handoff without relaunching agents
 
 ### Requirement: Automatic Tier 1 planning checks
-For new Standard and Strict runs the conductor SHALL run the local Node gate-check --review NAME after each valid plan-writing Architect reply and automatically allow at most two additional Architect launches for actionable failures within budget. Private read-only analyses MUST NOT count as Architect replies or repairs.
+For new Standard and Strict runs the conductor SHALL run the local Node gate-check --review NAME after each valid plan-writing Architect reply. Within budget it SHALL send the plan back to the Architect after each actionable failure and after each independent plan review that requests changes: at most six times in the automatic prompt cycle and at most twice in a direct run. Private read-only analyses MUST NOT count as Architect replies or repairs.
 
 #### Scenario: Recheck a repaired plan
 - **WHEN** two checks fail with usable findings and the third passes
 - **THEN** three Architect calls and three real checks precede the independent review pause
 
+#### Scenario: Revision after review
+- **WHEN** in the automatic cycle three independent plan reviews in a row request changes and the fourth approves
+- **THEN** the Architect revises the plan after each of the three and the run goes on to implementation without stopping
+
 #### Scenario: Exhaustion
-- **WHEN** the third check fails
+- **WHEN** the check after the last allowed repair fails
 - **THEN** planning stops without entering review or implementation
 
 #### Scenario: Synthesis and repair
@@ -53,14 +57,22 @@ For new Standard and Strict runs the conductor SHALL run the local Node gate-che
 - **THEN** the first Tier 1 check follows synthesis and the second follows the repair without repeating analysis
 
 ### Requirement: Private and complete planning feedback
-The conductor MUST pass every actionable error from the latest failed check together as inert previous data within 4096 characters, exclude unrelated warnings and keep raw logs out of CLI output and persisted state. It MUST stop when reliable complete feedback is unavailable.
+The conductor MUST pass every actionable error from the latest failed check, including each OpenSpec validation issue with its file, as inert previous data within 4096 characters, exclude unrelated warnings and keep raw logs out of CLI output and persisted state. Findings that do not fit MUST be counted, not cut, and are reported by the check after the repair. It MUST stop when the check result cannot be trusted.
 
 #### Scenario: Multiple errors
 - **WHEN** the gate reports task and proposal errors alongside informational warnings
 - **THEN** the next Architect receives both errors without warnings or earlier feedback
 
+#### Scenario: Validation details
+- **WHEN** strict OpenSpec validation fails because a MODIFIED requirement drops scenarios of the main spec
+- **THEN** the next Architect receives a line naming the delta file, the requirement and each dropped scenario
+
+#### Scenario: Long report
+- **WHEN** the findings together exceed 4096 characters
+- **THEN** the Architect receives whole findings in order and the number of findings left out
+
 #### Scenario: Unusable result
-- **WHEN** the gate cannot run, times out, returns inconsistent or empty failure data or exceeds capture or feedback bounds
+- **WHEN** the gate cannot run, times out, returns inconsistent or empty failure data or exceeds capture bounds
 - **THEN** the conductor blocks privately without dispatching a partial repair or advancing to review
 
 ### Requirement: Planning accounting and restart safety
@@ -77,6 +89,18 @@ The conductor SHALL charge all valid planning replies to shared token and cost t
 #### Scenario: Resume
 - **WHEN** an interrupted reservation, terminal planning stop or legacy checkpoint without a planning counter is loaded
 - **THEN** the recorded phase and binding protections apply without rerunning Architect
+
+#### Scenario: Plan fixed by hand
+- **WHEN** a plan that failed its check after the last repair is fixed by hand and the run is continued
+- **THEN** the check runs again without a model call, a passing plan goes on to its independent review under the same ceiling and a failing plan stays stopped without charges
+
+#### Scenario: Plan edited after its check
+- **WHEN** plan files change after their last passing check, during a pause or during the plan review
+- **THEN** the conductor checks them again before the review, reviews a passing plan as edited and returns a failing plan to the Architect while a repair is left
+
+#### Scenario: Code edited during review
+- **WHEN** the code changes while it is reviewed and the plan is unchanged
+- **THEN** that review counts as a failed review and the current code is checked and reviewed once more in the same round
 
 ### Requirement: Independent approval boundary
 The conductor SHALL run Tier 1 after every valid plan-writing Architect reply, including synthesis and repairs, before applying completion checks. Only a green check with passing completion checks SHALL end the invocation at independent specification review. Failed completion checks MUST persist a budget stop regardless of Tier 1 outcome. Code work SHALL remain subject to existing approved workflow start and plan identity checks on resume.

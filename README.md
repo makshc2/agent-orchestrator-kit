@@ -9,6 +9,19 @@ Agent Orchestrator Kit adds a local software development workflow to **Codex, Cl
 
 [Install](#quickstart) · [Upgrade](#update) · [Try a task](#local-factory-workflow) · [Set a budget](#budgets-and-codex-pricing) · [Monitor a run](#review-and-continue) · [Reference](docs/reference.md)
 
+## What changed in 0.27.4
+
+The Factory now repairs its own plan and keeps going. These changes come from a real run that stopped at `planning-blocked`:
+
+- **Plan repairs.** After a failed plan check or a plan review that asks for changes, the Architect revises the plan by itself, up to six times in an automatic cycle (two in a direct `run`), within the ceiling. The Architect now receives the full OpenSpec error text with its file, for example the scenarios a MODIFIED requirement dropped, and the plan rules say that such a requirement must repeat every existing scenario.
+- **Hand edits.** A plan or code edited by hand during a pause or a review is checked again for free and reviewed as edited, so the task is never restarted for it. A `planning-blocked` task can be fixed by hand and continued with `factory prompt --continue NAME --json`, with no new planning call.
+- **Checks before approval.** At every step, before you confirm, Factory reads the project and reports a taken task name (with a free `suggestedName`), Factory state tracked by Git (with the fix command) or a folder outside Git as `project-blocked`. Nothing is written.
+- **Analyses.** The three Strict analyses keep up to 16000 characters each instead of 4096, so their risks and tests reach the synthesis. The limit is one shared constant; only text beyond it is cut, with a marker.
+- **Denied tool call.** One denied tool call no longer discards a paid Claude review or analysis. The verdict and the cost are kept.
+- **Resume.** `factory prompt --continue NAME --resume-synthesis` runs the synthesis. It never did before.
+
+Upgrade: a task that is still running when you update ends, because its checkpoint is bound to the kit release. Start it again. If Git tracks `.agents/factory/` in your project, run `git rm -r --cached .agents/factory && git commit -m "Stop tracking Factory state"` once; the next launch tells you so before asking for approval.
+
 ## What changed in 0.27.3
 
 The Factory fixes in this release, found on real runs in a consumer project:
@@ -156,7 +169,7 @@ For a single active task, `npx agent-orchestrator-kit factory status --json --li
 
 **Test failures.** Use Node’s TAP reporter or Playwright with `--reporter=json` for [bounded diagnostics](docs/factory-prompt-intake.md#діагностика-тестів). The Implementer receives the failure category and validated test locations when available. Use [Codex projections](docs/factory-task-budget.md#codex-projections) to compare the remaining work with a scenario that uses all available retries.
 
-**Retries.** New Standard and Strict prompts allow up to two extra passes to complete unfinished tasks. These are counted separately from code repairs. Automatic setup forecasts one repair for Standard or two for Strict. Factory can grant further repairs one at a time, up to ten, while the work changes and the remaining USD budget covers the estimated fix and review. An explicit repair limit stays fixed. Zero disables both kinds of retry. Verification attempts retain their own limit. The final checkbox stays open until verification succeeds.
+**Retries.** New Standard and Strict prompts allow up to two extra passes to complete unfinished tasks. These are counted separately from code repairs. Automatic setup forecasts one repair for Standard or two for Strict. Factory can grant further repairs one at a time, up to ten, while the work changes and the remaining USD budget covers the estimated fix and review. An explicit repair limit stays fixed. Zero disables both kinds of retry. Verification attempts retain their own limit. The final checkbox stays open until verification succeeds. The plan has its own allowance: after each failed plan check or plan review that asks for changes, the Architect revises it, up to six times within the ceiling. A plan or code edited by hand during a pause or a review is checked and reviewed again instead of stopping the task.
 
 **Local checks.** In a trusted project, put an array of argument lists in `.agents/factory-checks.json`, for example `[["npm","test"],["npm","run","build"]]`. A JSON object keyed by task name scopes checks to individual tasks. Inspect these commands at preview. Factory executes them on the host before code review and supplies the results to the independent reviewer. A failed check returns the work to the Implementer while a repair is available. The normal full verification still follows code approval.
 

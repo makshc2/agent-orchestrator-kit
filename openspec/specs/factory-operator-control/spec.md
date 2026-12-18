@@ -195,6 +195,21 @@ Factory SHALL обчислювати стан оператора однією ч
 - **WHEN** виконано `factory report demo --other`
 - **THEN** stderr не містить рядка `Factory (`
 
+### Requirement: Перевірка проєкту до підтвердження
+На кожному кроці `factory prompt` до підтвердження Factory SHALL лише читати проєкт і повертати `project-blocked` мовою задачі, коли назва вже зайнята задачею Factory чи зміною OpenSpec (`NAME_TAKEN` з вільною назвою в `suggestedName`), Git відстежує `.agents/factory/` (`STATE_TRACKED` з командою виправлення в `next`) або команда запущена поза Git (`NO_GIT`). У `--json` відповідь MUST бути одним об’єктом JSON у stdout. Перевірка перед першим записом MUST лишатися.
+
+#### Scenario: Зайнята назва
+- **WHEN** для назви вже є каталог `.agents/factory/prompts/NAME`
+- **THEN** перший крок повертає `project-blocked` з `NAME_TAKEN` і `suggestedName` `NAME-2`, без підтвердження й без записаних файлів
+
+#### Scenario: Стан під Git
+- **WHEN** Git відстежує файли `.agents/factory/`
+- **THEN** `factory prompt --json` друкує об’єкт `project-blocked` мовою задачі, `next` прибирає стан із Git окремим комітом, і жодна модель не викликається
+
+#### Scenario: Назва зайнята після прев’ю
+- **WHEN** зміна з тією самою назвою з’являється між прев’ю та підтвердженням
+- **THEN** підтвердження повертає `project-blocked` з наступною вільною назвою й нічого не створює
+
 ### Requirement: Команда status лише читає
 `factory status NAME [--json]` SHALL друкувати рядок оператора, а з `--json` об'єкт з `name`, `workflow`, `agents`, `hold` і `operator`. Команда MUST NOT створювати чи змінювати файли й каталоги та MUST завершуватись кодом 0 для будь-якого прочитаного стану, також невідомого.
 

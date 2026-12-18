@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path';
 import { codexPricingFor } from '../bin/openai-cost-estimate.js';
 import { readCodexModel } from '../bin/session-client.js';
 import { supportedPair } from './factory-phase-models.mjs';
-import { analysisReplySchema, parseAnalysisReply } from './factory-analysis-reply.mjs';
+import { ANALYSIS_LIMIT, analysisReplySchema, parseAnalysisReply } from './factory-analysis-reply.mjs';
 import {
   CANONICAL_ROLE_TOKENS, closed, readKnowledge, renderKnowledge, validKnowledgePath,
 } from '../bin/project-knowledge.js';
@@ -82,7 +82,7 @@ function renderPrompt(request, cwd, role, instructions) {
 
 // OpenSpec strict validation rejects a requirement description above 500 characters.
 // The rules also name the only tools available, so a plan call does not try a shell.
-const PLAN_RULES = ' Keep each requirement description in a delta spec (the text between "### Requirement:" and its first "#### Scenario:") at most 500 characters, one behavior per requirement; put examples in scenarios and details in design.md or tasks.md. Never shorten a requirement by dropping behavior or scenarios. Edit only the plan files of this change with the file tools. Do not run shell commands or validators: Factory validates the plan after your reply.';
+const PLAN_RULES = ' Keep each requirement description in a delta spec (the text between "### Requirement:" and its first "#### Scenario:") at most 500 characters, one behavior per requirement; put examples in scenarios and details in design.md or tasks.md. Never shorten a requirement by dropping behavior or scenarios. A MODIFIED requirement replaces the whole requirement of the main spec: repeat every scenario it already has, each under its current name, then change their steps or add new scenarios. Edit only the plan files of this change with the file tools. Do not run shell commands or validators: Factory validates the plan after your reply.';
 
 export function buildPrompt(request, cwd = process.cwd()) {
   const synthesis = request?.proposals !== undefined;
@@ -108,7 +108,7 @@ export function buildPrompt(request, cwd = process.cwd()) {
   } else check(operation === undefined);
   if (synthesis) {
     check(role === 'Architect' && tier === 'Strict' && previous === null);
-    check(Array.isArray(proposals) && proposals.length === 3 && [0, 1, 2].every(i => text(proposals[i], 4096)));
+    check(Array.isArray(proposals) && proposals.length === 3 && [0, 1, 2].every(i => text(proposals[i], ANALYSIS_LIMIT)));
     instructions += ' ' + m.synthesis + (operation === 'plan' ? '' : PLAN_RULES);
   }
   return renderPrompt(request, cwd, role, instructions);
@@ -241,7 +241,8 @@ function runCodex(request, prompt, { cwd = process.cwd(), timeout, env = process
     codexSucceeded = true;
     usage = telemetry(child.stdout, model, effort, analysis);
     const info = lstatSync(last);
-    if (!info.isFile() || info.size > 64 * 1024) {
+    // An overlong analysis is cut below, so the file may be well above the limit. Anything larger is not an answer.
+    if (!info.isFile() || info.size > (analysis ? 12 * ANALYSIS_LIMIT : 64 * 1024)) {
       invalidReason = 'INVALID_ANSWER_FILE';
       check(false);
     }

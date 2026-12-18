@@ -14,6 +14,7 @@ import { continuePrompt, promptStep } from '../scripts/factory-prompt.mjs';
 import { forecast, quoteAnalysis } from '../scripts/factory-prompt-plan.mjs';
 import { statusReport } from '../scripts/factory-status.mjs';
 import { codexCostMicros, codexPricingFor, RATES } from '../bin/openai-cost-estimate.js';
+import { ANALYSIS_LIMIT } from '../scripts/factory-analysis-reply.mjs';
 
 const cli = fileURLToPath(new URL('../bin/agent-orchestrator.js', import.meta.url));
 const request = (description, answers = {}, name = 'demo') => ({ name, description, answers: { mode: 'auto', ...answers } });
@@ -85,7 +86,11 @@ function project(t) {
     "const session = req.kind === 'analysis' ? 'analysis-' + req.slot : spec ? 'SpecReviewer' : req.role;",
     "fs.appendFileSync('calls', JSON.stringify([session, req.remaining.costMicros])+'\\n');",
     "const price = req.kind === 'analysis' ? 0.02 : JSON.parse(fs.readFileSync('prices'))[req.role];",
-    "const answer = {summary, ...(req.role === 'Reviewer' && {verdict:'APPROVE'})};",
+    "const own = req.slot && fs.existsSync('analysis-text') && fs.readFileSync('analysis-text', 'utf8');",
+    "if (req.slot === 1 && fs.existsSync('pause-analysis')) { fs.mkdirSync('.agents/factory/holds', {recursive:true});",
+    "  fs.writeFileSync('.agents/factory/holds/demo.json', '{\"kind\":\"pause\",\"at\":1}'); }",
+    "if (req.proposals) fs.writeFileSync('proposals', JSON.stringify(req.proposals));",
+    "const answer = {summary: own || summary, ...(req.role === 'Reviewer' && {verdict:'APPROVE'})};",
     "console.log(JSON.stringify({type:'result', is_error:false, session_id:session, usage:{total_tokens:12},",
     "total_cost_usd:price, result:JSON.stringify(answer)}));",
   ].join('\n');
@@ -377,7 +382,9 @@ test('two approvals launch three priced Codex analyses and synthesis, then indep
   assert.deepEqual(ticket('demo').taskBudget, ticket('ordinary').taskBudget);
   assert.deepEqual(statusReport(p.cwd, 'demo').taskBudget.usd, first.usd);
   assert.equal(continuePrompt('demo', p.options).phase, 'held');
-  assert.throws(() => p.step(approve(plan)), /already exists/);
+  const again = p.step(approve(plan));
+  assert.equal(again.phase, 'project-blocked');
+  assert.equal(again.reason, 'NAME_TAKEN');
   assert.equal(p.log().length, 5);
   clearHold(p.cwd, 'demo');
   const done = continuePrompt('demo', p.options);
@@ -467,6 +474,49 @@ test('interactive auto and guided quote without defaults, repeat blanks, cancel 
   assert.equal(changed.match(/Використати поглиблене планування/g).length, 4);
   assert.deepEqual(p.log(), []);
   assert.ok(!existsSync(p.store));
+});
+
+// The limit is checked when the reply arrives, when the checkpoint is saved and when the synthesis prompt is built.
+// If one of them is stricter, the run stops after the three analyses are already paid for.
+test('long analyses reach synthesis whole, survive a pause before it, and only the excess is cut', t => {
+  const p = project(t);
+  const long = 'Рішення. ' + 'ж'.repeat(ANALYSIS_LIMIT - 60) + ' РИЗИКИ: втрата входу. ТЕСТИ: повторний вхід.';
+  assert.ok(long.length > 4096 && long.length <= ANALYSIS_LIMIT);
+  const launch = text => {
+    writeFileSync(join(p.cwd, 'analysis-text'), text);
+    const step = p.step(request('Migration'));
+    return p.step(approve(p.step(decide(step, 'yes'))));
+  };
+  const proposals = () => read(join(p.cwd, 'proposals'));
+  const checkpoint = () => read(join(p.store, 'agents/demo.json'));
+  const restart = () => {
+    for (const path of [p.store, join(p.cwd, 'openspec'), join(p.cwd, 'calls'), join(p.cwd, 'proposals')]) rmSync(path, { recursive: true, force: true });
+  };
+
+  assert.equal(launch(long).phase, 'held');
+  assert.deepEqual(proposals(), [long, long, long]);
+  clearHold(p.cwd, 'demo');
+  assert.equal(continuePrompt('demo', p.options).phase, 'human-pr');
+
+  restart();
+  assert.equal(launch(long + long).phase, 'held');
+  assert.deepEqual(proposals().map(text => [text.length, text.endsWith('\n[truncated]')]), Array(3).fill([ANALYSIS_LIMIT, true]));
+
+  // A pause after the analyses keeps their full text in the checkpoint. The synthesis then starts from it.
+  restart();
+  writeFileSync(join(p.cwd, 'pause-analysis'), '');
+  assert.equal(launch(long).phase, 'planning-blocked');
+  assert.deepEqual(checkpoint().synthesisCheckpoint, [long, long, long]);
+  assert.ok(!existsSync(join(p.cwd, 'proposals')));
+  clearHold(p.cwd, 'demo');
+  const preview = continuePrompt('demo', { ...p.options, resumeSynthesis: {} });
+  assert.equal(preview.phase, 'synthesis-preview', JSON.stringify(preview));
+  assert.equal(p.log().length, 3);
+  const resumed = continuePrompt('demo', { ...p.options, resumeSynthesis: { confirm: preview.confirmation } });
+  assert.equal(resumed.phase, 'held', JSON.stringify(resumed));
+  assert.deepEqual(proposals(), [long, long, long]);
+  assert.deepEqual(p.log().slice(3).map(row => row[0]), ['Architect']);
+  assert.equal(checkpoint().synthesisCheckpoint, undefined);
 });
 
 test('interactive 3+1 needs two explicit approvals and stops after synthesis with an unknown price', t => {
@@ -732,6 +782,41 @@ test('confirmed plan rejects unsafe storage and changed limits without invoking 
   writeFileSync(limits, JSON.stringify({ ...read(limits), costMicros: 50000000 }));
   assert.equal(continuePrompt('demo', p.options).phase, 'blocked');
   assert.equal(p.log().length, 1);
+});
+
+test('a taken name or Factory state tracked by Git is reported at the first step, before any approval, with nothing written', t => {
+  const p = project(t);
+  const files = () => execFileSync('git', ['status', '--porcelain', '--ignored', '--untracked-files=all'], { cwd: p.cwd, encoding: 'utf8' });
+  mkdirSync(join(p.store, 'prompts/demo'), { recursive: true });
+  writeFileSync(join(p.store, 'prompts/demo/ticket.json'), '{}');
+  const before = files();
+  const taken = p.step(request('Додай пошук'));
+  assert.equal(taken.phase, 'project-blocked');
+  assert.equal(taken.reason, 'NAME_TAKEN');
+  assert.equal(taken.suggestedName, 'demo-2');
+  assert.match(taken.message, /^Назва задачі вже зайнята: demo\. Вільна назва: demo-2\. Нічого не запущено/);
+  assert.equal(taken.confirmation, undefined);
+  assert.equal(files(), before);
+  execFileSync('git', ['add', '-f', '.agents/factory'], { cwd: p.cwd });
+  const remedy = 'git rm -r --cached .agents/factory && git commit -m "Stop tracking Factory state"';
+  for (const output of [p.step(request('Додай пошук', {}, 'demo-2')),
+    JSON.parse(p.run(['prompt', '--json'], JSON.stringify(request('Додай пошук', {}, 'demo-2')), 1))]) {
+    assert.equal(output.phase, 'project-blocked');
+    assert.equal(output.reason, 'STATE_TRACKED');
+    assert.equal(output.next, remedy);
+    assert.ok(output.message.startsWith('Стан Factory (.agents/factory/) відстежується в Git.'));
+    assert.ok(output.message.endsWith('\n' + remedy));
+  }
+  execFileSync('git', ['rm', '-r', '-q', '--cached', '.agents/factory'], { cwd: p.cwd });
+  const plan = p.step(request('Додай пошук', {}, 'demo-2'));
+  assert.equal(plan.phase, 'preview');
+  // A change that takes the name between the preview and the approval stops the approval before anything is written.
+  mkdirSync(join(p.cwd, 'openspec/changes/demo-2'), { recursive: true });
+  const late = p.step(approve(plan));
+  assert.equal(late.reason, 'NAME_TAKEN');
+  assert.equal(late.suggestedName, 'demo-3');
+  assert.ok(!existsSync(join(p.store, 'prompts/demo-2')) && !existsSync(join(p.cwd, '.gitignore')));
+  assert.deepEqual(p.log(), []);
 });
 
 test('only confirmed Standard launch and continuation consume learning drafts, with unchanged calls and USD', t => {

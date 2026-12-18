@@ -1,9 +1,13 @@
 import { closed } from '../bin/project-knowledge.js';
 
-const summaryLimit = 4096;
+// The one limit for an analysis. The reply, the saved checkpoint and the synthesis prompt all import it: when they
+// disagree, a run stops after the three analyses are already paid for. The prompts ask for half of it, because
+// authors overshoot, and a longer answer is cut and marked, never rejected.
+export const ANALYSIS_LIMIT = 16000;
+const reviewLimit = 4096;
 export const analysisReplySchema = {
   type: 'object',
-  properties: { summary: { type: 'string', description: 'Concise solution, risks, and tests. At most 4096 characters.' } },
+  properties: { summary: { type: 'string', description: 'Solution, risks and tests, all three. At most ' + ANALYSIS_LIMIT / 2 + ' characters.' } },
   required: ['summary'],
   additionalProperties: false,
 };
@@ -25,10 +29,10 @@ export function validAnalysisReason(reason) {
   return reasons.has(reason);
 }
 
-export function analysisSummaryReason(summary) {
+export function analysisSummaryReason(summary, limit = ANALYSIS_LIMIT) {
   if (typeof summary !== 'string') return 'SUMMARY_NOT_STRING';
   if (!summary.trim()) return 'EMPTY_SUMMARY';
-  if (summary.length > summaryLimit) return 'SUMMARY_TOO_LONG';
+  if (summary.length > limit) return 'SUMMARY_TOO_LONG';
   return undefined;
 }
 
@@ -45,14 +49,14 @@ export function parseAnalysisReply(raw) {
   return normalizeAnalysisReply(reply);
 }
 
-export function normalizeAnalysisReply(reply) {
+export function normalizeAnalysisReply(reply, limit = ANALYSIS_LIMIT) {
   if (!closed(reply, ['summary'])) return { invalidReason: 'INVALID_RESPONSE_FIELDS' };
-  const invalidReason = analysisSummaryReason(reply.summary);
+  const invalidReason = analysisSummaryReason(reply.summary, limit);
   if (invalidReason === 'SUMMARY_TOO_LONG') {
     const trimmed = reply.summary.trim();
-    if (trimmed.length <= summaryLimit) return { summary: trimmed };
+    if (trimmed.length <= limit) return { summary: trimmed };
     const marker = '\n[truncated]';
-    const summary = trimmed.slice(0, summaryLimit - marker.length)
+    const summary = trimmed.slice(0, limit - marker.length)
       .replace(/[\uD800-\uDBFF]$/, '').trimEnd();
     return { summary: summary + marker };
   }
@@ -62,19 +66,19 @@ export function normalizeAnalysisReply(reply) {
 export const reviewReplySchema = {
   type: 'object',
   properties: {
-    summary: { type: 'string', description: 'One line per task. At most 4096 characters.' },
+    summary: { type: 'string', description: 'One line per task. At most ' + reviewLimit + ' characters.' },
     verdict: { type: 'string', enum: ['APPROVE', 'REQUEST CHANGES'] },
   },
   required: ['summary', 'verdict'],
   additionalProperties: false,
 };
 
-// A reviewer answer has the same summary limits as an analysis answer plus a verdict.
-// The reason stays a fixed category; the raw answer is never kept.
+// A reviewer answer follows the analysis rules plus a verdict. Its limit is lower: the review becomes the `previous`
+// text of the next call and of the checkpoint. The reason stays a fixed category; the raw answer is never kept.
 export function normalizeReviewReply(reply) {
   if (!closed(reply, ['summary']) && !closed(reply, ['summary', 'verdict'])) return { invalidReason: 'INVALID_RESPONSE_FIELDS' };
   const { verdict, ...rest } = reply;
-  const answer = normalizeAnalysisReply(rest);
+  const answer = normalizeAnalysisReply(rest, reviewLimit);
   if (answer.invalidReason) return answer;
   // An unknown verdict is not a verdict: the conductor receives a summary without one and refuses it.
   return ['APPROVE', 'REQUEST CHANGES'].includes(verdict) ? { ...answer, verdict } : answer;

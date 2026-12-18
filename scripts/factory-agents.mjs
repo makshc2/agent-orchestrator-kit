@@ -1,5 +1,5 @@
 import { codexProjection } from './factory-projection.mjs';
-import { captureBaseline, reviewBoundary, retryPolicy, retryCounts, maxRounds, retryPlan, affordable, remember, projectChecks, evidenceNote, reviewFailures, MAX_REVIEW_FAILURES } from './factory-retries.mjs';
+import { captureBaseline, reviewBoundary, retryPolicy, retryCounts, maxRounds, maxPlanningRepairs, retryPlan, affordable, remember, projectChecks, evidenceNote, reviewFailures, MAX_REVIEW_FAILURES } from './factory-retries.mjs';
 import { providerTimeout, spawnProvider } from './factory-timeout.mjs';
 import { preflight } from './factory-auth.mjs';
 import { draft, recordReview, checkProgress, unfinishedTasks, handoffContext, bindDiagnostic, currentDiagnostic, codeSnapshot, currentApproval } from './factory-cycle.mjs';
@@ -30,7 +30,7 @@ import { codexCostMicros, codexPricingFor } from '../bin/openai-cost-estimate.js
 import {
   codexArgs, phaseCharge, phasePlanFor, phaseRow, PhaseUnavailable, validatePhaseCalls, validatePhasePlan,
 } from './factory-phase-models.mjs';
-import { SCRIPT_PREFIX, markRunning, operatorFor, readHold, validName } from './factory-status.mjs';
+import { SCRIPT_PREFIX, fixablePlan, markRunning, operatorFor, readHold, validName } from './factory-status.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -83,7 +83,7 @@ function validateBreakdown(run, limits) {
 function loadRun(run, { binding, limits, snapshot, budget, codexPricing, phasePlan, intake }) {
   const phases = ['uncertain', 'planning', 'review', 'Implementer', 'Reviewer', 'budget', 'blocked', 'planning-blocked', 'verify'];
   if (!phases.includes(run?.phase) || !count(run.repairs) || run.repairs > maxRounds(run, limits)
-      || (run.planningRepairs !== undefined && (!count(run.planningRepairs) || run.planningRepairs > 2))
+      || (run.planningRepairs !== undefined && (!count(run.planningRepairs) || run.planningRepairs > maxPlanningRepairs(run)))
       || !run.usage || Object.keys(run.usage).length !== 2
       || meters.some(key => run.usage[key] !== null && !count(run.usage[key]))) {
     throw Error('Invalid checkpoint');
@@ -111,7 +111,7 @@ function loadRun(run, { binding, limits, snapshot, budget, codexPricing, phasePl
   }
   if (run.reserved !== undefined || !text(run.previous, 4096)) throw Error('Invalid checkpoint');
   // A held plan repair can continue only while a planning repair is left.
-  if (run.phase === 'planning' && !(run.planningRepairs < 2)) throw Error('Invalid planning checkpoint');
+  if (run.phase === 'planning' && !(run.planningRepairs < maxPlanningRepairs(run))) throw Error('Invalid planning checkpoint');
   if (['review', 'planning', 'planning-blocked'].includes(run.phase)) {
     if (run.plan || run.repairs || run.implementer) throw Error('Invalid planning checkpoint');
   } else if (run.phase !== 'budget' && (!text(run.plan?.digest, 128)
@@ -170,23 +170,47 @@ function account(usage, reply, overflow) {
   return totals;
 }
 
+// The plan check report carries every validator line, so a large plan can pass 64 KiB. The architect still reads
+// at most 4096 characters of it (boundedFeedback); only a report beyond this size counts as unusable.
+const REPORT_BYTES = 4 * 1024 * 1024;
+
 function checkTier1(cwd, name) {
   return spawnSync(process.execPath, [
     join(root, 'bin/agent-orchestrator.js'), 'gate-check', '--review', name, '--json',
   ], {
-    cwd, shell: false, timeout: 90000, killSignal: 'SIGKILL', maxBuffer: 65536,
+    cwd, shell: false, timeout: 90000, killSignal: 'SIGKILL', maxBuffer: REPORT_BYTES,
     // Tier 1 reads the first validation line. Keep npm notices from masking it.
     env: { ...process.env, npm_config_offline: 'true', npm_config_loglevel: 'error',
       OPENSPEC_TELEMETRY: '0', DO_NOT_TRACK: '1' },
   });
 }
 
-// Empty feedback means green. Null means the complete report cannot be trusted.
+// Whole findings, in order, within the limit of `previous`. What does not fit is counted instead of cut, and the
+// check runs again after the repair, so the rest is reported then.
+export function boundedFeedback(findings, limit = 4096) {
+  const all = findings.join('\n');
+  if (all.length <= limit) return all;
+  const note = left => '\n[' + left + ' more ' + (left === 1 ? 'finding' : 'findings') + ' not shown. The check runs again after this repair.]';
+  const room = limit - note(findings.length).length;
+  const kept = [];
+  let size = -1;
+  for (const finding of findings) {
+    if (size + 1 + finding.length > room) continue;
+    kept.push(finding);
+    size += 1 + finding.length;
+  }
+  if (kept.length) return kept.join('\n') + note(findings.length - kept.length);
+  // Not even one finding fits: show the start of the first one.
+  const tail = findings.length > 1 ? note(findings.length - 1) : '';
+  return findings[0].slice(0, limit - tail.length - 12).replace(/[\uD800-\uDBFF]$/, '') + ' [truncated]' + tail;
+}
+
+// Empty feedback means green. Null means the report cannot be trusted.
 function planningFeedback(checkPlan, cwd, name, journal) {
   note(() => journal?.checkOpen());
   try {
     const { status, error, signal, stdout, stderr = '' } = checkPlan(cwd, name);
-    if (error || signal || Buffer.byteLength(stdout) > 65536 || Buffer.byteLength(stderr) > 65536) return null;
+    if (error || signal || Buffer.byteLength(stdout) > REPORT_BYTES || Buffer.byteLength(stderr) > REPORT_BYTES) return null;
     const { pass, errors } = JSON.parse(typeof stdout === 'string' ? stdout : new TextDecoder('utf8', { fatal: true }).decode(stdout));
     if (!Array.isArray(errors)) return null;
     if (status === 0 && pass === true && !errors.length) return '';
@@ -201,7 +225,7 @@ function planningFeedback(checkPlan, cwd, name, journal) {
           || (/^openspec validate/i.test(detail) && detail !== "openspec validate --strict failed: Change '" + name + "' has issues")) return null;
       findings.push(detail);
     }
-    const feedback = findings.join('\n');
+    const feedback = boundedFeedback(findings);
     return text(feedback, 4096) ? feedback : null;
   } catch {
     return null;
@@ -615,6 +639,21 @@ function conduct(argv, {
     run.phase = 'Architect';
   }
 
+  // After the last allowed repair, or when the check itself failed, the plan can be corrected by hand. Continuing checks
+  // it again, locally and for free. A green plan goes on to its independent review under the same ceiling, with no
+  // new planning call; a red one stays here. A synthesis that reused an analysis session is never reviewed.
+  if (state && automatic && resumeSynthesis === undefined && fixablePlan(run) && !readHold(cwd, name)) {
+    let revision;
+    if (planningFeedback(checkPlan, cwd, name, journal) === '') {
+      try { revision = draft(changeDir); } catch { /* No final verification task yet: the plan stays blocked. */ }
+    }
+    if (!revision) return handoff(run, name, tier, commandPrefix);
+    // Saved together with the review reservation: a refused login check leaves the stop as it was.
+    run.revision = revision;
+    run.previous = 'Plan corrected by hand passed the planning check';
+    run.phase = 'review';
+  }
+
   if (resumeSynthesis === undefined && !prechecked && ['Architect', 'planning', 'review', 'Implementer', 'Reviewer'].includes(run.phase)) {
     const direct = adapter === join(root, 'scripts/factory-codex-adapter.mjs')
       ? { provider: 'codex' } : { provider: 'adapter', adapter };
@@ -772,9 +811,35 @@ function conduct(argv, {
     let code, progress, localEvidence, boundary;
     // One review per plan revision. A reply that could not be accepted earns exactly one more (`specRetry`).
     const reviewedRevision = spec ? run.specRounds.filter(n => n === run.byRole.Architect.attempts).length : 0;
-    if (spec && (draft(changeDir) !== run.revision
-        || reviewedRevision > (run.specRetry === run.byRole.Architect.attempts ? 1 : 0))) {
+    if (spec && reviewedRevision > (run.specRetry === run.byRole.Architect.attempts ? 1 : 0)) {
       return result('blocked', run, 'Check plan revision');
+    }
+    if (spec) {
+      let current;
+      try { current = draft(changeDir); } catch { /* Checked or missing tasks: the local check below reports them. */ }
+      if (current !== run.revision) {
+        // The plan was edited after its last check, for example by hand during a pause or during the review itself.
+        // The edit is checked again, locally and for free: a green plan is the one reviewed, a red one goes back to the
+        // Architect while a planning repair is left, and only then does the run stop where the plan can be fixed by hand.
+        const recheck = planningFeedback(checkPlan, cwd, name, journal);
+        if (recheck === null) return result('blocked', run, 'Check plan revision');
+        if (recheck === '' && current) {
+          run.revision = current;
+          run.previous = 'Plan edited after its check passed the planning check again';
+          save();
+        } else if (run.planningRepairs < maxPlanningRepairs(run)) {
+          run.pendingFeedback = recheck || 'Provide all plan files and open numbered tasks. End with a dedicated [factory-verify] task.';
+          run.previous = 'Planning check failed';
+          run.phase = 'planning';
+          save();
+          continue;
+        } else {
+          run.previous = 'Planning check failed';
+          run.phase = 'planning-blocked';
+          save();
+          break;
+        }
+      }
     }
     if (automatic && role === 'Reviewer' && !spec) {
       // Includes old cycle checkpoints stopped between Implementer and
@@ -902,7 +967,8 @@ function conduct(argv, {
       return result('held', run, 'Lift the operator hold with ' + commandPrefix + 'resume ' + name);
     }
     const priorReviews = run.specRounds?.length ?? 0;
-    const prior = boundary || localEvidence
+    // A synthesis reads only the three analyses. After a pause `run.previous` names that stop, and the prompt refuses it.
+    const prior = synthesis ? null : boundary || localEvidence
       ? [boundary, localEvidence, run.previous].filter(Boolean).join('\n').slice(0, 4096)
       : feedback || run.previous;
     const block = automatic && role === 'Implementer' ? currentDiagnostic(cwd, name, run) : undefined;
@@ -987,10 +1053,12 @@ function conduct(argv, {
       // blocker. Keep the independent findings in the private checkpoint.
       const otherStop = timeOrCostStop || (budget && !automatic && changesRequested && !remaining.repairs);
       let staleReview = false;
+      let codeChanged = false;
       if (code) {
         try {
-          staleReview = progress !== checkProgress(changeDir).text || !currentPlan(changeDir, run.plan.digest)
-            || code !== codeSnapshot(cwd, name);
+          const planHolds = progress === checkProgress(changeDir).text && currentPlan(changeDir, run.plan.digest);
+          codeChanged = planHolds && code !== codeSnapshot(cwd, name);
+          staleReview = !planHolds || codeChanged;
         } catch { staleReview = true; }
       }
       // A code review reply that names no verdict is no review. It must never stop a second review of the same code.
@@ -1016,6 +1084,10 @@ function conduct(argv, {
         if (resume && resume !== 'blocked') run.budgetResume = resume;
         run.phase = 'budget';
         run.previous = run.budgetResume ? reply.summary : 'Budget stop';
+      } else if (codeChanged && codeRetryable) {
+        // The code changed while it was reviewed, for example by a fix made by hand. That review is about other code:
+        // it stays charged as a failed review and the current code is checked and reviewed once more.
+        codeRejected = { reason: 'CODE_CHANGED' };
       } else if (staleReview) {
         run.phase = 'blocked';
         run.previous = 'Code or plan changed during review';
@@ -1051,7 +1123,7 @@ function conduct(argv, {
           if (digest) {
             run.approvedDigest = digest;
             run.phase = 'review';
-          } else if (run.planningRepairs < 2) {
+          } else if (run.planningRepairs < maxPlanningRepairs(run)) {
             run.findings = reply.summary;
             run.pendingFeedback = reply.summary;
             run.phase = 'planning';
@@ -1059,7 +1131,7 @@ function conduct(argv, {
         }
       } else if (role === 'Architect') {
         run.previous = feedback === '' ? reply.summary : 'Planning check failed';
-        if (feedback && run.planningRepairs < 2) {
+        if (feedback && run.planningRepairs < maxPlanningRepairs(run)) {
           // Keep the durable reservation until the next launch or budget stop.
           delete run.reserved;
           run.phase = 'Architect';
@@ -1111,7 +1183,8 @@ function conduct(argv, {
         logFailure(cwd, name, { role: 'Reviewer', phase: 'review', attempt: row.attempts - priorReviews, reason: codeRejected.reason,
           retry, tokens: reply.tokens, costMicros: reply.costMicros, excerpt: reply.excerpt ?? reply.summary });
         if (retry) continue;
-        const stopped = result('blocked', run, 'The review reply could not be accepted (' + codeRejected.reason + ')');
+        const stopped = result('blocked', run, codeRejected.reason === 'CODE_CHANGED' ? 'The code changed during its review again (CODE_CHANGED)'
+          : 'The review reply could not be accepted (' + codeRejected.reason + ')');
         stopped.diagnostic = { provider: route.provider, role, reason: codeRejected.reason, exitCode: 0 };
         return stopped;
       }

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { dispatchAnalysis, dispatchProvider, loadProviders, supportsAnalysis } from '../scripts/factory-providers.mjs';
-import { analysisReplySchema, reviewReplySchema } from '../scripts/factory-analysis-reply.mjs';
+import { ANALYSIS_LIMIT, analysisReplySchema, normalizeReviewReply, reviewReplySchema } from '../scripts/factory-analysis-reply.mjs';
 
 const claude = { provider: 'claude' };
 const cursor = { provider: 'cursor' };
@@ -110,7 +110,7 @@ test('Claude and Cursor restrict fresh analysis sessions and receive the three p
       assert.ok(!pids.has(record.pid));
       pids.add(record.pid);
       assert.deepEqual(record.args, [...args, ...readOnly]);
-      assert.match(record.input, /independently.*solution.*risks.*tests.*4096/);
+      assert.match(record.input, /independently.*solution.*risks.*tests.*at most 8000 characters/);
       assert.doesNotMatch(record.input, /"verdict"|Create only|PRIVATE plan/);
       assert.deepEqual(JSON.parse(record.input.split('\n').at(-1)),
         { ...analysis, slot, changeDir: 'openspec/changes/demo', knowledge: '' });
@@ -133,9 +133,9 @@ test('analysis accounts for malformed proposals only from successful validated C
       assert.deepEqual(analyze(route, { result: body }), { ...evidence, usageOnly: true, invalidReason, tokens: 7, costMicros: 9 });
     }
     // A summary over the limit is a usable answer: it is cut to the limit and marked as truncated.
-    const cut = analyze(route, { result: JSON.stringify({ summary: 'x'.repeat(4097) }) });
+    const cut = analyze(route, { result: JSON.stringify({ summary: 'x'.repeat(ANALYSIS_LIMIT + 1) }) });
     assert.deepEqual({ ...cut, summary: undefined }, { ...ok, ...evidence, summary: undefined });
-    assert.equal(cut.summary.length, 4096);
+    assert.equal(cut.summary.length, ANALYSIS_LIMIT);
     assert.ok(cut.summary.startsWith('xxx') && cut.summary.endsWith('\n[truncated]'));
     // A denied read-only call in a Claude analysis slot did not run, so the measured answer is kept; Cursor has no such rule.
     // An answer that is not text (a Claude structured answer may arrive in another field) is an unusable proposal, still measured.
@@ -220,6 +220,29 @@ test('reply-usage: a broken review returns only the trusted CLI counters', t => 
       const patch = { result: JSON.stringify({ verdict: 'APPROVE', ...fields }), usage: undefined, costMicros: 0 };
       assert.deepEqual(run(route, 'Reviewer', patch), { ...evidence, usageOnly: true, invalidReason, tokens: null, costMicros: 0 });
     }
+  }
+});
+
+test('a denied tool call does not discard a paid Claude review, whatever the verdict', t => {
+  const { fake, run } = fixture(t);
+  for (const name of ['claude', 'cursor-agent']) fake(name, 'console.log(process.env.REPLY)');
+  const denied = { permission_denials: [{ tool_name: 'Read', tool_input: { file_path: '/PRIVATE' } }] };
+  for (const verdict of ['APPROVE', 'REQUEST CHANGES']) {
+    assert.deepEqual(run(claude, 'Reviewer', { result: answer(verdict), ...denied }), { ...ok, ...evidence, verdict });
+    const structured = { result: '', structured_output: { summary: 'ok', verdict }, ...denied };
+    assert.deepEqual(run(claude, 'Reviewer', structured), { ...ok, ...evidence, verdict });
+  }
+  // The denial never turns a reply without a verdict into a review. It is charged like any other unusable reply.
+  assert.deepEqual(run(claude, 'Reviewer', { result: 'APPROVE', ...denied }),
+    { ...evidence, usageOnly: true, invalidReason: 'INVALID_JSON', tokens: 7, costMicros: 9 });
+  // Without any counter there is nothing to charge, and Cursor reports no such list.
+  for (const [route, patch] of [[claude, { result: 'APPROVE', usage: undefined, costMicros: undefined }],
+    [claude, { result: answer('APPROVE'), permission_denials: 'PRIVATE' }], [cursor, { result: answer('APPROVE') }]]) {
+    assert.throws(() => run(route, 'Reviewer', { ...denied, ...patch }), error => {
+      assert.equal(error.message, 'Invalid provider response');
+      assert.doesNotMatch(JSON.stringify(error), /PRIVATE/);
+      return true;
+    });
   }
 });
 
@@ -390,6 +413,17 @@ test('failed launches and untrusted CLI replies are distinguished without echoin
     { result: JSON.stringify({ summary: 'x'.repeat(4097) }) }, { result: answer('APPROVE') },
     { usage: { total_tokens: -1 } }, { costMicros: Number.MAX_SAFE_INTEGER + 1 },
   ]) assert.throws(() => run(claude, 'Architect', patch), { message: 'Invalid provider response' });
+});
+
+test('an analysis may be longer than a review, and both are cut instead of refused', t => {
+  const { analyze } = analysisFixture(t);
+  const summary = 'ж'.repeat(ANALYSIS_LIMIT - 5) + ' тест';
+  for (const route of [claude, cursor]) assert.equal(analyze(route, { result: JSON.stringify({ summary }) }).summary, summary);
+  assert.equal(analyze(claude, { result: '', structured_output: { summary } }).summary, summary);
+  // A review becomes the `previous` text of the next call and of the checkpoint, so its own limit stays.
+  const review = normalizeReviewReply({ summary: 'y'.repeat(4097), verdict: 'APPROVE' });
+  assert.deepEqual([review.summary.length, review.summary.endsWith('\n[truncated]'), review.verdict], [4096, true, 'APPROVE']);
+  assert.match(reviewReplySchema.properties.summary.description, /At most 4096 characters/);
 });
 
 // Only the CLI metadata is real. The local wrapper supplies an anonymous

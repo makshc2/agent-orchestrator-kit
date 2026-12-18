@@ -85,3 +85,38 @@ export function validateProjectedSpecs(projectDir, plan) {
     rmSync(preview, { recursive: true, force: true });
   }
 }
+
+// One line per issue behind a failed `openspec validate NAME --strict --type change`, as the text report prints them.
+// The text report itself starts with a line that only says the change has issues, and a plan author needs the rest.
+// An empty list means the JSON report is missing or incomplete: the caller keeps its own first line.
+export function changeIssues(projectDir, name) {
+  let stdout;
+  try {
+    stdout = execFileSync(process.platform === 'win32' ? 'npx.cmd' : 'npx',
+      ['--no-install', 'openspec', 'validate', name, '--strict', '--type', 'change', '--json'], {
+        cwd: projectDir,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 60000,
+        maxBuffer: 4 * 1024 * 1024,
+        env: { ...process.env, OPENSPEC_TELEMETRY: '0', DO_NOT_TRACK: '1', npm_config_offline: 'true' },
+        shell: process.platform === 'win32',
+      });
+  } catch (error) {
+    stdout = error.stdout;
+  }
+  let report;
+  try { report = JSON.parse(stdout); } catch { return []; }
+  const item = Array.isArray(report?.items) && report.items.length === 1 ? report.items[0] : null;
+  if (!item || item.id !== name || item.valid !== false || !Array.isArray(item.issues)) return [];
+  // A plan text can carry control or format characters. They are data, never layout.
+  const clean = value => value.replace(/[\p{Cc}\p{Cf}\p{Cs}]/gu, ' ').replace(/\s+/g, ' ').trim();
+  const lines = [];
+  for (const issue of item.issues) {
+    if (!issue || !['ERROR', 'WARNING', 'INFO'].includes(issue.level)
+      || typeof issue.path !== 'string' || typeof issue.message !== 'string') return [];
+    // Strict validation fails on warnings too. Notes do not fail it.
+    if (issue.level !== 'INFO') lines.push(`[${issue.level}] ${clean(issue.path)}: ${clean(issue.message)}`);
+  }
+  return lines;
+}

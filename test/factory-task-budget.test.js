@@ -1,5 +1,5 @@
 import { RATES } from '../bin/openai-cost-estimate.js';
-import { retryPlan } from '../scripts/factory-retries.mjs';
+import { retryPlan, PLANNING_REPAIRS } from '../scripts/factory-retries.mjs';
 import { codexProjection } from '../scripts/factory-projection.mjs';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
@@ -1139,6 +1139,25 @@ test('a partial Codex batch keeps known evidence, never prices an unknown slot o
   }
 });
 
+test('a Codex-planned automatic task may use all six plan corrections and plan reviews, a direct run two', () => {
+  const originals = { ...RATES };
+  let plan;
+  try {
+    for (const model of Object.keys(RATES)) RATES[model] = { input: 2, cacheRead: 1, output: 8 };
+    plan = phasePlanFor({ tier: 'Standard', executors: labels('codex'), repairs: 1, tokens: 80000, cycle: 1 }, { source: 'bundled' });
+  } finally {
+    Object.assign(RATES, originals);
+  }
+  // The forecast prices the two corrections a plan usually needs; the automatic cycle may use six.
+  assert.deepEqual(['correction', 'spec-re-review'].map(phase => plan.rows.find(row => row.phase === phase).occurrences), [2, 2]);
+  const active = retryPlan({ phasePlan: plan, automation: { maxRepairs: 10, completions: 2, checks: [] }, repairs: 0 });
+  assert.equal(phaseRow(active, 'Architect', 1 + PLANNING_REPAIRS).occurrence, PLANNING_REPAIRS);
+  assert.equal(phaseRow(active, 'Reviewer', 1 + PLANNING_REPAIRS, undefined, true).occurrence, PLANNING_REPAIRS);
+  assert.throws(() => phaseRow(active, 'Architect', 2 + PLANNING_REPAIRS), /Invalid Codex phase plan/);
+  assert.equal(phaseRow(plan, 'Architect', 3).occurrence, 2);
+  assert.throws(() => phaseRow(plan, 'Architect', 4), /Invalid Codex phase plan/);
+});
+
 test('projection follows 14 paid calls across skipped reviews, restoration and verification', () => {
   const automation = { maxRepairs: 3, completions: 2, checks: [] };
   const limits = { repairs: 3, costMicros: 10000000 };
@@ -1177,11 +1196,13 @@ test('projection follows 14 paid calls across skipped reviews, restoration and v
     const { spentMicros, baseMicros, retryMicros } = codexProjection(plan, limits, { history, run, workflow });
     assert.deepEqual([spentMicros, baseMicros, retryMicros], expected.map(n => n * 1000), 'after call ' + run.phaseCalls.length);
   }
+  // While the plan is unapproved, the retry total holds every planning repair the automatic cycle has left (6 in all),
+  // each a correction and a plan review at $0.20.
   pay('Architect', 'planning');
-  totals(200, 1000, 3000);
+  totals(200, 1000, 4600);
   pay('Architect', 'review', { planningRepairs: 1 });
   pay('Reviewer', 'planning');
-  totals(600, 1400, 3000);
+  totals(600, 1400, 4600);
   pay('Architect', 'review', { planningRepairs: 2 });
   pay('Reviewer', 'review', { approvedDigest: 'approved' });
   totals(1000, 1400, 3000);

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { browserReport } from './fixtures/factory-cycle.js';
 import { statusReply } from './fixtures/factory-auth.js';
-import { captureBaseline, reviewBoundary, projectChecks, reviewFailures } from '../scripts/factory-retries.mjs';
+import { captureBaseline, reviewBoundary, projectChecks, reviewFailures, PLANNING_REPAIRS } from '../scripts/factory-retries.mjs';
 import { readPlan } from '../scripts/factory.mjs';
 import { bindDiagnostic, codeSnapshot, currentDiagnostic, handoffContext } from '../scripts/factory-cycle.mjs';
 import { callOrder } from '../scripts/factory-phase-models.mjs';
@@ -104,15 +104,21 @@ function claude(scenario) {
   const finding = 'Specify the exported string.';
   if (step === 'plan') {
     fs.mkdirSync(changeDir + '/specs/greeting', { recursive: true });
-    put('proposal.md', '## Why\nGreet users.\n## What Changes\nExport hello.\n## Capabilities\nGreeting.\n## Impact\nLibrary.\n## Non-goals\nTranslation.\n## Acceptance criteria\nReturn hello.\n');
+    put('proposal.md', '## Why\nGreet users.\n## What Changes\nExport hello.\n## Capabilities\nGreeting.\n## Impact\nLibrary.\n'
+      + (scenario === 'plan-fix' ? '' : '## Non-goals\nTranslation.\n## Acceptance criteria\nReturn hello.\n'));
     put('specs/greeting/spec.md', '## ADDED Requirements\n### Requirement: Greeting\nThe module SHALL export hello.\n#### Scenario: Default\n- **WHEN** loaded\n- **THEN** it exports hello\n');
     put('tasks.md', '- [ ] 1.1 Greeting\n  Files: hello.cjs\n  Do: Export hello.\n  Done-when: The module returns hello.\n'
       + '- [ ] 1.2 [factory-verify] Verify greeting\n  Files: check.cjs\n  Do: Run full checks.\n  Done-when: All checks pass.\n');
     const revise = previous?.includes(finding) && read('review.md').includes('REQUEST CHANGES');
-    put('design.md', scenario === 'repair' && !revise ? 'Export a greeting.' : 'Export the string "hello".');
+    const plans = calls.filter(call => call === 'plan').length;
+    put('design.md', (scenario === 'repair' && !revise) || (scenario === 'review-thrice' && plans < 3)
+      ? 'Export a greeting.' : 'Export the string "hello".');
   } else if (step === 'spec-review') {
     const seen = calls.filter(call => call === 'spec-review').length;
     if (seen) fs.writeFileSync('../spec-previous-' + seen, previous ?? '');
+    // Someone edits the plan by hand while it is reviewed: a harmless wording fix, or one that breaks the proposal.
+    if (scenario === 'plan-edit' && !seen) put('design.md', read('design.md') + '\nKeep it plain.');
+    if (scenario === 'plan-break' && !seen) put('proposal.md', read('proposal.md').replace(/## Non-goals[\s\S]*/, ''));
     const reject = !read('design.md').includes('"hello"');
     answer.verdict = reject ? 'REQUEST CHANGES' : 'APPROVE';
     answer.summary = (reject ? '1.1 | ✗ | ' + finding : '1.1 | ✓ | Clear export contract.')
@@ -140,7 +146,7 @@ function claude(scenario) {
     const asked = calls.filter(call => call === 'Reviewer').length;
     if (asked) fs.writeFileSync('../review-previous-' + asked, previous ?? '');
     if (['checks', 'code-checks'].includes(scenario) && !previous.includes('Check 1 exit 0')) process.exit(7);
-    if (scenario === 'drift') fs.appendFileSync('hello.cjs', '// changed during review');
+    if (scenario === 'drift' || (scenario === 'drift-once' && !asked)) fs.appendFileSync('hello.cjs', '// changed during review');
     if (['drift', 'partial-rejected', 'reserve', 'unchanged'].includes(scenario)
         || (scenario === 'adaptive' && calls.filter(c => c === 'Reviewer').length < 2)
         || (scenario === 'repair' && !calls.includes('Reviewer'))) {
@@ -158,6 +164,7 @@ function claude(scenario) {
     type: 'result', is_error: false,
     session_id: 'session-' + (reused ? calls.indexOf('spec-review') : calls.length),
     usage: { total_tokens: 12 }, total_cost_usd: scenario === 'reserve' && step === 'Reviewer' ? 8 : 0.01,
+    ...(scenario === 'denied' && role === 'Reviewer' && { permission_denials: [{ tool_name: 'Read', tool_input: { file_path: 'PRIVATE_PATH' } }] }),
     result: answer.prose ?? JSON.stringify(answer),
   }));
 }
@@ -267,6 +274,41 @@ test('one confirmation runs both reviews and full verification, then resumes wit
   assert.notEqual(stale.operator.phase, 'human-pr');
   assert.notEqual(p.run(['status', 'demo', '--json']).workflow.phase, 'human-pr');
   assert.deepEqual(p.calls(), expected);
+});
+
+test('reviews whose reading of a file was denied keep their verdicts and run once each', t => {
+  const p = project(t, 'denied');
+  const result = p.approve();
+  assert.equal(result.phase, 'human-pr', JSON.stringify(result));
+  assert.deepEqual(p.calls(), ['plan', 'spec-review', 'implement', 'Reviewer', 'verify']);
+  assert.deepEqual(result.usage, { tokens: 48, costMicros: 40000 });
+  assert.match(p.read('review.md'), /APPROVE/);
+  assert.ok(!existsSync(join(p.cwd, '.agents/factory/failures/demo.jsonl')));
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_PATH/);
+});
+
+test('a plan that fails its check after the last repair can be fixed by hand and continues without planning again', t => {
+  const p = project(t, 'plan-fix');
+  const plans = Array(1 + PLANNING_REPAIRS).fill('plan');
+  const stopped = p.approve(1);
+  assert.equal(stopped.phase, 'planning-blocked');
+  assert.deepEqual(p.calls(), plans);
+  assert.match(stopped.operator.operatorAction, /gate-check --review demo lists the errors.*prompt --continue demo checks the plan again for free/);
+  assert.doesNotMatch(stopped.operator.operatorAction, /new task|Terminal/);
+  // The same check that the operator is pointed to names the missing sections.
+  const gate = spawnSync(process.execPath, [join(root, 'bin/agent-orchestrator.js'), 'gate-check', '--review', 'demo'], { cwd: p.cwd, encoding: 'utf8' });
+  assert.match(gate.stdout + gate.stderr, /Non-goals/);
+  // Still broken: the check runs again, nothing is paid, nothing is reserved.
+  const still = p.resume(1);
+  assert.equal(still.phase, 'planning-blocked');
+  assert.deepEqual(p.calls(), plans);
+  assert.deepEqual(still.usage, stopped.usage);
+  p.put('openspec/changes/demo/proposal.md', p.read('proposal.md') + '## Non-goals\nTranslation.\n## Acceptance criteria\nReturn hello.\n');
+  const result = p.resume();
+  assert.equal(result.phase, 'human-pr', JSON.stringify(result));
+  assert.deepEqual(p.calls(), [...plans, 'spec-review', 'implement', 'Reviewer', 'verify']);
+  assert.equal(result.byRole.Architect.attempts, 1 + PLANNING_REPAIRS);
+  assert.match(p.read('review.md'), /APPROVE/);
 });
 
 const failureRows = p => readFileSync(join(p.cwd, '.agents/factory/failures/demo.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
@@ -434,11 +476,50 @@ test('reusing the spec reviewer session for code review blocks verification and 
   assert.deepEqual(p.calls(), ['plan', 'spec-review', 'implement', 'Reviewer']);
 });
 
-test('code changes during a rejected review block repair and leave verification pending', t => {
+test('code that keeps changing during its reviews is reviewed once more, then stops with the reason and verification pending', t => {
   const p = project(t, 'drift');
-  assert.equal(p.approve(1).phase, 'blocked');
+  const stopped = p.approve(1);
+  assert.equal(stopped.phase, 'blocked');
+  assert.equal(stopped.diagnostic.reason, 'CODE_CHANGED');
   assert.match(p.read('tasks.md'), /- \[ \] 1\.2/);
-  assert.deepEqual(p.calls(), ['plan', 'spec-review', 'implement', 'Reviewer']);
+  assert.deepEqual(p.calls(), ['plan', 'spec-review', 'implement', 'Reviewer', 'Reviewer']);
+  assert.deepEqual(failureRows(p).map(row => [row.reason, row.retry]), [['CODE_CHANGED', true], ['CODE_CHANGED', false]]);
+});
+
+test('a fix made by hand during a code review is reviewed again instead of stopping the run', t => {
+  const p = project(t, 'drift-once');
+  const result = p.approve();
+  assert.equal(result.phase, 'human-pr', JSON.stringify(result));
+  assert.deepEqual(p.calls(), ['plan', 'spec-review', 'implement', 'Reviewer', 'Reviewer', 'verify']);
+  assert.match(readFileSync(join(p.cwd, 'hello.cjs'), 'utf8'), /changed during review/);
+});
+
+test('after each review that asks for changes the architect revises the plan, up to six times, and the run goes on', t => {
+  const p = project(t, 'review-thrice');
+  const result = p.approve();
+  assert.equal(result.phase, 'human-pr', JSON.stringify(result));
+  // Three reviews in a row ask for changes. Earlier releases stopped at the third: two repairs were the limit.
+  assert.deepEqual(p.calls(), ['plan', 'spec-review', 'plan', 'spec-review', 'plan', 'spec-review', 'plan', 'spec-review',
+    'implement', 'Reviewer', 'verify']);
+  assert.equal(result.byRole.Architect.attempts, 4);
+  assert.match(p.read('review.md'), /APPROVE/);
+  // The saved task with three plan repairs loads again: continuing reports the finished result and calls nobody.
+  assert.equal(p.resume().phase, 'human-pr');
+  assert.equal(p.calls().length, 11);
+});
+
+test('a plan edited during its review is checked again and reviewed as edited, a broken edit is repaired first', t => {
+  const edit = project(t, 'plan-edit');
+  const edited = edit.approve();
+  assert.equal(edited.phase, 'human-pr', JSON.stringify(edited));
+  assert.deepEqual(edit.calls(), ['plan', 'spec-review', 'spec-review', 'implement', 'Reviewer', 'verify']);
+  assert.match(edit.read('design.md'), /Keep it plain/);
+  assert.deepEqual(failureRows(edit).map(row => [row.reason, row.retry]), [['PLAN_CHANGED', true]]);
+  const broken = project(t, 'plan-break');
+  const repaired = broken.approve();
+  assert.equal(repaired.phase, 'human-pr', JSON.stringify(repaired));
+  assert.deepEqual(broken.calls(), ['plan', 'spec-review', 'plan', 'spec-review', 'implement', 'Reviewer', 'verify']);
+  assert.match(broken.read('proposal.md'), /## Non-goals/);
 });
 
 test('a partial implementation uses a completion before the first code review', t => {

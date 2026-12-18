@@ -80,7 +80,8 @@ function reviewLines(summary, rows) {
 }
 
 export function recordReview(cwd, name, dir, revision, reply, previous) {
-  if (draft(dir) !== revision) throw new SpecReviewRejected('PLAN_CHANGED', false);
+  // The plan was edited during its review. The reply is about another revision; the edit is checked and reviewed instead.
+  if (draft(dir) !== revision) throw new SpecReviewRejected('PLAN_CHANGED');
   const approved = reply.verdict === 'APPROVE';
   const { rows } = tasks(dir);
   const lines = reviewLines(reply.summary, rows);

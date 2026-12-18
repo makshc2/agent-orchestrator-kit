@@ -10,7 +10,7 @@ import { execSync, execFileSync } from 'child_process';
 import { parseEnvFile, parseFigmaUrl, readFigmaToken } from './figma.js';
 import { reviewVerdicts } from './review-verdict.js';
 import {
-  INSTALLED_PREFIX as FACTORY_PREFIX, callInfo, holdFactory, intakeDone, operatorFor, statusReport, usageLine, validName,
+  INSTALLED_PREFIX as FACTORY_PREFIX, callInfo, factoryStoreIssue, holdFactory, intakeDone, operatorFor, statusReport, usageLine, validName,
 } from '../scripts/factory-status.mjs';
 import { codexLines, liveView, readLive } from '../scripts/factory-live.mjs';
 import { randomUUID } from 'node:crypto';
@@ -18,7 +18,7 @@ import { attributeCodex, projectSourceIds, warnAttribution, withMetricsLock } fr
 import { collectSpend } from './spend-collect.js';
 import { describeClaudeCostEstimate } from './claude-cost-estimate.js';
 import { resolveRestoreClient, ampThreadIdFromEnv } from './session-client.js';
-import { validateProjectedSpecs } from './spec-preflight.js';
+import { changeIssues, validateProjectedSpecs } from './spec-preflight.js';
 import { collectRecoverySources } from './recovery-sources.js';
 import { CANONICAL_ROLE_TOKENS, readKnowledge, renderKnowledge, slug, validKnowledgePath } from './project-knowledge.js';
 import { storedLanguage } from '../scripts/factory-language.mjs';
@@ -3795,6 +3795,7 @@ function runTier1Review(projectDir, name) {
     changeValid = false;
     const detail = openspecFailureLine(`${e.stdout || ''}${e.stderr || ''}`);
     errors.push(`openspec validate --strict failed: ${detail}`);
+    errors.push(...changeIssues(projectDir, name));
   }
 
   const lint = runTasksLint(projectDir, name, { quiet: true, requireTasks: true });
@@ -5640,17 +5641,14 @@ evidenceOptions(hooksCommand
   .action(printEvidence);
 
 function prepareFactoryStore(cwd) {
-  const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' });
   const store = '.agents/factory/';
-  for (const path of ['.agents', '.agents/factory', '.agents/factory/workflows', '.gitignore']) {
-    if (lstatSync(join(cwd, path), { throwIfNoEntry: false })?.isSymbolicLink()) {
-      throw Error('Factory state and ignore paths must not be symbolic links');
-    }
-  }
-  if (git('ls-files', '--', store)) throw Error('Factory state must not be tracked by Git');
+  const issue = factoryStoreIssue(cwd);
+  if (issue === 'STATE_LINKED') throw Error('Factory state and ignore paths must not be symbolic links');
+  if (issue === 'STATE_TRACKED') throw Error('Factory state must not be tracked by Git');
+  if (issue === 'NO_GIT') throw Error('Factory needs a Git repository');
   mergeGitignore(cwd, [store], { silent: true });
   try {
-    git('check-ignore', '--quiet', '--', store);
+    execFileSync('git', ['check-ignore', '--quiet', '--', store], { cwd, encoding: 'utf8', stdio: 'pipe' });
   } catch {
     throw Error('Git must ignore .agents/factory/ before Factory can save private state');
   }

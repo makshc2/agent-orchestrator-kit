@@ -72,6 +72,14 @@ export function reviewFailures(run) {
   return failed;
 }
 
+// A plan goes back to the Architect when its local check fails or its independent review asks for changes. The
+// automatic cycle allows up to 6 such repairs, each followed by a fresh check and review, as long as the ceiling holds.
+// The forecast still prices the 2 a plan usually needs. A direct run keeps 2.
+export const PLANNING_REPAIRS = 6;
+export function maxPlanningRepairs(run) {
+  return run?.automation ? PLANNING_REPAIRS : 2;
+}
+
 export function maxRounds(run, limits) {
   const counts = retryCounts(run, limits);
   return counts.maxRepairs + counts.maxCompletions;
@@ -82,7 +90,8 @@ export function retryPlan(run) {
   if (!plan || !run.automation) return plan;
   const max = maxRounds(run, plan);
   return { ...plan, rows: plan.rows.map(row => row.phase === 'fix' ? { ...row, occurrences: max }
-    : row.phase === 're-review' ? { ...row, occurrences: run.automation.maxRepairs } : row) };
+    : row.phase === 're-review' ? { ...row, occurrences: run.automation.maxRepairs }
+      : ['correction', 'spec-re-review'].includes(row.phase) ? { ...row, occurrences: PLANNING_REPAIRS } : row) };
 }
 
 // Use actual charges where available. Reserve enough for an independent

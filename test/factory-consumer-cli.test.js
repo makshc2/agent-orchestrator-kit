@@ -6,6 +6,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { PLANNING_REPAIRS } from '../scripts/factory-retries.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
@@ -520,7 +521,8 @@ test('offline packed Factory operates in a separate consumer without kit sources
   assert.deepEqual(phases.map(({ calls, state, estimatedMicros, ...row }) => row),
     codexPlan.preview.phasePlan.rows.map(row => row.phase === 'fix'
       ? { ...row, occurrences: maxRepairs + completions }
-      : row.phase === 're-review' ? { ...row, occurrences: maxRepairs } : row));
+      : row.phase === 're-review' ? { ...row, occurrences: maxRepairs }
+        : ['correction', 'spec-re-review'].includes(row.phase) ? { ...row, occurrences: PLANNING_REPAIRS } : row));
   assert.equal(estimatedMicros, 82);
   assert.equal(byModel['gpt-6.1-terra'].estimatedMicros, 28);
   assert.equal(byModel['gpt-6.2-sol'].estimatedMicros, 54);
