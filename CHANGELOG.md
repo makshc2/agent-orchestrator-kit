@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-20
+
+### Added
+
+- New automatic Standard and Strict tasks can pause between paid calls. Use `factory prompt --continue NAME --raise-ceiling USD` to increase the ceiling, or `--unmeasured-cost USD` when prompted for a missing price. An explicit `unlimited` ceiling includes spend notices at $25, $50 and $100.
+- A read-only design agent supplements captured design references with project-specific decisions. The final handoff reports checks the agents could not perform.
+- `learning answer NAME` records a held review finding only when the user agrees to save it and expects it to recur in the project.
+
+### Changed
+
+- Repair and verification counts are forecasts for new automatic tasks. The cycle continues while the budget covers the next round and the work changes. Direct runs retain numeric limits.
+- Factory stops before reviewing a previously rejected plan again, including alternating drafts. Three matching local failures or full verification failures in a row stop the task until the work changes.
+
+### Fixed
+
+- Round forecasts include operator estimates. A suggested ceiling exceeds the amount already spent even when the next call has no known price.
+- Automatic status discovery, learning answers and correction recording keep working after verification exceeds its forecast.
+
 ## [0.27.4] - 2026-12-18
 
 ### Added

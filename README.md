@@ -9,9 +9,17 @@ Agent Orchestrator Kit adds a local software development workflow to **Codex, Cl
 
 [Install](#quickstart) · [Upgrade](#update) · [Try a task](#local-factory-workflow) · [Set a budget](#budgets-and-codex-pricing) · [Monitor a run](#review-and-continue) · [Reference](docs/reference.md)
 
+## What changed in 0.28.0
+
+- **Resumable budgets.** New automatic Standard and Strict tasks use repair and verification counts as forecasts. Factory pauses before the next paid call if the balance cannot cover the next round. You can raise the task ceiling or supply a missing cost estimate when prompted.
+- **Retry protection.** Factory stops before paying to review a rejected plan again. Three matching failures in a row also stop local checks or full verification. Fix the work and run `npx agent-orchestrator-kit factory prompt --continue NAME --json`.
+- **Design and review.** A read-only design agent can fill in missing UI decisions. The final handoff lists items the agents could not verify and asks which review findings to save for this project.
+
+Finish active Factory tasks before upgrading. Their checkpoints are tied to the installed release.
+
 ## What changed in 0.27.4
 
-The Factory now repairs its own plan and keeps going. These changes come from a real run that stopped at `planning-blocked`:
+Version 0.27.4 introduced the following changes after a run stopped at `planning-blocked`.
 
 - **Plan repairs.** After a failed plan check or a plan review that asks for changes, the Architect revises the plan by itself, up to six times in an automatic cycle (two in a direct `run`), within the ceiling. The Architect now receives the full OpenSpec error text with its file, for example the scenarios a MODIFIED requirement dropped, and the plan rules say that such a requirement must repeat every existing scenario.
 - **Hand edits.** A plan or code edited by hand during a pause or a review is checked again for free and reviewed as edited, so the task is never restarted for it. A `planning-blocked` task can be fixed by hand and continued with `factory prompt --continue NAME --json`, with no new planning call.
@@ -169,7 +177,7 @@ For a single active task, `npx agent-orchestrator-kit factory status --json --li
 
 **Test failures.** Use Node’s TAP reporter or Playwright with `--reporter=json` for [bounded diagnostics](docs/factory-prompt-intake.md#діагностика-тестів). The Implementer receives the failure category and validated test locations when available. Use [Codex projections](docs/factory-task-budget.md#codex-projections) to compare the remaining work with a scenario that uses all available retries.
 
-**Retries.** For new Standard and Strict prompts the repairs and verify answers are forecasts: they size the estimate and limit nothing. Automatic setup forecasts one repair for Standard or two for Strict, and an answer of zero still forecasts one. Code repairs, completion passes, plan repairs and full-verification attempts continue while the ceiling holds and each round makes progress. A round that repeats rejected code, an Architect reply that leaves the plan unchanged and three identical failed verifications in a row stop the task as `stalled` without a paid call; after a hand edit, `factory prompt --continue NAME` reviews the new revision. The final checkbox stays open until verification succeeds. Earlier tasks and direct `factory run` keep their numeric limits: an explicit repair limit stays fixed, zero disables retries and verification attempts keep their own limit. A plan or code edited by hand during a pause or a review is checked and reviewed again instead of stopping the task.
+**Retries.** For new Standard and Strict prompts the repairs and verify answers are forecasts: they size the estimate and limit nothing. Automatic setup forecasts one repair for Standard or two for Strict, and an answer of zero still forecasts one. Code repairs, completion passes, plan repairs and full-verification attempts continue while the ceiling holds and each round makes progress. Factory stops as `stalled` before another paid call if a round repeats rejected code or a rejected plan, or if a local check or full verification fails the same way three times in a row. After a hand edit, `factory prompt --continue NAME` checks the new revision before review. The final checkbox stays open until verification succeeds. Earlier tasks and direct `factory run` keep their numeric limits: an explicit repair limit stays fixed, zero disables retries and verification attempts keep their own limit. A plan or code edited by hand during a pause or a review is checked and reviewed again instead of stopping the task.
 
 **Local checks.** In a trusted project, put an array of argument lists in `.agents/factory-checks.json`, for example `[["npm","test"],["npm","run","build"]]`. A JSON object keyed by task name scopes checks to individual tasks. Inspect these commands at preview. Factory executes them on the host before code review and supplies the results to the independent reviewer. A failed check returns the work to the Implementer while a repair is available. The normal full verification still follows code approval.
 
