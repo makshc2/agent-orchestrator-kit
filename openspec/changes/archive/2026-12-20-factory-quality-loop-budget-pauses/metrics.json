@@ -2,16 +2,16 @@
   "version": 2,
   "change": "factory-quality-loop-budget-pauses",
   "createdAt": "2026-12-18T21:11:19.656Z",
-  "updatedAt": "2026-12-20T08:07:20.031Z",
-  "archivedAt": null,
+  "updatedAt": "2026-12-20T08:40:48.320Z",
+  "archivedAt": "2026-12-20T08:40:48.320Z",
   "spend": {
-    "inputTokens": 36663260,
-    "outputTokens": 398387,
-    "totalTokens": 37061647,
+    "inputTokens": 36750978,
+    "outputTokens": 398992,
+    "totalTokens": 37149970,
     "costUsd": null,
-    "costUsdEstimated": 16.5719,
-    "costUsdTotal": 16.5719,
-    "cacheReadTokens": 34907731,
+    "costUsdEstimated": 16.6437,
+    "costUsdTotal": 16.6437,
+    "cacheReadTokens": 34993797,
     "cacheCreationTokens": 1698103
   },
   "spendByPlatform": {
@@ -52,14 +52,14 @@
       "source": "none"
     },
     "codex": {
-      "inputTokens": 2214480,
-      "outputTokens": 6854,
-      "totalTokens": 2221334,
+      "inputTokens": 2302198,
+      "outputTokens": 7459,
+      "totalTokens": 2309657,
       "costUsd": null,
       "ampCredits": null,
-      "costUsdEstimated": 1.5921,
-      "costUsdTotal": 1.5921,
-      "cacheReadTokens": 2157624,
+      "costUsdEstimated": 1.6639,
+      "costUsdTotal": 1.6639,
+      "cacheReadTokens": 2243690,
       "cacheCreationTokens": null,
       "source": "codex-rollout"
     }
@@ -94,21 +94,21 @@
     {
       "model": "gpt-6.3-astra",
       "platform": "codex",
-      "inputTokens": 2214480,
-      "outputTokens": 6854,
-      "totalTokens": 2221334,
+      "inputTokens": 2302198,
+      "outputTokens": 7459,
+      "totalTokens": 2309657,
       "costUsd": null,
       "ampCredits": null,
-      "costUsdEstimated": 1.5921,
-      "costUsdTotal": 1.5921,
-      "cacheReadTokens": 2157624,
+      "costUsdEstimated": 1.6639,
+      "costUsdTotal": 1.6639,
+      "cacheReadTokens": 2243690,
       "cacheCreationTokens": null
     }
   ],
   "totals": {
-    "sessions": 10,
-    "durationMs": 4398946,
-    "leadTimeMs": 125760375,
+    "sessions": 11,
+    "durationMs": 4403123,
+    "leadTimeMs": 127768664,
     "cloudSessions": 0
   },
   "phases": {
@@ -160,13 +160,13 @@
       "startedAt": "2026-12-19T09:52:51.153Z",
       "endedAt": "2026-12-20T08:07:20.031Z",
       "leadTimeMs": 80068878,
-      "inputTokens": 3412746,
-      "outputTokens": 14196,
-      "totalTokens": 3426942,
+      "inputTokens": 3500464,
+      "outputTokens": 14801,
+      "totalTokens": 3515265,
       "costUsd": null,
-      "costUsdEstimated": 2.352,
-      "costUsdTotal": 2.352,
-      "cacheReadTokens": 3278063,
+      "costUsdEstimated": 2.4238,
+      "costUsdTotal": 2.4238,
+      "cacheReadTokens": 3364129,
       "cacheCreationTokens": 77795,
       "agents": [
         "Implementer"
@@ -175,6 +175,25 @@
         "claude-opus-5-5",
         "gpt-6.3-astra"
       ]
+    },
+    "archive": {
+      "sessions": 1,
+      "durationMs": 4177,
+      "startedAt": "2026-12-20T08:40:44.143Z",
+      "endedAt": "2026-12-20T08:40:48.320Z",
+      "leadTimeMs": 4177,
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "costUsdEstimated": null,
+      "costUsdTotal": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "agents": [
+        "Archiver"
+      ],
+      "models": []
     }
   },
   "sessions": [
@@ -2250,37 +2269,63 @@
         "01a29270-334e-70c3-96a3-5869f16d57a3"
       ],
       "sourceTotals": {
-        "01a2926f-c4fd-7d12-b518-37d0a8b8c71e": 1177969,
+        "01a2926f-c4fd-7d12-b518-37d0a8b8c71e": 1266292,
         "01a29270-334e-70c3-96a3-5869f16d57a3": 1043365
       },
       "byModel": [
         {
           "model": "gpt-6.3-astra",
           "platform": "codex",
-          "inputTokens": 2214480,
-          "outputTokens": 6854,
-          "totalTokens": 2221334,
+          "inputTokens": 2302198,
+          "outputTokens": 7459,
+          "totalTokens": 2309657,
           "costUsd": null,
-          "costUsdEstimated": 1.5921,
-          "cacheReadTokens": 2157624,
+          "costUsdEstimated": 1.6639,
+          "cacheReadTokens": 2243690,
           "cacheCreationTokens": null,
           "costSource": "api-estimate"
         }
       ],
-      "inputTokens": 2214480,
-      "outputTokens": 6854,
-      "totalTokens": 2221334,
+      "inputTokens": 2302198,
+      "outputTokens": 7459,
+      "totalTokens": 2309657,
       "costUsd": null,
       "ampCredits": null,
-      "costUsdEstimated": 1.5921,
-      "cacheReadTokens": 2157624,
+      "costUsdEstimated": 1.6639,
+      "cacheReadTokens": 2243690,
       "cacheCreationTokens": null,
       "spendSource": "adapter",
       "sourceSessions": {
         "01a2926f-c4fd-7d12-b518-37d0a8b8c71e": "01a2926f-c4fd-7d12-b518-37d0a8b8c71e",
         "01a29270-334e-70c3-96a3-5869f16d57a3": "01a2926f-c4fd-7d12-b518-37d0a8b8c71e"
       },
-      "costUsdTotal": 1.5921
+      "costUsdTotal": 1.6639
+    },
+    {
+      "startedAt": "2026-12-20T08:40:44.143Z",
+      "endedAt": "2026-12-20T08:40:48.320Z",
+      "durationMs": 4177,
+      "role": "Archiver",
+      "phase": "archive",
+      "runtime": "local",
+      "agentId": "none",
+      "model": null,
+      "platform": "codex",
+      "threadId": "01a2926f-c4fd-7d12-b518-37d0a8b8c71e",
+      "tasks": "24/24",
+      "sourceIds": [],
+      "sourceTotals": {},
+      "byModel": [],
+      "inputTokens": null,
+      "outputTokens": null,
+      "totalTokens": null,
+      "costUsd": null,
+      "ampCredits": null,
+      "costUsdEstimated": null,
+      "cacheReadTokens": null,
+      "cacheCreationTokens": null,
+      "spendSource": "unreported",
+      "costUsdTotal": null
     }
   ],
   "pending": null,
@@ -2288,12 +2333,12 @@
     {
       "id": "01a2926f-c4fd-7d12-b518-37d0a8b8c71e",
       "sessionId": "01a2926f-c4fd-7d12-b518-37d0a8b8c71e",
-      "at": "2026-12-20T08:07:06.111Z",
-      "inputTokens": 1175317,
-      "outputTokens": 2652,
-      "cacheReadTokens": 1141454,
-      "totalTokens": 1177969,
-      "delta": 1177969
+      "at": "2026-12-20T08:07:26.820Z",
+      "inputTokens": 1263035,
+      "outputTokens": 3257,
+      "cacheReadTokens": 1227520,
+      "totalTokens": 1266292,
+      "delta": 88323
     },
     {
       "id": "01a29270-334e-70c3-96a3-5869f16d57a3",
