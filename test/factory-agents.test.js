@@ -156,7 +156,9 @@ function learningCache(cwd) {
   return () => existsSync(file) ? JSON.parse(readFileSync(file)) : { observations: [], announced: [] };
 }
 
-test('Strict learns each accepted pattern once before repair and offers only one draft per outer run', t => {
+const held = f => JSON.parse(readFileSync(f.file, 'utf8')).learningCandidates;
+
+test('Strict holds each accepted pattern once as a candidate before repair and writes no cache at review time', t => {
   const summary = [
     'PRIVATE feedback', line(), 'LEARNING_V1 {', ' ' + line({ role: 'Explorer' }), line({ source: 'forged' }),
     line({ role: 'Spec Reviewer', example: 'Later example.' }), line({ role: 'Implementer' }),
@@ -172,20 +174,21 @@ test('Strict learns each accepted pattern once before repair and offers only one
   assert.equal(out.phase, 'verify');
   assert.equal(f.calls()[3].previous, summary);
   assert.deepEqual(out.usage, { tokens: 15, costMicros: 25 });
-  const { observations, announced } = cache();
-  assert.deepEqual(observations.map(({ source, kind, role, example }) => [source, kind, role, example]), [
+  const candidates = held(f);
+  assert.deepEqual(candidates.map(({ source, kind, role, example }) => [source, kind, role, example]), [
     ['demo', 'review', 'Spec Reviewer', finding.example], ['demo', 'review', 'Implementer', finding.example],
   ]);
-  assert.deepEqual(announced, [out.learningSuggestion.draft.digest]);
-  const next = f.run();
-  assert.deepEqual(cache().announced, [...announced, next.learningSuggestion.draft.digest]);
+  // Nothing reaches the cache before the person answers, so no draft can be offered from this run.
+  assert.equal(existsSync(join(f.cwd, '.agents/factory/learning')), false);
+  assert.deepEqual(cache().observations, []);
+  assert.equal(out.learningSuggestion, undefined);
   assert.equal(f.run().learningSuggestion, undefined);
-  assert.deepEqual(cache().observations, observations);
-  assert.doesNotMatch(JSON.stringify([out, next, cache()]), /PRIVATE|LEARNING_V1|forged|Later example/);
+  assert.deepEqual(held(f), candidates);
+  assert.doesNotMatch(JSON.stringify(out), /PRIVATE|LEARNING_V1|forged|Later example/);
   assert.equal(f.calls().length, 5);
 });
 
-test('legacy final repairs retain only independent, accepted and fully accounted review findings', t => {
+test('legacy final repairs hold only independent, accepted and fully accounted review findings', t => {
   for (const [patch, phase, accepted = false] of [
     [{}, 'blocked', true], [{ tokens: null, costMicros: null }, 'blocked', true],
     [{ agent: ' Implementer ' }, 'blocked'], [{ agent: ' ' }, 'uncertain'],
@@ -194,17 +197,18 @@ test('legacy final repairs retain only independent, accepted and fully accounted
     [{ usageOnly: true }, 'blocked'], [{ tokens: Number.MAX_SAFE_INTEGER }, 'uncertain'],
   ]) {
     const f = reviewed(t, { limits: { repairs: 0 }, behavior: requestChanges(patch) });
-    const cache = learningCache(f.cwd);
+    learningCache(f.cwd);
     const output = f.run();
     assert.equal(output.phase, phase);
     assert.deepEqual(f.run(), output);
-    assert.equal(cache().observations.length, Number(accepted));
+    assert.equal(held(f)?.length ?? 0, Number(accepted), JSON.stringify(patch));
+    assert.equal(existsSync(join(f.cwd, '.agents/factory/learning')), false);
     assert.equal(f.calls().length, 3);
     assert.doesNotMatch(JSON.stringify(output), /PRIVATE|LEARNING_V1|report-scope/);
   }
 });
 
-test('review accounting alone cannot authorize collection if the final checkpoint save fails', t => {
+test('review accounting alone cannot hold a candidate if the final checkpoint save fails', t => {
   const f = reviewed(t, { limits: { repairs: 0 }, behavior: requestChanges() });
   const cache = learningCache(f.cwd);
   const rename = fs.renameSync;
@@ -222,20 +226,51 @@ test('review accounting alone cannot authorize collection if the final checkpoin
   const state = JSON.parse(readFileSync(f.file));
   assert.equal(state.reserved, 'Reviewer');
   assert.deepEqual(state.usage, { tokens: 9, costMicros: 15 });
+  assert.equal(state.learningCandidates, undefined);
   assert.equal(f.run().phase, 'uncertain');
   assert.equal(f.calls().length, 3);
   assert.deepEqual(cache().observations, []);
 });
 
-test('unavailable review storage warns for that run only without changing the repair or checkpoint', t => {
+test('an unavailable learning cache no longer matters at review time: the candidate is held and nothing warns', t => {
   const f = reviewed(t, { behavior: repair + 'if (req.remaining.repairs) { ' + requestChanges() + ' }' });
   const output = f.run();
   assert.equal(output.phase, 'verify');
-  assert.ok(output.learningWarning);
+  assert.equal(output.learningWarning, undefined);
+  assert.equal(held(f).length, 1);
   assert.doesNotMatch(JSON.stringify(output), /PRIVATE|LEARNING_V1|report-scope/);
   assert.doesNotMatch(readFileSync(f.file, 'utf8'), /recordingFailed|learningWarning|invalidStart/);
   assert.equal(f.run().learningWarning, undefined);
   assert.equal(f.calls().length, 5);
+});
+
+test('a run holds at most five distinct candidates: the first five win and later ones are dropped without an error', t => {
+  const seven = Array.from({ length: 7 }, (_, i) => line({ topic: 'topic-' + (i + 1), path: 'src/file-' + (i + 1) + '.js' }));
+  const f = reviewed(t, { limits: { repairs: 1 }, behavior: requestChanges({ summary: ['PRIVATE note', ...seven].join('\n') }) });
+  learningCache(f.cwd);
+  const output = f.run();
+  assert.equal(output.phase, 'blocked');
+  // Two reviews with the same seven findings: still the first five, once each.
+  assert.deepEqual(held(f).map(item => item.topic), ['topic-1', 'topic-2', 'topic-3', 'topic-4', 'topic-5']);
+  assert.equal(f.calls().filter(call => call.role === 'Reviewer').length, 2);
+  // A sixth candidate or a forged one written by hand makes the checkpoint invalid.
+  const state = JSON.parse(readFileSync(f.file, 'utf8'));
+  for (const candidates of [[...state.learningCandidates, state.learningCandidates[0]],
+    [{ ...state.learningCandidates[0], rule: 'Changed by hand.' }], 'PRIVATE']) {
+    writeFileSync(f.file, JSON.stringify({ ...state, learningCandidates: candidates }));
+    assert.throws(() => f.run(), /Invalid checkpoint/);
+    assert.equal(f.calls().filter(call => call.role === 'Reviewer').length, 2);
+  }
+});
+
+test('the private text of a review never appears in a run result or a status', t => {
+  const f = reviewed(t, { limits: { repairs: 0 }, behavior: requestChanges({ summary: 'PRIVATE finding text\n' + line() }) });
+  learningCache(f.cwd);
+  const output = f.run();
+  assert.equal(output.phase, 'blocked');
+  assert.equal(held(f).length, 1);
+  const status = statusReport(f.cwd, 'demo');
+  for (const shown of [JSON.stringify(output), JSON.stringify(status)]) assert.doesNotMatch(shown, /PRIVATE|LEARNING_V1/);
 });
 
 test('Quick, missing workflows and refused starts skip even malformed learning inputs', t => {
@@ -424,7 +459,9 @@ test('routed reviews use the accounted session fingerprint and exclude usage-onl
     const fingerprint = createHash('sha256').update(session.trim()).digest('hex');
     assert.equal(saved.taskBudget.calls.at(-1).fingerprint, fingerprint);
     assert.equal(saved.reserved, malformed ? 'Reviewer' : undefined);
-    assert.equal(cache().observations.length, expected);
+    // An independent finding is held in the checkpoint for the person's answer; the cache stays untouched.
+    assert.equal(saved.learningCandidates?.length ?? 0, expected);
+    assert.deepEqual(cache().observations, []);
     assert.equal(f.calls().length, 6);
     assert.ok(!JSON.stringify([out, cache()]).includes(fingerprint));
   });

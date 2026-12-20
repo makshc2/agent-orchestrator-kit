@@ -67,6 +67,11 @@ function untestedInstructions(role, operation, m) {
   return role === 'Implementer' || (role === 'Reviewer' && operation !== 'spec-review') ? [m.untested] : [];
 }
 
+// A code review lists all of its findings at once and the Implementer fixes them in one pass; a plan review keeps its own words.
+function repairInstructions(role, operation, m) {
+  return role === 'Implementer' ? [m.fixAll] : role === 'Reviewer' && operation !== 'spec-review' ? [m.completeReview] : [];
+}
+
 function renderPrompt(request, cwd, role, instructions) {
   const m = messagesForAgent(request.language);
   const { name, changeDir } = request;
@@ -79,6 +84,7 @@ function renderPrompt(request, cwd, role, instructions) {
     // The design agent's own instruction already covers how it reads the brief and the project.
     ...(request.kind === 'design' ? [] : designInstructions(changeDir, request.operation === 'spec-review' ? 'Architect' : role, m)),
     ...untestedInstructions(role, request.operation, m),
+    ...repairInstructions(role, request.operation, m),
     role === 'Quick' ? m.quickLimit : m.limit,
     m.summary,
     m.instruction,

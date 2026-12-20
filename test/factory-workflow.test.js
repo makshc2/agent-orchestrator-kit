@@ -631,3 +631,50 @@ test('task language survives repeated intake and escalation independently of tic
   assert.equal(workflow(['intake', 'other', 'other.json'], { cwd }).triage.language, 'uk');
   assert.equal(intake().triage.language, 'pl');
 });
+
+// An automatic prompt task whose workflow state has used `attempts` verifications against a verify forecast of 2.
+function verified(t, automation, attempts, reservation) {
+  const f = fixture(t);
+  const base = { tokens: 200, timeMs: 500, repairs: 1, verify: 2 };
+  const executors = { Architect: 'claude', Implementer: 'claude', Reviewer: 'claude' };
+  f.deps.prompt = { limits: { repairs: 1, costMicros: 10000000, initialCostMicros: 1000000 }, cycle: 1,
+    binaryDigest: 'a'.repeat(64), automation };
+  f.intake({ quick: false, taskBudget: { profile: { Standard: base, Strict: base, executors }, global: base } });
+  delete f.deps.prompt;
+  const change = join(f.cwd, 'openspec/changes/demo');
+  mkdirSync(join(change, 'specs/demo'), { recursive: true });
+  writeFileSync(join(change, 'tasks.md'), '- [ ] 1.1 implement');
+  for (const file of ['design', 'proposal', 'apply-notes', 'specs/demo/spec']) writeFileSync(join(change, file + '.md'), file);
+  writeFileSync(join(change, 'review.md'), 'Verdict: APPROVE');
+  const run = { digest: readPlan(change).digest, startedAt: 1 };
+  writeFileSync(join(f.cwd, '.agents/factory/demo.json'), JSON.stringify({ ...run, attempts, passed: false, planDrift: false, evidence }));
+  const state = JSON.parse(readFileSync(f.checkpoint));
+  assert.equal(state.budget, 2);
+  writeFileSync(f.checkpoint, JSON.stringify({ ...state, run, attempts, phase: 'failed',
+    ...(reservation !== undefined && { reservation }) }));
+  return f;
+}
+
+test('a budget-only workflow state goes past its verify forecast and a numeric state is exhausted at the same attempts', t => {
+  const budgetOnly = { budgetOnly: true, checks: [] };
+  const numeric = { maxRepairs: 10, completions: 2, checks: [] };
+  for (const attempts of [2, 3]) {
+    const open = verified(t, budgetOnly, attempts);
+    assert.equal(open.invoke('resume').phase, 'retry');
+    open.deps.approval = { code: 'a'.repeat(64) };
+    // Past the exhaustion check, verify asks for the current independent review instead of ending as exhausted.
+    assert.throws(() => open.invoke('verify'), /Current independent review required/);
+    delete open.deps.approval;
+    assert.throws(() => open.invoke('start'), /Independent plan review required/);
+    assert.equal(JSON.parse(readFileSync(open.checkpoint)).attempts, attempts);
+  }
+  const closed = verified(t, numeric, 2);
+  assert.equal(closed.invoke('resume').phase, 'exhausted');
+  closed.deps.approval = { code: 'a'.repeat(64) };
+  assert.equal(closed.invoke('verify').phase, 'exhausted');
+  // Attempts above the forecast stay invalid for a numeric policy.
+  assert.throws(() => verified(t, numeric, 3).invoke('resume'), /Invalid taskBudget/);
+  // An interrupted verification is still reconciled, never repeated blindly.
+  assert.equal(verified(t, budgetOnly, 3, 3).invoke('resume').phase, 'inspect');
+  assert.equal(verified(t, numeric, 2, 2).invoke('resume').phase, 'exhausted');
+});

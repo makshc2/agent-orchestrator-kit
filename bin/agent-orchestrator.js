@@ -5667,6 +5667,8 @@ factoryCommand.command('prompt [description]').allowExcessArguments(false)
   .option('--adaptive', 'continue an exhausted automatic review with explicit feedback and the same USD ceiling on stdin')
   .option('--continue <name>', 'continue a confirmed Standard or Strict task after specification review')
   .option('--resume-synthesis', 'preview or confirm synthesis from saved analyses with --continue NAME --json')
+  .option('--raise-ceiling <usd>', 'raise the USD ceiling of a paused task (an amount or unlimited) with --continue NAME')
+  .option('--unmeasured-cost <usd>', 'record your USD estimate of the call that reported no cost and continue a paused task with --continue NAME')
   .action(async (description, opts) => {
     const { promptCommand } = await import('../scripts/factory-prompt.mjs');
     try {
@@ -5698,7 +5700,7 @@ factoryCommand.command('providers [order]').allowExcessArguments(false)
     }
   });
 factoryCommand.command('ceiling [usd]').allowExcessArguments(false)
-  .description('Show or set the user default USD ceiling per new task (default $10)')
+  .description('Show or set the user default USD ceiling per new task (default $10; unlimited sets no ceiling)')
   .action(async usd => {
     const { ceiling, dollars } = await import('../scripts/factory-usd.mjs');
     try {
@@ -6187,6 +6189,17 @@ async function learningCorrection(change, { json }, { cwd = process.cwd(), stdin
   }
 }
 
+async function learningAnswer(change, { json }, { cwd = process.cwd(), stdin } = {}) {
+  const { answerLearning } = await import('./factory-learning.js');
+  try {
+    const result = answerLearning(cwd, change, learningInput(4096, stdin));
+    if (json) return learningResult(0, JSON.stringify(result));
+    return learningResult(0, 'Recorded ' + result.recorded + ', dropped ' + result.dropped + ', still asked ' + result.pending + '.');
+  } catch {
+    return learningResult(1, '', 'Answer refused. Nothing was changed. Check the finished Standard or Strict task, its held candidates and the answers.');
+  }
+}
+
 async function learningExport(cwd = process.cwd()) {
   const { readLearningCache } = await import('./learning-store.js');
   const { observations } = readLearningCache(cwd);
@@ -6275,6 +6288,11 @@ learningCommand
   .description('Record one explicit user correction as a seven-field JSON object on stdin')
   .option('--json', 'Print JSON')
   .action((change, opts) => emitLearning(() => learningCorrection(change, opts)));
+learningCommand
+  .command('answer <change>').allowExcessArguments(false)
+  .description('Record the answers to the learning questions of a finished task as JSON on stdin')
+  .option('--json', 'Print JSON')
+  .action((change, opts) => emitLearning(() => learningAnswer(change, opts)));
 learningCommand
   .command('export').allowExcessArguments(false)
   .description('Export local observations for human review and transfer to a trusted checkout')

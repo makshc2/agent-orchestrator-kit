@@ -1,3 +1,4 @@
+import { messagesForAgent } from '../scripts/factory-agent-messages.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -291,6 +292,9 @@ test('each CLI gets a fresh process, exact allowed flags and private role contex
     assert.equal(call.input.includes('Do not send progress updates'), route !== claude);
     assert.equal(call.input.includes('"verdict"'), role === 'Reviewer');
     assert.equal(call.input.includes('LEARNING_V1 '), role === 'Reviewer');
+    // Every CLI gets the one-pass wording: the code Reviewer lists every finding, the Implementer fixes them all.
+    assert.equal(call.input.includes(messagesForAgent('en').completeReview), role === 'Reviewer');
+    assert.equal(call.input.includes(messagesForAgent('en').fixAll), role === 'Implementer');
     const data = JSON.parse(call.input.split('\n').at(-1));
     assert.deepEqual([data.role, data.identity, data.previous], [role, 'ticket:PRIVATE', 'PRIVATE plan']);
   }

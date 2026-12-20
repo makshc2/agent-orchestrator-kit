@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "change": "factory-quality-loop-budget-pauses",
+  "seq": 25,
+  "savedAt": "2026-12-20T08:07:19.891Z",
+  "role": null,
+  "done": "npm test and configured verifier each passed 1538/1538. Strict validation and npm pack dry run passed, including factory-ceiling.mjs.",
+  "blocked": "",
+  "next": "Archive after merge",
+  "task": "5.1",
+  "decisions": [
+    "OQ1: verify attempts join this change (plan amendment); OQ7: forecast floor 1 confirmed; OQ8: two separate questions, only yes+yes records",
+    "1.6 verify stall: continue after a hand edit withdraws the round's approval (reviewFailures entry, CODE_CHANGED precedent, also under Codex for budget-only); user decision 2026-12-19",
+    "2.3 approve-overrun 'no operator.required': every human-pr status requires the human PR review, so the test asserts the ordinary PR action and no budget action",
+    "2.6 raise too small: a second raise before any call replaces the last ceilingRaises entry (same after), so 2.2's strictly ascending after holds; ALREADY_UNLIMITED is checked before NOT_PAUSED so a finished unlimited task reports it",
+    "2.7 fixture spend-notices: the fourth (approving) code review also costs $30, since three $30 reviews reach only ~$90 and the $100 notice the test requires would never fire",
+    "2.8 a non-budget-only task gets UNSUPPORTED for --unmeasured-cost; no HELD refusal (contract names two codes): a held task records the estimate and then returns held. The Codex test uses a Codex Implementer with a claude Reviewer reporting no cost (a Codex Reviewer fake exits 2 at spec review); the terminal reason is an en/uk pair in factory-status.mjs like the existing stop map",
+    "3.2 the count line starts with '[truncated] ' so the existing diagnostic handoff test (/\\[truncated\\]/) stays green as the contract requires",
+    "4.3 recorded/dropped/pending are counts; an empty answers array touches no file; input is validated before the task lock so a refused input changes no file (running record included)"
+  ],
+  "snapshot": {
+    "tasks": {
+      "total": 24,
+      "done": 24
+    },
+    "review": "APPROVE",
+    "head": "b156f46a6e3acb7e3b8f4868dca251fa0ae2f008",
+    "handoffSha256": "b377f22c36423adaf32f7552f8b092babf631c4f5fd01cfa5891215e7a37a8c2"
+  },
+  "contentDigest": "77a01c0be4bc116a2b812a33e12bc9a1869c42d68a930d387034c6ec27740592",
+  "digest": "67619bed1f4485f16dbed3b57efaa4be3635c272eb93758a4f0fc05fa3bc6886"
+}

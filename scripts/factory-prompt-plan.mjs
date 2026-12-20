@@ -19,6 +19,7 @@ import { AGENT_ROLES, validName } from './factory-status.mjs';
 import { createBudget } from './factory-task-budget.mjs';
 import { expectedTimeMs, expectedTokens } from './factory-targets.mjs';
 import { ceiling, dollars, usdMicros } from './factory-usd.mjs';
+import { usdCeiling, UNLIMITED_COST_MICROS } from './factory-ceiling.mjs';
 
 const cost = { claude: estimateClaudeCostUsd, cursor: estimateCursorCostUsd };
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -157,7 +158,7 @@ function decisionOf(value, t) {
 
 function quoteMessage(offer, t) {
   const { name, description, executors, baselineUsd, extraUsd, combinedUsd, ceilingUsd, phasePlans, codexTokens } = offer;
-  const money = usd => dollars(Math.round(usd * 1e6));
+  const money = usd => usd === 'unlimited' ? usd : dollars(Math.round(usd * 1e6));
   return [
     t.task + ' ' + name + ' — ' + description,
     ...offer.reasons,
@@ -236,13 +237,16 @@ export function planPrompt(input, cwd) {
   }
   const usesCodex = Object.values(executors).includes('codex');
   const strict = tier === 'Strict';
-  const repairs = quick ? 0 : answers.repairs ?? (strict ? 2 : 1);
+  const answered = quick ? 0 : answers.repairs ?? (strict ? 2 : 1);
   const verify = quick ? 1 : answers.verify ?? (strict ? 3 : 2);
-  if (!integer(repairs, 0, 10) || !integer(verify, 1, 10)) throw Error(t.limits + ' · 0–10 / 1–10');
+  if (!integer(answered, 0, 10) || !integer(verify, 1, 10)) throw Error(t.limits + ' · 0–10 / 1–10');
+  // The repairs answer is a forecast, not a limit. At least one round is forecast, so that a Codex phase plan always
+  // has its fix and re-review rows; an answer of 0 stays valid and is shown and priced as one round.
+  const repairs = quick ? 0 : Math.max(1, answered);
   if (guided && !quick && answers.repairs === undefined) return ask('repairs', t.repairs, null, repairs);
   if (guided && !quick && answers.verify === undefined) return ask('verify', t.verify, null, verify);
   const defaultCap = ceiling();
-  if (guided && answers.ceilingUsd === undefined) return ask('ceilingUsd', t.cap, null, defaultCap / 1e6);
+  if (guided && answers.ceilingUsd === undefined) return ask('ceilingUsd', t.cap, null, usdCeiling(defaultCap).ceilingUsd);
   const cap = answers.ceilingUsd === undefined ? defaultCap : promptAmount(answers.ceilingUsd, t);
   const ticket = { ...scope, language, tier, budget: verify, ...(design && { design }) };
   // The USD forecast and the Codex phase plan work from the volume of one reference pass over the files. It is not
@@ -270,8 +274,8 @@ export function planPrompt(input, cwd) {
   const unclear = !design && !scope.paths && answers.files === undefined && !samples && !scope.highRisk
     && words.every(word => ['це', 'будь', 'ласка', 'зроби', 'виправ', 'do', 'it', 'this', 'fix', 'help', 'please'].includes(word));
   const catalog = usesCodex && readCatalog();
-  const select = enhanced => usesCodex ? phasePlanFor({
-    tier, assessment, executors, repairs, cycle: quick ? undefined : 1, enhanced, tokens: unclear ? null : tokens,
+  const select = (enhanced, rounds = repairs) => usesCodex ? phasePlanFor({
+    tier, assessment, executors, repairs: rounds, cycle: quick ? undefined : 1, enhanced, tokens: unclear ? null : tokens,
   }, catalog) : undefined;
   let ordinary;
   let enhancedPlan;
@@ -294,11 +298,11 @@ export function planPrompt(input, cwd) {
       if (!(error instanceof PhaseUnavailable)) throw error;
     }
   }
-  const automation = quick ? undefined : retryPolicy(cwd, answers.repairs, name);
+  const automation = quick ? undefined : retryPolicy(cwd, undefined, name, true);
   const binaries = Object.values(executors).map(provider => available[provider]);
   const settings = {
     mode: answers.mode, description: request.description, files: scope.files, risk: answers.risk ?? (scope.highRisk ? 'high' : 'normal'),
-    tier, executors, repairs, verify, automation, cycle: quick ? 0 : 1, ceilingUsd: cap / 1e6,
+    tier, executors, repairs, verify, automation, cycle: quick ? 0 : 1, ceilingUsd: usdCeiling(cap).ceilingUsd,
   };
   const analysis = quoteAnalysis({ cwd, name, ticket, assessment, settings, baseline, combined,
     binaries, verifier, limits: taskLimits, ordinary, enhancedPlan });
@@ -330,11 +334,23 @@ export function planPrompt(input, cwd) {
     ...(samples ? [t.history + ' (' + samples + ').'] : []),
   ];
   const over = estimate ? Math.max(0, forecastMicros - cap) : null;
+  // The forecast with two more repair rounds, in whole dollars. A hint beside the forecast: never a limit, never a block.
+  let recommended = null;
+  if (!quick && estimate) {
+    try {
+      const rounds = Math.min(10, repairs + 2);
+      const more = forecast(executors, tokens, rounds, scope.files, usesCodex ? select(enhanced, rounds) : undefined, enhanced);
+      if (more) recommended = Math.ceil(more.usd);
+    } catch (error) {
+      if (!(error instanceof PhaseUnavailable)) throw error;
+    }
+  }
   const preview = {
     ...(design && { design }),
     ...(phasePlan && { phasePlan }),
-    ...(!quick && { cycle: 1, automation }), tier, executors, reasons, repairs, verify, initialUsd: initial / 1e6, ceilingUsd: cap / 1e6,
-    forecast: estimate, overUsd: over === null ? null : over / 1e6, available: choices, providerStatus: checks,
+    ...(!quick && { cycle: 1, automation }), tier, executors, reasons, repairs, verify, initialUsd: initial / 1e6, ceilingUsd: usdCeiling(cap).ceilingUsd,
+    forecast: estimate, ...(!quick && { recommendedCeilingUsd: recommended }),
+    overUsd: over === null ? null : over / 1e6, available: choices, providerStatus: checks,
   };
   const message = [
     t.language,
@@ -343,15 +359,16 @@ export function planPrompt(input, cwd) {
     ...reasons,
     t.limits + ' · ' + repairs + ' / ' + verify,
     ...(automation ? [
-      (language === 'uk' ? 'У межах стелі з перевіркою прогресу. Максимум виправлень / завершень роботи'
-        : 'Within the ceiling while making progress. Maximum repairs / completions')
-        + ' · ' + automation.maxRepairs + ' / ' + automation.completions,
+      t.budgetOnly,
       ...automation.checks.map(argv => 'Factory · ' + argv.join(' ')),
     ] : []),
-    t.initial + ' ' + dollars(initial) + ', ' + t.ceiling + ' ' + dollars(cap) + '.',
+    // An unlimited ceiling has no balance to show: the preview says so and names the spend notices instead.
+    cap === UNLIMITED_COST_MICROS ? t.initial + ' ' + dollars(initial) + '. ' + t.unlimited
+      : t.initial + ' ' + dollars(initial) + ', ' + t.ceiling + ' ' + dollars(cap) + '.',
     estimate ? t.estimate + ' ' + dollars(forecastMicros) + '. ' +
       Object.entries(estimate.breakdown).map(([role, usd]) => role + ' ' + dollars(usdMicros(usd))).join(', ') + '.'
       : t.estimate + ' — ? ' + t.clarify,
+    ...(recommended === null ? [] : [t.recommended.replace('{0}', '$' + recommended)]),
     ...(over ? [t.over + ' ' + dollars(over) + '.'] : []),
     ...(over && enhanced ? [t.base + ' → ' + t.no + ' (no)'] : []),
     t.access,

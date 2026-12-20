@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import {
   AGENT_PHASES, INSTALLED_PREFIX, SCRIPT_PREFIX, WORKFLOW_PHASES, callInfo, callState, clearHold, closeStale, factoryStatus,
   guardLive, holdEffect, holdFactory, markRunning, operatorFor, operatorStatus, readHold, renderOperator, statusReport,
-  usageLine, validName,
+  usageLine, validName, learningQuestions,
 } from '../scripts/factory-status.mjs';
 import { readPlan } from '../scripts/factory.mjs';
 import { workflow } from '../scripts/factory-workflow.mjs';
@@ -1254,4 +1254,79 @@ test('implicit-status includes withdrawn readiness and rejects linked state dire
   assert.equal(implicitStatus(cwd).workflow.phase, 'inspect');
   symlinkSync('workflows', join(cwd, '.agents/factory/holds'), 'dir');
   assert.deepEqual(implicitStatus(cwd), { error: 'state-unavailable' });
+});
+
+test('a stalled plan names the unchanged plan, the plan check and the free recheck', () => {
+  const workflow = { ...w('proposal'), prompt: { cycle: 1, limits: { repairs: 1 } } };
+  const agents = { ...a('planning-blocked'), specRounds: [1], stopReason: 'stalled', previous: 'Planned the greeting' };
+  assert.match(operatorStatus({ name: 'demo', workflow, agents }).operatorAction,
+    /Architect left the plan unchanged.*gate-check --review demo shows the local plan check.*prompt --continue demo checks the plan again for free/);
+  const failed = { ...agents, stopReason: undefined, previous: 'Planning check failed' };
+  assert.match(operatorStatus({ name: 'demo', workflow, agents: failed }).operatorAction, /did not pass its local check/);
+  const other = { ...agents, stopReason: undefined };
+  assert.doesNotMatch(operatorStatus({ name: 'demo', workflow, agents: other }).operatorAction, /checks the plan again for free/);
+  const uk = operatorStatus({ name: 'demo', workflow: { ...workflow, triage: { language: 'uk' } }, agents }).operatorAction;
+  assert.match(uk, /Architect залишив план без змін/);
+});
+
+// The worked example: ceiling $10, spent $8.04, and the next round (Implementer $3 plus Reviewer $1.01) costs $4.01.
+function pausedTask(language, patch = {}) {
+  const charge = (role, usd) => ({ role, costMicros: usd === null ? null : Math.round(usd * 1e6) });
+  const charges = [charge('Architect', 2), charge('Reviewer', 1.03), charge('Implementer', 3), charge('Reviewer', 1.01), charge('Architect', 1)];
+  const agents = {
+    phase: 'budget', budgetResume: 'Implementer', automation: { budgetOnly: true, checks: [] }, approvedDigest: 'a'.repeat(64),
+    taskBudget: { charges, effectiveLimits: { repairs: 1, costMicros: 10000000, initialCostMicros: 1000000 } },
+    usage: { tokens: 50, costMicros: 8040000 }, ...patch,
+  };
+  const workflow = { ...w('apply'), prompt: { cycle: 1 }, triage: { language } };
+  return operatorStatus({ name: 'demo', workflow, agents, call: 'gone' });
+}
+
+test('a paused budget-only task names spend, ceiling, round, need, suggestion and the raise, and the user decides', () => {
+  const run = 'npx agent-orchestrator-kit factory prompt --continue demo';
+  const forecast = pausedTask('en');
+  assert.equal(forecast.required, true);
+  assert.equal(forecast.operatorAction, 'Paused: the next round does not fit under the ceiling. Spent $8.04 of $10.00, $1.96 left; '
+    + 'one round costs about $4.01, two rounds about $8.02. Suggested ceiling $17.00 (a raise of $7.00). You decide: '
+    + run + ' --raise-ceiling USD continues the same step under the new ceiling; nothing runs until then');
+  assert.equal(pausedTask('uk').operatorAction, 'Пауза: наступний раунд не вміщається в стелю. Витрачено $8.04 із $10.00, залишок $1.96; '
+    + 'один раунд коштує приблизно $4.01, два раунди — приблизно $8.02. Рекомендована стеля $17.00 (підвищення на $7.00). '
+    + 'Рішення за вами: ' + run + ' --raise-ceiling USD продовжує той самий крок із новою стелею; доти нічого не запускається');
+  const spentAll = { usage: { tokens: 50, costMicros: 10040000 } };
+  spentAll.taskBudget = { charges: [{ role: 'Architect', costMicros: 6000000 }, { role: 'Reviewer', costMicros: 30000 },
+    { role: 'Implementer', costMicros: 3000000 }, { role: 'Reviewer', costMicros: 1010000 }],
+  effectiveLimits: { repairs: 1, costMicros: 10000000, initialCostMicros: 1000000 } };
+  assert.match(pausedTask('en', spentAll).operatorAction, /^Paused: the ceiling is reached\. Spent \$10\.04 of \$10\.00, \$0\.00 left\. One more round costs about \$4\.01, two rounds about \$8\.02\. Suggested ceiling \$19\.00 \(a raise of \$9\.00\)\./);
+  assert.match(pausedTask('uk', spentAll).operatorAction, /^Пауза: стелю досягнуто\. Витрачено \$10\.04 із \$10\.00, залишок \$0\.00\. Ще один раунд/);
+  const noBasis = { ...spentAll, budgetResume: 'Reviewer', taskBudget: { ...spentAll.taskBudget,
+    charges: [{ role: 'Architect', costMicros: 10040000 }] } };
+  assert.equal(pausedTask('en', noBasis).operatorAction, 'Paused: the ceiling is reached and no call price is known yet. Spent $10.04 of $10.00. '
+    + 'Suggested ceiling $20.00 (a raise of $10.00). You decide: ' + run + ' --raise-ceiling USD continues the same step under the new ceiling; nothing runs until then');
+  assert.match(pausedTask('uk', noBasis).operatorAction, /^Пауза: стелю досягнуто, а ціни виклику ще немає\. Витрачено \$10\.04 із \$10\.00\. Рекомендована стеля \$20\.00 \(підвищення на \$10\.00\)/);
+  const unknown = { usage: { tokens: 50, costMicros: null } };
+  assert.equal(pausedTask('en', unknown).operatorAction, 'Paused: the last call reported no cost, so the spend cannot be checked against the ceiling. '
+    + 'You decide: ' + run + ' --unmeasured-cost USD records your estimate of that call in USD and continues the same step; nothing runs until then');
+  assert.match(pausedTask('uk', unknown).operatorAction, /^Пауза: останній виклик не повідомив вартості.*--unmeasured-cost USD записує/);
+  for (const language of ['en', 'uk', 'pl', 'es', 'de', 'fr', 'ja', 'zh']) {
+    for (const patch of [{}, spentAll, noBasis, unknown]) {
+      const action = pausedTask(language, patch).operatorAction;
+      assert.match(action, /--(raise-ceiling|unmeasured-cost) USD/, language);
+      assert.doesNotMatch(action, /raise-tokens|undefined|\{\d\}/, language);
+    }
+  }
+  // A paused plan repair is a recoverable stop of a budget-only task as well.
+  assert.match(pausedTask('en', { budgetResume: 'planning' }).operatorAction, /^Paused: .*--raise-ceiling USD/);
+});
+
+test('learning questions copy at most five held candidates with only the fields a person needs', () => {
+  const candidate = i => ({ source: 'demo', ref: String(i).repeat(64).slice(0, 64), kind: 'review', topic: 'topic-' + i,
+    role: 'Implementer', path: 'src/' + i + '.js', rule: 'Rule ' + i + '.', example: 'Example ' + i + '.', reason: 'PRIVATE reason', benefit: 'PRIVATE benefit' });
+  assert.deepEqual(learningQuestions({}), []);
+  assert.deepEqual(learningQuestions(null), []);
+  assert.deepEqual(learningQuestions({ learningCandidates: 'PRIVATE' }), []);
+  const questions = learningQuestions({ learningCandidates: [1, 2, 3, 4, 5, 6, 7].map(candidate) });
+  assert.equal(questions.length, 5);
+  assert.deepEqual(questions[0], { ref: '1'.repeat(64), topic: 'topic-1', role: 'Implementer', path: 'src/1.js', rule: 'Rule 1.', example: 'Example 1.' });
+  assert.doesNotMatch(JSON.stringify(questions), /PRIVATE|source|kind/);
+  assert.deepEqual(learningQuestions({ learningCandidates: [{ ...candidate(1), rule: 7 }, candidate(2)] }).map(item => item.topic), ['topic-2']);
 });

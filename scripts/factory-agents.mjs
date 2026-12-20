@@ -1,8 +1,9 @@
 import { codexProjection } from './factory-projection.mjs';
-import { captureBaseline, reviewBoundary, retryPolicy, retryCounts, maxRounds, maxPlanningRepairs, retryPlan, affordable, remember, projectChecks, evidenceNote, reviewFailures, MAX_REVIEW_FAILURES } from './factory-retries.mjs';
+import { captureBaseline, reviewBoundary, retryPolicy, retryCounts, maxRounds, maxPlanningRepairs, retryPlan, affordable, remember, projectChecks, evidenceNote, reviewFailures, MAX_REVIEW_FAILURES, isBudgetOnly } from './factory-retries.mjs';
+import { NOTICE_THRESHOLDS, ceilingReport, dueNotices, isUnlimited, pauseFor, usdCeiling } from './factory-ceiling.mjs';
 import { providerTimeout, spawnProvider } from './factory-timeout.mjs';
 import { preflight } from './factory-auth.mjs';
-import { draft, recordReview, checkProgress, unfinishedTasks, handoffContext, bindDiagnostic, currentDiagnostic, codeSnapshot, currentApproval, APPROVAL_BASIS } from './factory-cycle.mjs';
+import { draft, recordReview, checkProgress, unfinishedTasks, handoffContext, bindDiagnostic, currentDiagnostic, codeSnapshot, currentApproval, planFingerprint, APPROVAL_BASIS } from './factory-cycle.mjs';
 import { readVerifierConfig } from '../bin/hooks/workflow/evidence.js';
 import { currentPlan } from './factory.mjs';
 import { spawnSync } from 'node:child_process';
@@ -13,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import {
   advisoryBudget, allowance, analysisConsent, analysisReport, analysisShare, checkBudget, checkedAgents, effectiveLimits,
-  normalizeLimits, projectionHistory, raisedTokenLimits, synthesisMeasurement, unacceptedSpecReview, validateAnalysis, validateCharges,
+  normalizeLimits, projectionHistory, raisedCeilingLimits, raisedTokenLimits, synthesisMeasurement, unacceptedSpecReview, validateAnalysis, validateCharges,
 } from './factory-task-budget.mjs';
 import { analyze } from './factory-analysis.mjs';
 import { finalUntested, parseUntested, recordUntested } from './factory-untested.mjs';
@@ -26,12 +27,13 @@ import { checkDesign, designChanged } from './factory.mjs';
 import { executorLabel, openJournal } from './factory-live.mjs';
 import { dispatchProvider, installedProviders, kitVersion, loadProviders, supportsAnalysis } from './factory-providers.mjs';
 import { allocation, codexEstimate, launchReport, spending } from './factory-usd.mjs';
-import { collectReviewFindings, withLearning, printLearning } from '../bin/factory-learning.js';
+import { findingCandidates, withLearning, printLearning } from '../bin/factory-learning.js';
+import { validObservations } from '../bin/learning-store.js';
 import { codexCostMicros, codexPricingFor } from '../bin/openai-cost-estimate.js';
 import {
   codexArgs, phaseCharge, phasePlanFor, phaseRow, PhaseUnavailable, validatePhaseCalls, validatePhasePlan,
 } from './factory-phase-models.mjs';
-import { SCRIPT_PREFIX, fixablePlan, markRunning, operatorFor, readHold, validName } from './factory-status.mjs';
+import { SCRIPT_PREFIX, fixablePlan, learningQuestions, markRunning, operatorFor, readHold, validName } from './factory-status.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = file => JSON.parse(readFileSync(file, 'utf8'));
@@ -39,6 +41,8 @@ const hash = value => createHash('sha256').update(value).digest('hex');
 const count = value => Number.isSafeInteger(value) && value >= 0;
 const text = (value, max) => typeof value === 'string' && value.trim().length > 0 && value.length <= max;
 const meters = ['tokens', 'costMicros'];
+// The review findings a run holds for the person's answer at human review.
+const MAX_CANDIDATES = 5;
 
 function note(action) {
   try {
@@ -93,8 +97,10 @@ function loadRun(run, { binding, limits, snapshot, budget, codexPricing, phasePl
   if (run.byRole !== undefined) validateBreakdown(run, limits);
   else if (limits.roles || limits.reviewerReserve) throw Error('Invalid legacy checkpoint');
   if (run.binding !== binding || !isDeepStrictEqual(run.phasePlan, phasePlan) || !isDeepStrictEqual(run.codexPricing, codexPricing)) throw Error('Binding changed');
+  // A budget-only task may also pause before an Architect repair ('planning', its findings in pendingFeedback).
   if (run.budgetResume !== undefined && (!snapshot || run.phase !== 'budget'
-      || !['review', 'Implementer', 'Reviewer', 'verify'].includes(run.budgetResume))) throw Error('Invalid budget stop');
+      || !(['review', 'Implementer', 'Reviewer', 'verify'].includes(run.budgetResume)
+        || (run.budgetResume === 'planning' && isBudgetOnly(run))))) throw Error('Invalid budget stop');
   if (['Implementer', 'Reviewer', 'verify'].includes(run.budgetResume)
       && (!text(run.plan?.digest, 128) || !count(run.plan.startedAt) || !text(run.implementer, 128))) {
     throw Error('Invalid budget stop plan');
@@ -106,6 +112,22 @@ function loadRun(run, { binding, limits, snapshot, budget, codexPricing, phasePl
     throw Error('Invalid checkpoint');
   }
   if (!snapshot && (Object.hasOwn(run, 'phasePlan') || Object.hasOwn(run, 'phaseCalls'))) validatePhaseCalls(run, intake);
+  if (run.spendNotices !== undefined && !(isBudgetOnly(run) && isUnlimited(run.taskBudget?.effectiveLimits)
+      && Array.isArray(run.spendNotices) && run.spendNotices.length > 0
+      && run.spendNotices.every((usd, i) => NOTICE_THRESHOLDS.includes(usd) && usd > (run.spendNotices[i - 1] ?? 0)))) {
+    throw Error('Invalid checkpoint');
+  }
+  // Review findings held for the person's answer: a few distinct, valid observations, never anything else.
+  if (run.learningCandidates !== undefined && !(Array.isArray(run.learningCandidates)
+      && run.learningCandidates.length <= MAX_CANDIDATES && validObservations(run.learningCandidates)
+      && run.learningCandidates.every(item => item.kind === 'review'))) throw Error('Invalid checkpoint');
+  if (run.planStall !== undefined && !(typeof run.planStall === 'string' && /^[0-9a-f]{64}$/.test(run.planStall))) {
+    throw Error('Invalid checkpoint');
+  }
+  const stall = run.verifyStall;
+  if (stall !== undefined && !(isBudgetOnly(run) && fields(stall, ['signature', 'repeats']) && Object.keys(stall).length === 2
+      && typeof stall.signature === 'string' && /^[0-9a-f]{64}$/.test(stall.signature)
+      && Number.isSafeInteger(stall.repeats) && stall.repeats >= 1 && stall.repeats <= 3)) throw Error('Invalid checkpoint');
   if (run.phase === 'uncertain') {
     if (!['Architect', 'Implementer', 'Reviewer'].includes(run.reserved)) throw Error('Invalid checkpoint');
     return run;
@@ -155,12 +177,21 @@ function result(phase, run, next) {
   const unreported = run?.phase === 'uncertain' && limits?.initialCostMicros
     && run.taskBudget.charges.length < roles.reduce((sum, role) => sum + run.byRole[role].attempts, 0);
   const estimate = codexEstimate(run);
-  const usd = limits?.initialCostMicros && spending(limits, unreported ? null : run.usage.costMicros, estimate);
+  const usd = limits?.initialCostMicros && spending(limits, unreported ? null : run.usage.costMicros, estimate,
+    Boolean(run.taskBudget.operatorCosts));
+  // An unlimited task reports the spend notices it announced; a capped task has none.
+  if (usd && isBudgetOnly(run) && isUnlimited(limits)) usd.notices = run.spendNotices ?? [];
   // What the agents could not check themselves is shown with a finished task. It is information and never a stop.
   const untested = phase === 'human-pr' ? finalUntested(run) : [];
+  // The held review findings are questions for the person at human review, never before.
+  const questions = phase === 'human-pr' ? learningQuestions(run) : [];
+  // A resumable pause of a budget-only task reports what was spent and what the next round needs.
+  const ceilingPause = phase === 'budget' && run?.budgetResume !== undefined && limits ? ceilingReport(run, limits) : null;
   return { phase, usage: run?.usage ?? null, byRole: run?.byRole ?? null, next,
+    ...(ceilingPause && { ceilingPause }),
     ...(run?.analysis && { analysis: analysisReport(run) }),
-    ...(usd && { usd }), ...(estimate && { codexEstimate: estimate }), ...(untested.length && { untested }) };
+    ...(usd && { usd }), ...(estimate && { codexEstimate: estimate }), ...(untested.length && { untested }),
+    ...(questions.length && { learningQuestions: questions }) };
 }
 
 function account(usage, reply, overflow) {
@@ -255,6 +286,14 @@ function advance(run, role, reply, limits) {
   return 'Implementer';
 }
 
+// A budget-only task whose unknown cost cannot take an estimate keeps a terminal stop that says why.
+function unknownCostStop(run) {
+  if (!isBudgetOnly(run) || run.phase !== 'budget' || run.budgetResume !== undefined || run.usage?.costMicros !== null) return null;
+  if (run.phasePlan) return 'Unknown cost under a Codex phase schedule: its phase sums must match the reported usage, so the stop stays';
+  return run.analysis && run.byRole.Architect.attempts === 1
+    ? 'Unknown cost in the Strict analysis stage: an analysis cannot resume, so the stop stays' : null;
+}
+
 function handoff(run, name, tier, prefix = SCRIPT_PREFIX) {
   const next = {
     review: '/opsx:review ' + name,
@@ -263,7 +302,7 @@ function handoff(run, name, tier, prefix = SCRIPT_PREFIX) {
     'planning-blocked': 'Inspect local Tier 1 validation and planning attempts',
     blocked: run.incomplete ? 'Repair allowance exhausted. Open tasks ' + run.incomplete.join(', ')
       : 'Inspect reviewer identity or exhausted repair allowance',
-    budget: 'Inspect usage limits before further work',
+    budget: unknownCostStop(run) ?? 'Inspect usage limits before further work',
   };
   const stoppedBatch = run.analysis && run.byRole.Architect.attempts === 1 && run.phase === 'planning-blocked';
   return result(run.phase, run, stoppedBatch ? 'Inspect incomplete analysis. A new launch requires fresh consent.' : next[run.phase]);
@@ -339,10 +378,12 @@ function collectAnalysis(replies, share, pricing, journal, events, ends = []) {
   return { items, usage, over, sessions, proposals };
 }
 
-function conduct(argv, {
-  cwd = root, timeout, prechecked = false, start = workflow, checkPlan = checkTier1, commandPrefix = SCRIPT_PREFIX, journal = null, progress: onProgress,
-  providers = false, raiseTokens, extension, reviewBaseline, resumeSynthesis, confirmedPlan, confirmedAnalysis, now = () => performance.now(), learning, projection,
-} = {}) {
+// The whole options object is kept, so that a raised ceiling can continue in the same command.
+function conduct(argv, options = {}) {
+  let {
+    cwd = root, timeout, prechecked = false, start = workflow, checkPlan = checkTier1, commandPrefix = SCRIPT_PREFIX, journal = null, progress: onProgress,
+    providers = false, raiseTokens, raiseCeiling, unmeasuredCost, extension, reviewBaseline, resumeSynthesis, confirmedPlan, confirmedAnalysis, now = () => performance.now(), learning, projection,
+  } = options;
   timeout = providerTimeout(timeout);
   const [command, name, adapter, config] = argv;
   if (argv.length !== 4 || command !== 'run' || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(name)
@@ -434,8 +475,10 @@ function conduct(argv, {
       parts.push('cycle-v1', intake.prompt.binaryDigest);
       if (upgrade || intake.prompt.automation) {
         const policy = upgrade ?? intake.prompt.automation;
-        if (!isDeepStrictEqual(policy, retryPolicy(cwd, policy.maxRepairs, name))) throw Error('Project checks changed');
-        parts.push(upgrade ? 'extended-v1' : 'adaptive-v1', policy);
+        const only = !upgrade && policy.budgetOnly === true;
+        const expected = only ? retryPolicy(cwd, undefined, name, true) : retryPolicy(cwd, policy.maxRepairs, name);
+        if (!isDeepStrictEqual(policy, expected)) throw Error('Project checks changed');
+        parts.push(upgrade ? 'extended-v1' : only ? 'budget-only-v1' : 'adaptive-v1', policy);
       }
     }
     if (!legacy) parts.push('byRole');
@@ -544,6 +587,57 @@ function conduct(argv, {
     save();
   }
 
+  if (raiseCeiling !== undefined) {
+    // A refusal is a result with a code and changes nothing; a throw would become a generic blocked run.
+    const refuse = (refusal, text) => ({ ...result(run.phase, run, text), refusal });
+    if (!state || !automatic || !isBudgetOnly(run)) return refuse('NOT_PAUSED', 'Only a paused automatic task takes a ceiling raise');
+    if (isUnlimited(limits)) return refuse('ALREADY_UNLIMITED', 'The ceiling is already unlimited');
+    if (run.phase !== 'budget' || run.budgetResume === undefined) return refuse('NOT_PAUSED', 'The task is not paused at its ceiling');
+    if (readHold(cwd, name)) return refuse('HELD', 'Lift the operator hold first');
+    if (run.usage.costMicros === null) return refuse('UNKNOWN_SPEND', 'Record the unknown cost first');
+    if (!(raiseCeiling > limits.costMicros)) return refuse('NOT_ABOVE_CEILING', 'The new ceiling must be above the current one');
+    if (!(raiseCeiling > run.usage.costMicros)) return refuse('NOT_ABOVE_SPENT', 'The new ceiling must be above the spend');
+    const after = run.taskBudget.charges.length;
+    // A raise that was too small paused again before any call: the new one takes its place, one raise per call.
+    const raises = (run.taskBudget.ceilingRaises ?? []).filter(entry => entry.after !== after);
+    run.taskBudget.ceilingRaises = [...raises, { after, costMicros: raiseCeiling }];
+    run.taskBudget.effectiveLimits = raisedCeilingLimits(limits, raiseCeiling);
+    // A task raised to unlimited announces only the thresholds still ahead.
+    const passed = isUnlimited(run.taskBudget.effectiveLimits) ? dueNotices(run.usage.costMicros) : [];
+    if (passed.length) run.spendNotices = passed;
+    run.phase = run.budgetResume;
+    delete run.budgetResume;
+    validateCharges(run, snapshot);
+    save();
+    return conduct(argv, { ...options, raiseCeiling: undefined });
+  }
+
+  if (unmeasuredCost !== undefined) {
+    // The operator's estimate of the one call that reported no cost. Like a raise, a refusal changes nothing.
+    const refuse = (refusal, text) => ({ ...result(run.phase, run, text), refusal });
+    if (!state || !automatic || !isBudgetOnly(run)) return refuse('UNSUPPORTED', 'Only a budget-only automatic task takes an estimate of an unknown cost');
+    const unsupported = unknownCostStop(run);
+    if (unsupported) return refuse('UNSUPPORTED', unsupported);
+    const estimated = new Set((run.taskBudget.operatorCosts ?? []).map(entry => entry.index));
+    const open = run.taskBudget.charges.flatMap((charge, index) => charge.costMicros === null && !estimated.has(index) ? [index] : []);
+    if (run.phase !== 'budget' || run.budgetResume === undefined || run.usage.costMicros !== null || open.length !== 1) {
+      return refuse('NOT_UNKNOWN_COST', 'The task is not paused for an unknown cost');
+    }
+    run.taskBudget.operatorCosts = [...(run.taskBudget.operatorCosts ?? []), { index: open[0], costMicros: unmeasuredCost }];
+    // The sums take the estimate; the charge and its call evidence keep null.
+    const estimates = new Map(run.taskBudget.operatorCosts.map(entry => [entry.index, entry.costMicros]));
+    const spent = { Architect: run.synthesisReconciled?.costMicros ?? 0, Implementer: 0, Reviewer: 0 };
+    run.taskBudget.charges.forEach((charge, index) => { spent[charge.role] += charge.costMicros ?? estimates.get(index); });
+    for (const role of roles) run.byRole[role].costMicros = count(spent[role]) ? spent[role] : null;
+    const total = roles.reduce((sum, role) => sum + spent[role], 0);
+    run.usage.costMicros = count(total) ? total : null;
+    run.phase = run.budgetResume;
+    delete run.budgetResume;
+    validateCharges(run, snapshot);
+    save();
+    return conduct(argv, { ...options, unmeasuredCost: undefined });
+  }
+
   if (raiseTokens !== undefined) {
     const legacyPlan = !automatic && !run.analysis && phase === 'proposal' && run.byRole?.Architect.attempts > 0 && !run.byRole.Implementer.attempts;
     const next = run.budgetResume ?? (legacyPlan ? 'review' : null);
@@ -618,7 +712,7 @@ function conduct(argv, {
         ? 'Перевірте бюджет і окремо підтвердьте запуск синтезу зі збереженими аналізами.'
         : 'Review the budget and separately confirm synthesis using the saved analyses.'),
       confirmation, synthesisBudget: {
-        spentUsd: usage.costMicros / 1e6, ceilingUsd: limits.costMicros / 1e6, remainingUsd: remaining.costMicros / 1e6,
+        spentUsd: usage.costMicros / 1e6, ...usdCeiling(limits.costMicros, usage.costMicros),
       } };
     }
     const blocked = preflight(map.routes, cwd, context.language);
@@ -647,6 +741,8 @@ function conduct(argv, {
   // new planning call; a red one stays here. A synthesis that reused an analysis session is never reviewed.
   if (state && automatic && resumeSynthesis === undefined && fixablePlan(run) && !readHold(cwd, name)) {
     let revision;
+    // A stalled plan that nobody edited stays where it stopped, without a call and without a check.
+    if (run.stopReason === 'stalled' && planFingerprint(changeDir) === run.planStall) return handoff(run, name, tier, commandPrefix);
     if (planningFeedback(checkPlan, cwd, name, journal) === '') {
       try { revision = draft(changeDir); } catch { /* No final verification task yet: the plan stays blocked. */ }
     }
@@ -654,7 +750,27 @@ function conduct(argv, {
     // Saved together with the review reservation: a refused login check leaves the stop as it was.
     run.revision = revision;
     run.previous = 'Plan corrected by hand passed the planning check';
+    delete run.stopReason;
     run.phase = 'review';
+  }
+
+  // A budget-only code stop is not final: back at the review, the code guard stops unchanged code again without a
+  // call, and changed code is reviewed.
+  if (state && automatic && resumeSynthesis === undefined && isBudgetOnly(run) && run.phase === 'blocked'
+      && run.stopReason === 'stalled' && !readHold(cwd, name)) {
+    // A verification stall rests after an approved round: as many counted reviews as implementations. Its approval is
+    // withdrawn, so changed code needs a fresh review of the same round. The approved review stays charged and is
+    // recorded like a review of code that changed (CODE_CHANGED); unchanged code stops here without a call.
+    const round = run.byRole.Implementer.attempts;
+    const counted = run.byRole.Reviewer.attempts - run.specRounds.length - reviewFailures(run).length + (run.unreviewed?.length ?? 0);
+    if (counted === round) {
+      const code = codeSnapshot(cwd, name);
+      if (run.reviewHistory?.some(entry => entry.code === code)) return handoff(run, name, tier, commandPrefix);
+      (run.reviewFailures ??= []).push(round);
+    }
+    run.phase = 'Reviewer';
+    delete run.stopReason;
+    delete run.verifyStall;
   }
 
   if (resumeSynthesis === undefined && !prechecked && ['Architect', 'planning', 'review', 'Implementer', 'Reviewer'].includes(run.phase)) {
@@ -667,7 +783,8 @@ function conduct(argv, {
     if (blocked) return blocked;
   }
 
-  note(() => journal?.start({ ...limits, repairs: retryCounts(run, limits).maxRepairs }, providers ? 'adapter' : executorLabel(adapter)));
+  note(() => journal?.start({ ...limits, repairs: isBudgetOnly(run) ? null : retryCounts(run, limits).maxRepairs },
+    providers ? 'adapter' : executorLabel(adapter)));
   updateProjection();
   if (run.analysis && !state) {
     const route = map.routes.Architect;
@@ -773,11 +890,20 @@ function conduct(argv, {
       }
       verification = checked;
       if (checked.learningWarning) learning.recordingFailed = true;
-      if (checked.phase === 'failed' && checked.confirmedFailure && checked.attempts < checked.budget
+      const budgetOnly = isBudgetOnly(run);
+      if (checked.phase === 'failed' && checked.confirmedFailure && (budgetOnly || checked.attempts < checked.budget)
           && retryCounts(run, limits).repairs < retryCounts(run, limits).maxRepairs && affordable(run, limits)
           && currentApproval(cwd, name, run, run.plan)) {
-        run.repairs++;
         run.previous = 'Full verification failed. Diagnose the failed checks, fix the implementation and rerun tests.';
+        // A budget-only task has no verification count. Three failures in a row with the same failing checks are no
+        // progress; a failure without a diagnostic leaves the count as it was and never stops the task.
+        if (budgetOnly && checkDiagnostic) {
+          const d = checkDiagnostic;
+          const signature = hash(JSON.stringify([d.check, d.exitCode, d.category, d.locations, d.omitted]));
+          run.verifyStall = { signature, repeats: run.verifyStall?.signature === signature ? run.verifyStall.repeats + 1 : 1 };
+        }
+        const stalled = budgetOnly && run.verifyStall?.repeats >= 3;
+        if (!stalled) run.repairs++;
         if (run.automation) {
           remember(run, 'verification', run.previous, run.approval.code);
           if (checkDiagnostic) Object.assign(run.reviewHistory.at(-1), {
@@ -785,6 +911,13 @@ function conduct(argv, {
           });
         }
         delete run.approval;
+        if (stalled) {
+          // No repair and no model call: unchanged code is rejected again by the code guard on a continue.
+          run.phase = 'blocked';
+          run.stopReason = 'stalled';
+          save();
+          return result('blocked', run, 'Full verification failed three times in a row with the same failing checks');
+        }
         run.phase = 'Implementer';
         save();
         if (state && !prechecked) {
@@ -937,6 +1070,16 @@ function conduct(argv, {
       const counts = retryCounts(run, limits);
       remaining.repairs = counts.maxRepairs - counts.repairs;
     }
+    // A budget-only task pauses here, before any call is reserved: a raise or an estimate continues the same step.
+    const resumeAt = role === 'Architect' && feedback ? 'planning' : run.phase;
+    if (isBudgetOnly(run) && pauseFor({ ...run, phase: 'budget', budgetResume: resumeAt }, limits)) {
+      run.budgetResume = resumeAt;
+      if (resumeAt === 'planning') run.pendingFeedback = feedback;
+      run.phase = 'budget';
+      run.previous ??= 'Budget stop';
+      save();
+      break;
+    }
     if (!remaining || (budget && (run.timeMs === null || run.timeMs >= timeLimit))) {
       if (budget && role !== 'Architect' && count(limits.tokens) && count(run.usage.tokens)
           && count(run.timeMs) && run.timeMs < timeLimit) run.budgetResume = run.phase;
@@ -985,6 +1128,9 @@ function conduct(argv, {
     if (spec) run.specRounds.push(run.byRole.Architect.attempts);
     // Only a durable, validated reply can clear this reservation.
     if (role === 'Architect' && feedback) run.planningRepairs++;
+    // A budget-only plan repair has no count: the plan it starts from is kept to recognize a repair that changes nothing.
+    const planGuard = role === 'Architect' && Boolean(feedback) && isBudgetOnly(run);
+    if (planGuard) run.planStall = planFingerprint(changeDir);
     run.phase = 'uncertain';
     run.reserved = role;
     const row = run.byRole?.[role];
@@ -1037,7 +1183,11 @@ function conduct(argv, {
       const overflow = new Set();
       run.usage = account(run.usage, reply, overflow);
       if (row) Object.assign(row, account(row, reply, overflow));
+      // Without a ceiling the spend is announced at $25, $50 and $100, saved with the charge that reached it.
+      const notices = isBudgetOnly(run) && isUnlimited(limits) ? dueNotices(run.usage.costMicros, run.spendNotices) : [];
+      if (notices.length) run.spendNotices = [...(run.spendNotices ?? []), ...notices];
       save();
+      for (const usd of notices) note(() => journal?.spendNotice(usd));
       note(() => journal?.callClosed({
         total: reply.tokens, in: reply.inputTokens ?? null, out: reply.outputTokens ?? null, cached: reply.cacheReadTokens,
       }));
@@ -1055,9 +1205,12 @@ function conduct(argv, {
       }
       const changesRequested = role === 'Reviewer' && reply.verdict === 'REQUEST CHANGES';
       const tokenStop = remaining.tokens !== undefined && (reply.tokens === null || reply.tokens > remaining.tokens);
-      const timeOrCostStop = (budget && (run.timeMs === null || run.timeMs > timeLimit))
-          || (limits.initialCostMicros && role === 'Architect' && run.usage.costMicros === limits.costMicros)
+      // A budget-only task uses a reply that overran the ceiling or has no cost, and its next admission pauses. Only a
+      // Codex phase schedule, whose sums must match, keeps the terminal stop for a reply with no cost.
+      const usdStop = isBudgetOnly(run) ? Boolean(run.phasePlan) && reply.costMicros === null
+        : (limits.initialCostMicros && role === 'Architect' && run.usage.costMicros === limits.costMicros)
           || (remaining.costMicros !== undefined && (reply.costMicros === null || reply.costMicros > remaining.costMicros));
+      const timeOrCostStop = (budget && (run.timeMs === null || run.timeMs > timeLimit)) || usdStop;
       // In the automatic cycle an exhausted repair allowance is a review
       // blocker. Keep the independent findings in the private checkpoint.
       const otherStop = timeOrCostStop || (budget && !automatic && changesRequested && !remaining.repairs);
@@ -1081,10 +1234,11 @@ function conduct(argv, {
       let codeRejected;
       // A charged code review without a usable reply may be asked for again: the automatic cycle only, never in a
       // Codex phase schedule, at most 3 times for one implementation round and 6 times for the task.
+      // A budget-only task counts nothing here: the reply is kept and the next step is decided below.
       const failedReviews = run.reviewFailures ?? [];
       const codeRetryable = automatic && providers && !spec && role === 'Reviewer' && !run.phasePlan
-        && failedReviews.length < MAX_REVIEW_FAILURES
-        && failedReviews.filter(n => n === run.byRole.Implementer.attempts).length < 3;
+        && (isBudgetOnly(run) || (failedReviews.length < MAX_REVIEW_FAILURES
+          && failedReviews.filter(n => n === run.byRole.Implementer.attempts).length < 3));
       if (tokenStop || otherStop) {
         // A review stopped at the budget boundary has no accepted approval.
         const usable = !(automatic && role === 'Reviewer') && !reply.usageOnly && !overflow.size && (role !== 'Reviewer' || ['APPROVE', 'REQUEST CHANGES'].includes(reply.verdict));
@@ -1141,14 +1295,17 @@ function conduct(argv, {
         }
       } else if (role === 'Architect') {
         run.previous = feedback === '' ? reply.summary : 'Planning check failed';
-        if (feedback && run.planningRepairs < maxPlanningRepairs(run)) {
+        if (planGuard && planFingerprint(changeDir) === run.planStall) {
+          // The Architect left the plan as it was: no plan review is paid for it and no repair is asked again.
+          run.phase = 'planning-blocked';
+          run.stopReason = 'stalled';
+        } else if (feedback && run.planningRepairs < maxPlanningRepairs(run)) {
           // Keep the durable reservation until the next launch or budget stop.
           delete run.reserved;
           run.phase = 'Architect';
           updateProjection();
           continue;
-        }
-        run.phase = feedback === '' ? 'review' : 'planning-blocked';
+        } else run.phase = feedback === '' ? 'review' : 'planning-blocked';
       } else {
         run.previous = reply.summary;
         run.phase = advance(run, role, reply, limits);
@@ -1187,7 +1344,9 @@ function conduct(argv, {
         // then stop with the reason shown. The checkpoint rests at the review and never keeps the call reserved.
         const round = run.byRole.Implementer.attempts;
         (run.reviewFailures ??= []).push(round);
-        const retry = run.reviewFailures.filter(n => n === round).length === 1 && run.reviewFailures.length < MAX_REVIEW_FAILURES;
+        // One automatic extra ask for the first unusable reply of a code revision (one implementation round).
+        const retry = run.reviewFailures.filter(n => n === round).length === 1
+          && (isBudgetOnly(run) || run.reviewFailures.length < MAX_REVIEW_FAILURES);
         run.phase = 'Reviewer';
         delete run.reserved;
         save();
@@ -1199,14 +1358,19 @@ function conduct(argv, {
         stopped.diagnostic = { provider: route.provider, role, reason: codeRejected.reason, exitCode: 0 };
         return stopped;
       }
-      delete run.reserved;
-      save();
-      // A final independent finding still counts when only the repair allowance ran out.
+      // A final independent finding still counts when only the repair allowance ran out. It is held in the checkpoint as
+      // a candidate, saved with the reply: at most five, distinct, the first ones win. Only the person's answer records it.
       if (!spec && !staleReview && changesRequested && !reply.usageOnly && !reviewEvidence.usageOnly && !overflow.size && !tokenStop && !timeOrCostStop
           && text(reply.summary, 4096) && text(reply.agent, 128) && text(run.implementer, 128)
           && reply.agent.trim() !== run.implementer.trim()) {
-        if (!note(() => collectReviewFindings(cwd, name, reply.summary))) learning.recordingFailed = true;
+        const held = [...(run.learningCandidates ?? [])];
+        for (const item of note(() => findingCandidates(name, reply.summary)) ?? []) {
+          if (held.length < MAX_CANDIDATES && !held.some(other => other.ref === item.ref)) held.push(item);
+        }
+        if (held.length) run.learningCandidates = held;
       }
+      delete run.reserved;
+      save();
     } catch (error) {
       logFailure(cwd, name, { role, phase: spec ? 'spec-review' : run.phase, attempt: run.byRole?.[role]?.attempts,
         reason: failureReason(error), exitCode: error.diagnostic?.exitCode, deniedTools: error.diagnostic?.deniedTools,

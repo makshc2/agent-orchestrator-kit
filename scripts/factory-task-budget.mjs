@@ -1,4 +1,4 @@
-import { validatePolicy, retryCounts, maxRounds, maxPlanningRepairs, reviewFailures } from './factory-retries.mjs';
+import { validatePolicy, retryCounts, maxRounds, maxPlanningRepairs, reviewFailures, isBudgetOnly } from './factory-retries.mjs';
 import { callOrder, validatePhaseCalls, validatePhasePlan } from './factory-phase-models.mjs';
 import { createHash } from 'node:crypto';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
@@ -207,6 +207,17 @@ export function raisedTokenLimits(originalLimits, snapshot, tokens, limits = eff
   return { ...limits, tokens };
 }
 
+// A USD ceiling raised by the operator of a paused budget-only task.
+export function raisedCeilingLimits(limits, costMicros) {
+  requireValid(count(limits?.costMicros) && count(costMicros) && costMicros > limits.costMicros
+    && costMicros >= (limits.initialCostMicros ?? 0));
+  try {
+    return normalizeLimits({ ...limits, costMicros });
+  } catch {
+    return requireValid(false);
+  }
+}
+
 function requireValid(condition) {
   if (!condition) throw Error('Invalid taskBudget');
 }
@@ -279,7 +290,8 @@ export function checkBudget(workflow) {
   requireValid([1, 2, 3].includes(snapshot.version) && (snapshot.version >= 2 || !Object.hasOwn(inputs.config, 'mode'))
     && equal(snapshot, snapshotOf(inputs, history, snapshot.version)) && workflow.budget === snapshot.calculation.limits.verify);
   const { attempts, reservation, success } = workflow;
-  requireValid(count(attempts) && attempts <= workflow.budget);
+  // A budget-only task has no verification count: its verify answer stays the forecast in workflow.budget.
+  requireValid(count(attempts) && (attempts <= workflow.budget || workflow.prompt?.automation?.budgetOnly === true));
   // Factory numbers are absolute within a plan. Only workflow attempts spend this budget.
   if (reservation !== undefined) {
     requireValid(attempts > 0 && success === undefined && count(reservation) && count(reservation + 1));
@@ -363,15 +375,34 @@ export function validateCharges(run, snapshot) {
   const data = run?.taskBudget;
   const legacyRaise = Object.hasOwn(data ?? {}, 'raisedTokens');
   const raised = Object.hasOwn(data ?? {}, 'tokenRaises');
+  // A budget-only task may carry USD ceiling raises and operator estimates of unknown costs.
+  const ceilingRaised = Object.hasOwn(data ?? {}, 'ceilingRaises');
+  const estimated = Object.hasOwn(data ?? {}, 'operatorCosts');
   const keys = ['snapshotHash', 'executors', 'originalLimits', 'effectiveLimits', 'charges'];
   let cursor = 0;
   if (snapshot.version === 3) {
     keys.push('calls');
     requireValid(Array.isArray(data?.calls));
   }
-  requireValid(!(legacyRaise && raised) && exact(data, legacyRaise ? [...keys, 'raisedTokens'] : raised ? [...keys, 'tokenRaises'] : keys)
+  const optional = [...(legacyRaise ? ['raisedTokens'] : raised ? ['tokenRaises'] : []),
+    ...(ceilingRaised ? ['ceilingRaises'] : []), ...(estimated ? ['operatorCosts'] : [])];
+  requireValid(!(legacyRaise && raised) && exact(data, [...keys, ...optional])
     && data.snapshotHash === snapshot.hash && equal(data.executors, snapshot.inputs.config.profile.executors));
+  const budgetOnly = isBudgetOnly(run);
+  requireValid((!ceilingRaised && !estimated) || budgetOnly);
+  requireValid(!ceilingRaised || !(legacyRaise || raised));
   const { originalLimits, charges } = data;
+  const ceilingRaises = ceilingRaised ? data.ceilingRaises : [];
+  const operatorCosts = estimated ? data.operatorCosts : [];
+  requireValid(Array.isArray(charges) && Array.isArray(ceilingRaises) && (!ceilingRaised || ceilingRaises.length > 0)
+    && ceilingRaises.every((entry, index) => exact(entry, ['after', 'costMicros']) && count(entry.after)
+      && entry.after > (ceilingRaises[index - 1]?.after ?? 0) && entry.after <= charges.length
+      && count(entry.costMicros) && entry.costMicros > (ceilingRaises[index - 1]?.costMicros ?? 0))
+    && Array.isArray(operatorCosts) && (!estimated || operatorCosts.length > 0)
+    && operatorCosts.every((entry, index) => exact(entry, ['index', 'costMicros']) && count(entry.index)
+      && entry.index > (operatorCosts[index - 1]?.index ?? -1) && entry.index < charges.length
+      && count(entry.costMicros) && record(charges[entry.index]) && charges[entry.index].costMicros === null));
+  const estimates = new Map(operatorCosts.map(entry => [entry.index, entry.costMicros]));
   const checkpoint = run.synthesisCheckpoint;
   const reconciled = run.synthesisReconciled;
   if (Object.hasOwn(run, 'analysis')) {
@@ -419,6 +450,7 @@ export function validateCharges(run, snapshot) {
   const byRole = Object.fromEntries(roles.map(role => [role, { attempts: 0, ...usage }]));
   const deadline = advisoryBudget(snapshot) ? Infinity : snapshot.calculation.limits.timeMs;
   let nextRaise = 0;
+  let nextCeiling = 0;
   let timeMs = 0;
   const at = callOrder(run);
   for (let index = 0; index < calls; index++) {
@@ -448,7 +480,8 @@ export function validateCharges(run, snapshot) {
     let tokenOverrun = false;
     if (!count(timeMs)) timeMs = null;
     for (const key of meters) {
-      const value = charge[key];
+      // The operator's estimate of an unknown cost counts in the sums; the charge and its call keep null.
+      const value = key === 'costMicros' && charge[key] === null && estimates.has(index) ? estimates.get(index) : charge[key];
       requireValid(value === null || count(value));
       const overrun = remaining[key] !== undefined && (value === null || value > remaining[key]);
       if (key === 'tokens') tokenOverrun = overrun;
@@ -460,7 +493,13 @@ export function validateCharges(run, snapshot) {
       }
     }
     const increase = raises[nextRaise];
-    if (increase?.after === index + 1) {
+    const ceiling = ceilingRaises[nextCeiling];
+    if (ceiling?.after === index + 1) {
+      // Replayed after the call that preceded the raise, which may have overrun the previous ceiling.
+      limits = raisedCeilingLimits(limits, ceiling.costMicros);
+      requireValid(!tokenOverrun && count(usage.costMicros) && usage.costMicros < limits.costMicros);
+      nextCeiling++;
+    } else if (increase?.after === index + 1) {
       requireValid(!run.analysis || index > 0);
       limits = raisedTokenLimits(originalLimits, snapshot, increase.tokens, limits);
       requireValid(!exceeded && count(usage.tokens) && usage.tokens <= limits.tokens
@@ -470,7 +509,8 @@ export function validateCharges(run, snapshot) {
         && allowance(limits, { usage, byRole, repairs }, 'Reviewer'));
       nextRaise++;
     } else if (exceeded || tokenOverrun) {
-      requireValid(last && (uncertain || run.phase === 'budget'));
+      // A budget-only task uses a reply that overran the ceiling or has no cost in any phase: the next admission pauses.
+      requireValid(last && (uncertain || run.phase === 'budget' || (budgetOnly && !tokenOverrun)));
     }
     if (index === 0 && reconciled) {
       timeMs += reconciled.timeMs;
@@ -484,7 +524,7 @@ export function validateCharges(run, snapshot) {
     }
   }
   if (snapshot.version === 3) requireValid(cursor === data.calls.length);
-  requireValid(nextRaise === raises.length && equal(limits, data.effectiveLimits));
+  requireValid(nextRaise === raises.length && nextCeiling === ceilingRaises.length && equal(limits, data.effectiveLimits));
   requireValid(equal(byRole, run.byRole) && equal(usage, run.usage) && timeMs === run.timeMs);
   checkPhase(run, byRole, limits);
   if (Object.hasOwn(run, 'phasePlan') || Object.hasOwn(run, 'phaseCalls')) validatePhaseCalls(run);
@@ -728,6 +768,7 @@ function observation(root, name, workflow, tier, executors) {
   const verification = read(join(root, name + '.json'));
   const { digest, startedAt } = workflow.run;
   requireValid(agents.taskBudget?.raisedTokens === undefined && agents.taskBudget?.tokenRaises === undefined
+    && agents.taskBudget?.ceilingRaises === undefined && agents.taskBudget?.operatorCosts === undefined
     && agents.phase === 'verify' && agents.plan?.digest === digest && agents.plan.startedAt === startedAt
     && verification.digest === digest && verification.startedAt === startedAt
     && verification.attempts === workflow.success && verification.passed === true && verification.planDrift === false

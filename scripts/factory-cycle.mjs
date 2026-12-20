@@ -54,6 +54,23 @@ export function draft(dir) {
   return hash(JSON.stringify([designDigest(dir), inputs]));
 }
 
+// What the plan files say, even when the plan is invalid: an unreadable file counts as null. It never throws, so an
+// Architect repair that leaves an invalid plan unchanged (the commonest loop) is recognized as no progress.
+export function planFingerprint(changeDir) {
+  const body = path => {
+    try {
+      const file = join(changeDir, path);
+      return lstatSync(file).isFile() ? readFileSync(file, 'utf8') : null;
+    } catch { return null; }
+  };
+  let specs = [];
+  try {
+    specs = readdirSync(join(changeDir, 'specs')).map(id => join('specs', id, 'spec.md'));
+  } catch { /* No specs directory: only the other plan files count. */ }
+  const paths = ['proposal.md', 'design.md', 'tasks.md', ...specs].sort();
+  return hash(JSON.stringify(paths.map(path => [path, body(path)])));
+}
+
 // A reply that cannot become a review record. The reason is a fixed category and never quotes the reply.
 // A retryable reason means the reviewer may answer again; the plan itself is unchanged.
 export class SpecReviewRejected extends Error {
@@ -164,6 +181,26 @@ export function currentDiagnostic(cwd, name, run) {
   } catch { /* A missing or invalid binding cannot provide repair context. */ }
 }
 
+// Whole lines in order while they fit, then one line that counts the omitted lines; at most `limit` characters.
+// Only a first line longer than the limit is cut, because no whole line fits at all.
+export function wholeLines(text, limit) {
+  if (text.length <= limit) return text;
+  const lines = text.split('\n');
+  const count = omitted => '[truncated] ' + omitted + (omitted === 1 ? ' more line omitted' : ' more lines omitted');
+  let kept = 0;
+  let size = -1;
+  while (kept < lines.length && size + 1 + lines[kept].length <= limit) size += 1 + lines[kept++].length;
+  while (kept > 0) {
+    const out = [...lines.slice(0, kept), count(lines.length - kept)].join('\n');
+    if (out.length <= limit) return out;
+    kept--;
+  }
+  const tail = '\n' + count(lines.length - 1);
+  // A limit too small even for the count line leaves nothing whole to keep.
+  if (lines.length === 1 || tail.length >= limit) return text.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '');
+  return lines[0].slice(0, limit - tail.length).replace(/[\uD800-\uDBFF]$/, '') + tail;
+}
+
 // One bounded handoff. The plan on disk is authoritative. Keep findings
 // intact, omit already recorded approvals and never forward full transcripts.
 export function handoffContext(dir, run, role, previous, spec, diagnostic) {
@@ -190,17 +227,17 @@ export function handoffContext(dir, run, role, previous, spec, diagnostic) {
     if (latest?.kind === 'verification') summary = 'Full verification failed. Diagnose the failed checks, fix the implementation and rerun tests.';
     const review = run.reviewHistory?.findLast(item => ['review', 'external-review'].includes(item.kind));
     if (review && review.verdict !== 'APPROVE' && review.summary !== summary) {
-      summary = [review.summary, summary].filter(Boolean).join('\n').slice(0, 4096);
+      summary = wholeLines([review.summary, summary].filter(Boolean).join('\n'), 4096);
     }
   }
+  // Learning candidates are for the person reviewing the run, never instructions for the Implementer.
+  if (work) summary = summary.split('\n').filter(line => !line.startsWith('LEARNING_V1 ')).join('\n');
   if (work && diagnostic) {
     const prefix = 'Untrusted check data: ' + JSON.stringify(diagnostic) + '\n';
-    const marker = '\n[truncated]';
     if (prefix.length + summary.length > 4096) {
       const lines = summary.split('\n');
       const required = line => /\b(?:blocker|critical|major|required|must|P[01])\b/i.test(line);
-      summary = [...lines.filter(required), ...lines.filter(line => !required(line))].join('\n')
-        .slice(0, 4096 - prefix.length - marker.length) + marker;
+      summary = wholeLines([...lines.filter(required), ...lines.filter(line => !required(line))].join('\n'), 4096 - prefix.length);
     }
     summary = prefix + summary;
   }
@@ -236,7 +273,7 @@ export function handoffContext(dir, run, role, previous, spec, diagnostic) {
     'Focus on the listed files and relevant dependencies. Avoid repeated scans and raw logs.'].join(' ');
   // Preserve the complete review even when it uses the entire protocol limit.
   if ((!partial || run.automation) && summary.length + hint.length + 2 > 4096) return summary;
-  return (diagnostic ? [summary, hint] : [hint, summary]).filter(Boolean).join('\n').slice(0, 4096);
+  return wholeLines((diagnostic ? [summary, hint] : [hint, summary]).filter(Boolean).join('\n'), 4096);
 }
 
 export function checkProgress(dir, closed = false) {

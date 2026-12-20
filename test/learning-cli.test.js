@@ -5,12 +5,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as realFs from 'node:fs';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { learningDecide, learningList, learningScan } from '../bin/agent-orchestrator.js';
 import { buildDrafts } from '../bin/learning.js';
 import { makeObservation, readLearningCache, updateLearningCache } from '../bin/learning-store.js';
 import { workflow } from '../scripts/factory-workflow.mjs';
+import { project as cycleProject } from './fixtures/factory-cycle-project.js';
 
 const CLI = fileURLToPath(new URL('../bin/agent-orchestrator.js', import.meta.url));
 const UID = 4242;
@@ -374,4 +375,41 @@ test('transfer CLI refuses malformed data and authority claims without exposing 
     assert.match(r.stderr, /Invalid learning input|Learning command failed/);
     assert.doesNotMatch(r.stderr, /SENTINEL|ledger unavailable/);
   }
+});
+
+// Every file under a directory with its bytes, except the paths a filter leaves out.
+function tree(root, skip) {
+  return readdirSync(root, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile())
+    .map(entry => join(entry.parentPath ?? entry.path, entry.name)).filter(path => !skip(path)).sort()
+    .map(path => [path, readFileSync(path, 'base64')]);
+}
+
+test('learning answer stays inside the project: HOME and XDG_CONFIG_HOME stay empty, nothing outside .agents/factory changes', t => {
+  const p = cycleProject(t, 'plain');
+  assert.equal(p.approve().phase, 'human-pr');
+  const file = join(p.cwd, '.agents/factory/agents/demo.json');
+  const observation = makeObservation('demo', 'review', { topic: base.topic, role: base.role, path: base.path, rule: base.rule,
+    example: base.example, reason: base.reason, benefit: base.benefit });
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), learningCandidates: [observation] }) + '\n');
+  const home = mkdtempSync(join(tmpdir(), 'learning-home-'));
+  const xdg = mkdtempSync(join(tmpdir(), 'learning-xdg-'));
+  t.after(() => [home, xdg].forEach(dir => rmSync(dir, { recursive: true, force: true })));
+  const outside = dirname(p.cwd);
+  const skip = path => path.startsWith(join(p.cwd, '.agents/factory') + '/');
+  const before = tree(outside, skip);
+  const answer = (input, status) => {
+    const child = spawnSync(process.execPath, [CLI, 'learning', 'answer', 'demo', '--json'], {
+      cwd: p.cwd, input, encoding: 'utf8', env: { ...p.env, HOME: home, XDG_CONFIG_HOME: xdg } });
+    assert.equal(child.status, status, child.stderr);
+    return child;
+  };
+  // A refusal names no cause and exits 1.
+  const refused = answer('{"answers":[{"ref":"' + observation.ref + '","add":true}]}', 1);
+  assert.equal(refused.stderr.trim(), 'Answer refused. Nothing was changed. Check the finished Standard or Strict task, its held candidates and the answers.');
+  const done = answer(JSON.stringify({ answers: [{ ref: observation.ref, add: true, recurs: true }] }), 0);
+  assert.deepEqual(JSON.parse(done.stdout), { change: 'demo', recorded: 1, dropped: 0, pending: 0 });
+  assert.deepEqual(readdirSync(home), []);
+  assert.deepEqual(readdirSync(xdg), []);
+  assert.deepEqual(tree(outside, skip), before);
+  assert.deepEqual(readLearningCache(p.cwd).observations, [observation]);
 });

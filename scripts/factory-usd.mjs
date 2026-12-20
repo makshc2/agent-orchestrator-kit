@@ -1,4 +1,5 @@
-import { retryPlan } from './factory-retries.mjs';
+import { isUnbounded, retryPlan } from './factory-retries.mjs';
+import { UNLIMITED_COST_MICROS, usdCeiling } from './factory-ceiling.mjs';
 import { storedLanguage } from './factory-language.mjs';
 import { promptText } from './factory-messages.mjs';
 import { randomUUID } from 'node:crypto';
@@ -8,7 +9,9 @@ import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'n
 import { sumMeter, validatePhaseCalls, validateQuickCall } from './factory-phase-models.mjs';
 import { codexPricingFor } from '../bin/openai-cost-estimate.js';
 
+// A USD amount to the cent, or the word unlimited for a ceiling without a limit.
 export function usdMicros(value) {
+  if (value === 'unlimited') return UNLIMITED_COST_MICROS;
   if (!['string', 'number'].includes(typeof value) || !/^(?:0|[1-9]\d*)(?:[.,]\d{1,2})?$/.test(value)) {
     throw Error('Вкажіть суму в доларах із точністю до цента.');
   }
@@ -18,7 +21,7 @@ export function usdMicros(value) {
   return micros;
 }
 
-export const dollars = micros => '$' + (micros / 1e6).toFixed(2);
+export const dollars = micros => micros === UNLIMITED_COST_MICROS ? 'unlimited' : '$' + (micros / 1e6).toFixed(2);
 
 export function ceiling(value) {
   const base = process.env.XDG_CONFIG_HOME;
@@ -32,7 +35,7 @@ export function ceiling(value) {
   const micros = usdMicros(value);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const temp = file + '.' + randomUUID();
-  writeFileSync(temp, JSON.stringify({ ceilingUsd: micros / 1e6 }) + '\n', { mode: 0o600, flag: 'wx' });
+  writeFileSync(temp, JSON.stringify({ ceilingUsd: usdCeiling(micros).ceilingUsd }) + '\n', { mode: 0o600, flag: 'wx' });
   renameSync(temp, file);
   return micros;
 }
@@ -51,7 +54,9 @@ function phaseEstimate(plan, calls, pending, unknown = false) {
     const subtotal = sumMeter(matching, 'costMicros');
     const state = waiting ? (unknown ? 'unknown' : 'pending') : !matching.length ? 'unused'
       : subtotal === null ? 'unknown' : 'charged';
-    return { ...row, state, calls: matching.length, estimatedMicros: state === 'charged' ? subtotal : null };
+    // A budget-only retry row has no count limit: it shows the calls made, never the unbounded count.
+    return { ...row, ...(isUnbounded(row.occurrences) && { occurrences: null }), state, calls: matching.length,
+      estimatedMicros: state === 'charged' ? subtotal : null };
   });
   const byModel = {};
   for (const model of new Set(phases.map(row => row.model))) {
@@ -115,13 +120,14 @@ export function codexEstimate(run, workflow) {
   return { ...pricing, roles, estimatedMicros: Number.isSafeInteger(total) ? total : null };
 }
 
-export function spending(limits, spent, estimate) {
+// operatorEstimate: the total includes the operator's estimate of a call that reported no cost.
+export function spending(limits, spent, estimate, operatorEstimate = false) {
   const current = allocation(limits, spent);
   return {
-    initialUsd: limits.initialCostMicros / 1e6, ceilingUsd: limits.costMicros / 1e6,
+    initialUsd: limits.initialCostMicros / 1e6, ...usdCeiling(limits.costMicros, spent),
     allocatedUsd: current === null ? null : current / 1e6,
     spentUsd: spent === null ? null : spent / 1e6,
-    remainingUsd: spent === null ? null : Math.max(0, limits.costMicros - spent) / 1e6,
     ...(estimate && { codexEstimatedUsd: spent === null || estimate.estimatedMicros === null ? null : estimate.estimatedMicros / 1e6 }),
+    ...(operatorEstimate && spent !== null && { includesOperatorEstimate: true }),
   };
 }

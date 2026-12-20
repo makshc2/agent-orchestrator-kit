@@ -1,4 +1,5 @@
 import { projectionText } from './factory-projection.mjs';
+import { UNLIMITED_COST_MICROS } from './factory-ceiling.mjs';
 import { cliMessages } from './factory-cli-messages.mjs';
 import { randomUUID } from 'node:crypto';
 import {
@@ -27,7 +28,10 @@ const caps = value => closed(value, METERS) && Object.keys(value).length > 0
   && Object.values(value).every(amount => count(amount) && amount > 0);
 
 function validLimits(limits) {
-  if (!closed(limits, ['repairs', ...METERS, 'roles', 'reviewerReserve', 'initialCostMicros']) || !count(limits.repairs)) return false;
+  // A budget-only task has no repair limit: its repairs are null.
+  // A budget-only task has no repair or verification limit: they are null.
+  if (!closed(limits, ['repairs', 'verify', ...METERS, 'roles', 'reviewerReserve', 'initialCostMicros'])
+      || (limits.repairs !== null && !count(limits.repairs)) || (limits.verify !== undefined && limits.verify !== null)) return false;
   if (limits.initialCostMicros !== undefined && !(count(limits.initialCostMicros) && limits.initialCostMicros > 0
       && limits.initialCostMicros <= limits.costMicros)) return false;
   if (METERS.some(key => limits[key] !== undefined && !(count(limits[key]) && limits[key] > 0))) return false;
@@ -256,6 +260,12 @@ export function openJournal(cwd, name, runId) {
       flush();
       emit('unrecorded', call.role);
     }),
+    // One progress line per spend threshold of an unlimited task. It never stops or pauses anything.
+    spendNotice: guard(usd => {
+      if (!observer || ![25, 50, 100].includes(usd)) return;
+      const m = cliMessages[language];
+      send([m.live, m.spendNotice.replace('{0}', usd)]);
+    }),
     checkOpen: guard((action = 'plan-check', number = attempt) => {
       if (!state) return;
       const at = Date.now();
@@ -289,6 +299,10 @@ function meterView(limits, run, role, key) {
   const globalCap = limits[key];
   const roleCap = limits.roles?.[role]?.[key];
   if (globalCap === undefined && roleCap === undefined) return { ...unlimited };
+  // An unlimited USD ceiling shows what was spent, never the sentinel cap.
+  if (key === 'costMicros' && globalCap === UNLIMITED_COST_MICROS && roleCap === undefined) {
+    return { ...unlimited, used: count(run?.usage?.costMicros) ? run.usage.costMicros : null };
+  }
   const unknown = { cap: globalCap ?? roleCap, used: null, remaining: null, state: 'unknown' };
   let balance = Infinity;
   let shown = null;
@@ -317,7 +331,9 @@ export function budgetView(limits, run, role) {
   return {
     tokens: meterView(limits, state, role, 'tokens'),
     costMicros: meterView(limits, state, role, 'costMicros'),
-    repairs: { cap: limits.repairs, used, remaining: used === null ? null : Math.max(0, limits.repairs - used) },
+    repairs: limits.repairs === null ? { cap: null, used, remaining: null }
+      : { cap: limits.repairs, used, remaining: used === null ? null : Math.max(0, limits.repairs - used) },
+    ...(limits.verify === null && { verify: { cap: null, used: null, remaining: null } }),
   };
 }
 
@@ -361,7 +377,7 @@ export function codexLines(estimate, language = 'en') {
   return (estimate?.phases ?? []).map(row => [
     'Codex ' + row.phase + ' (' + row.role + ')', row.model + (row.fallback ? ' (' + m.fallback + ')' : ''),
     m.reasoning + ': ' + row.effort, row.reason, m.forecast + ': ' + amount(row.forecastMicros, m),
-    m.calls + ': ' + row.calls + '/' + row.occurrences,
+    m.calls + ': ' + row.calls + (row.occurrences === null ? '' : '/' + row.occurrences),
     m.estimate + ': ' + row.state + (row.estimatedMicros === null ? '' : ' ' + amount(row.estimatedMicros, m)),
   ].join(' | '));
 }
@@ -382,6 +398,8 @@ export function liveView({ live, run = null, call, now, name, taskBudget, codexE
   }
   const parts = ['tokens', 'timeMs', 'repairs', ...(taskBudget.completions ? ['completions'] : []), 'verify'].map(key => {
     const { cap, used, remaining } = taskBudget[key];
+    // A meter without a cap (budget-only repairs) shows only what was used.
+    if (cap === null) return key + ': ' + (used ?? m.na) + ' ' + m.used;
     return key + ': ' + (used ?? m.na) + '/' + cap + ' ' + m.used + ', ' + (remaining ?? m.na) + ' ' + m.left;
   });
   const state = taskBudget.state === 'pending' ? m.pending : taskBudget.state;

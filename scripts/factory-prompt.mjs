@@ -18,6 +18,7 @@ import { recordQuickCall, workflow } from './factory-workflow.mjs';
 import { INSTALLED_PREFIX, factoryStoreIssue, markRunning, readHold, validName } from './factory-status.mjs';
 import { freeName } from './factory-task-name.mjs';
 import { dollars, launchReport, quickEstimate, spending } from './factory-usd.mjs';
+import { usdCeiling } from './factory-ceiling.mjs';
 import { codexProjection, projectionText } from './factory-projection.mjs';
 import { codexArgs, phaseCharge, phaseRow } from './factory-phase-models.mjs';
 
@@ -48,17 +49,31 @@ function untestedBlock(output, t) {
     ? ['', t.untestedTitle + ':', ...items.map((item, index) => (index + 1) + '. ' + item), t.untestedAsk].join('\n') : '';
 }
 
+// Held review findings become two questions each at human review. They never block, and nothing is recorded here.
+function learningBlock(output, t) {
+  const items = output.phase === 'human-pr' && Array.isArray(output.learningQuestions) ? output.learningQuestions : [];
+  return items.length ? ['', t.learningTitle + ':',
+    ...items.map((item, index) => (index + 1) + '. ' + item.topic + ' · ' + item.role + ' · ' + item.path + ' — ' + item.rule),
+    t.learningAsk].join('\n') : '';
+}
+
 function guidance(output, t) {
-  return guide(output, t) + untestedBlock(output, t);
+  return guide(output, t) + untestedBlock(output, t) + learningBlock(output, t);
 }
 
 function guide(output, t) {
+  // A refused ceiling raise or cost estimate changed nothing: its code, then what the task still needs.
+  if (output.refusal) return '(' + output.refusal + ') ' + t.raiseRefused + (output.operator?.operatorAction ? ' ' + output.operator.operatorAction : '');
   if (output.phase.startsWith('synthesis-')) return output.next;
   if (output.analysis?.recovery && ['uncertain', 'planning-blocked'].includes(output.phase)) {
     return output.operator?.operatorAction ?? output.next;
   }
+  // A paused task names its own decision, also when the spend is unknown.
+  if (output.ceilingPause && output.operator?.operatorAction) return output.operator.operatorAction;
   if (output.usd?.spentUsd === null) {
-    return t.unknown + ' ' + t.uncertain;
+    // A finished task still names its review, and a terminal budget stop says why it cannot go on.
+    return t.unknown + ' ' + (output.phase === 'human-pr' ? output.next
+      : output.phase === 'budget' && output.operator?.operatorAction || t.uncertain);
   }
   if (output.phase === 'uncertain') return t.uncertain;
   if (output.phase === 'budget') return t.budget;
@@ -307,7 +322,7 @@ function answer(step, line, t) {
     if (choice === undefined) throw Error(t.badChoice);
     return choice;
   }
-  if (field === 'ceilingUsd') return promptAmount(line, t) / 1e6;
+  if (field === 'ceilingUsd') return usdCeiling(promptAmount(line, t)).ceilingUsd;
   if (field === 'designSource') return action(line, ['project', 'none'], designMessages[step.request.language]) ?? line;
   if (!/^\d+$/.test(line)) throw Error(t.integer);
   return Number(line);
@@ -391,7 +406,7 @@ async function interactive(description, options) {
         const amount = await ask(t.cap);
         if (cancel(amount)) return { cancelled: t.cancelled };
         try {
-          request.answers.ceilingUsd = promptAmount(amount, t) / 1e6;
+          request.answers.ceilingUsd = usdCeiling(promptAmount(amount, t)).ceilingUsd;
           delete request.analysisDecision;
         } catch (error) { console.error(error.message); }
       } else if (line === 'edit') {
@@ -426,6 +441,22 @@ export async function promptCommand(description, opts, options) {
     if (!opts.continue || opts.adaptive) throw Error('Use --review-baseline with --continue NAME');
     options = { ...options, reviewBaseline: opts.reviewBaseline };
   }
+  if (opts.raiseCeiling !== undefined) {
+    if (opts.continue === undefined || opts.adaptive || opts.resumeSynthesis || opts.reviewBaseline || opts.unmeasuredCost !== undefined) {
+      throw Error('Use --raise-ceiling with --continue NAME only');
+    }
+    const t = promptText(storedLanguage(options.cwd, opts.continue) ?? detectLanguage('', options.cwd));
+    options = { ...options, raiseCeiling: promptAmount(opts.raiseCeiling, t) };
+  }
+  if (opts.unmeasuredCost !== undefined) {
+    if (opts.continue === undefined || opts.adaptive || opts.resumeSynthesis || opts.reviewBaseline) {
+      throw Error('Use --unmeasured-cost with --continue NAME only');
+    }
+    // The estimate of one call is an amount in USD; "unlimited" is a ceiling, never a cost.
+    const t = promptText(storedLanguage(options.cwd, opts.continue) ?? detectLanguage('', options.cwd));
+    if (opts.unmeasuredCost === 'unlimited') throw Error(t.amount);
+    options = { ...options, unmeasuredCost: promptAmount(opts.unmeasuredCost, t) };
+  }
   if (opts.adaptive) {
     if (!opts.continue || !opts.json) throw Error('Use --adaptive with --continue NAME --json');
     const extension = JSON.parse(readFileSync(0, 'utf8'));
@@ -453,7 +484,7 @@ export async function promptCommand(description, opts, options) {
       console.log([provider, role, reason, exitCode, deniedTools?.join(',')].filter(value => value != null).join(' · '));
     }
     if (result.usd) console.log(t.spent + ' ' + (result.usd.spentUsd === null ? t.unknown : '$' + result.usd.spentUsd)
-      + ', ' + t.ceiling + ' $' + result.usd.ceilingUsd + '.');
+      + ', ' + t.ceiling + ' ' + (result.usd.ceilingUsd === 'unlimited' ? 'unlimited' : '$' + result.usd.ceilingUsd) + '.');
     if (result.codexProjection) console.log(projectionText(result.codexProjection, language));
     if (result.usd?.codexEstimatedUsd != null) {
       console.log('Codex · ' + t.estimate + ' $' + result.usd.codexEstimatedUsd + '.');
@@ -463,6 +494,6 @@ export async function promptCommand(description, opts, options) {
       printLearning(result, console.log);
     }
   }
-  if (!['question', 'analysis-decision', 'preview', 'over-budget', 'quick', 'review', 'verify', 'human-pr',
+  if (result.refusal || !['question', 'analysis-decision', 'preview', 'over-budget', 'quick', 'review', 'verify', 'human-pr',
     'synthesis-preview', 'synthesis-reconciliation'].includes(result.phase)) process.exitCode = 1;
 }

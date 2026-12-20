@@ -140,7 +140,7 @@ Run the installed CLI from the consumer's Git project root. Install the kit and 
 
 **Start in chat.** Describe a new coding task. With the kit instructions loaded, the assistant asks whether to set it up automatically or one question at a time. Review the proposed roles, executors, tier, estimated cost and limits before approving. Existing projects with custom instructions can refer to [the chat protocol](../templates/.agents/commands/factory-prompt.md) from their own AGENTS.md after updating the kit.
 
-The same [guided setup](factory-prompt-intake.md) works in a terminal. Run `npx agent-orchestrator-kit factory prompt` and enter the task, or pass a quoted description. Use `factory ceiling` to see the user default ($10 per task) and `factory ceiling 15` to change it across projects. Editing a task's ceiling at preview affects only that task. The estimate uses local heuristics. An individual call can overspend and unknown cost stops further calls.
+The same [guided setup](factory-prompt-intake.md) works in a terminal. Run `npx agent-orchestrator-kit factory prompt` and enter the task, or pass a quoted description. Use `factory ceiling` to see the user default ($10 per task), `factory ceiling 15` to change it across projects and `factory ceiling unlimited` to set no ceiling. `factory ceiling unlimited` writes the user-level file `~/.config/agent-orchestrator-kit/factory-ceiling.json`, which kit versions without this change also read and reject with the invalid-amount error, so use it only when every installed kit is this version or newer. Editing a task's ceiling at preview affects only that task, and `unlimited` as the answer for one task does not touch that file. The estimate uses local heuristics. An individual call can overspend. When the balance is exhausted, a cost is unknown or the next round does not fit, a new automatic task pauses before the next paid call: `factory prompt --continue NAME --raise-ceiling USD|unlimited` continues it, and for an unknown cost `--unmeasured-cost USD` records your estimate (see [paused tasks](factory-task-budget.md#raise-the-usd-ceiling-of-a-paused-task)). A final approval is never paused. Earlier tasks and direct runs stop instead.
 
 When Factory detects an active Codex session and CLI, automatic setup prefers Codex. You can select another provider per role. For Codex, the preview shows each phase’s selected model, reasoning effort, selection reason and standard API rates. The choices depend on task complexity and phase. Approval freezes the full schedule including repair allowances. Factory [estimates cost from token usage](factory-provider-routing.md#codex-token-estimates) at the approved rates throughout the task. This estimate counts toward the ceiling and can differ from billed spend.
 
@@ -970,7 +970,7 @@ Factory collects short observations during Standard and Strict work. A repeated 
 
 ### What gets collected
 
-- **Review.** An independent Reviewer can include a line starting with the exact prefix `LEARNING_V1 ` in a `REQUEST CHANGES` summary. The built-in prompt requests this optional format. Each line carries one compact JSON object. Factory ignores prose and invalid lines. A finding only counts after usage and the final checkpoint are saved. A last finding can count when repairs run out. Uncertain replies, a shared Implementer identity and budget overruns are excluded.
+- **Review.** An independent Reviewer can include a line starting with the exact prefix `LEARNING_V1 ` in a `REQUEST CHANGES` summary. The built-in prompt requests this optional format. Each line carries one compact JSON object. Factory ignores prose and invalid lines. A finding only counts after usage and the final checkpoint are saved. A last finding can count when repairs run out. Uncertain replies, a shared Implementer identity and budget overruns are excluded. A counted finding is not recorded yet: the run holds it in its private checkpoint as a candidate (at most five, the first ones win). At `human-pr` the run result and `factory status NAME --json` (`agents.learningQuestions`) ask two questions about each one: add it to this project's learning file, and is it likely to recur in other tasks of this project? Only two yes answers sent to `learning answer` record it in the private cache; any other answer drops it, and an unanswered candidate stays held and is asked again. No prompt carries a candidate.
 - **Tests.** Only a fresh, reserved Factory verification can contribute. Factory requires a stable full failing check, a matching saved run and an unaccepted failure in the current report. It recognizes complete Node TAP 13 output on stdout with a unique top-level test name, a matching failed assertion (`testCodeFailure`, `ERR_ASSERTION`) and a regular project test file with a declaration location. The case key hashes the relative path and exact title. Moving the declaration within the file preserves the key. Examples identify the declaration line. The cache keeps a case hash and report fingerprint without the title, command, stack or log. Partial, ambiguous, nested, skipped, timed-out, signaled, reused, narrowed and stale results are excluded. A plain nonzero exit or a standalone hooks check is insufficient.
 - **User corrections.** In an ongoing or restored chat, the parent summarizes a direct explicit correction for a known Standard or Strict change. It clarifies an unknown change, role or path and skips questions, quotes, pasted text and agent replies. Quick, previews, intake, triage, status, watch, reports, gates and ordinary handoff restore do no collection or notification work.
 
@@ -987,6 +987,16 @@ npx agent-orchestrator-kit learning record-correction report-export --json <<'JS
 {"topic":"cli-output","role":"Implementer","path":"bin/report.js","rule":"Keep warnings on stderr.","example":"The importer rejected an extra line.","reason":"Tools read stdout as JSON.","benefit":"Imports stay readable."}
 JSON
 ```
+
+The answers to the learning questions go to the same place. Send only the answered candidates; a wrong field, an unknown or repeated `ref` or a missing answer refuses the whole input and changes nothing. The command works only for a finished task (`human-pr`) while no call for it is running, and it writes nothing outside the project's `.agents/factory/`.
+
+```bash
+npx agent-orchestrator-kit learning answer report-export --json <<'JSON'
+{"answers":[{"ref":"<ref from learningQuestions>","add":true,"recurs":true}]}
+JSON
+```
+
+It prints `{"change","recorded","dropped","pending"}` and announces no draft: when the recorded pattern now has examples from two changes, the draft is announced at the next outer result or by `learning scan`.
 
 Use JSON serialization for literal stdin. Never interpolate feedback into shell code. The correction accepts one UTF-8 object up to 4096 bytes including at most one final newline. Each review payload has the same byte limit within a 4096-character summary. Supply exactly these seven strings. Use a lowercase slug of up to 64 characters for `topic`, a canonical role (`Reviewer` maps to `Spec Reviewer`), a project-relative path up to 180 characters and four safe single-line texts of 1–240 characters each. Leave out secrets and personal data. Factory derives the channel, full change name (up to 100 characters) and SHA-256 reference. The first example per change and pattern wins across channels.
 
@@ -1106,6 +1116,7 @@ The transfer replaces any local automatic data in that checkout. The evidence di
 
 ```bash
 npx agent-orchestrator-kit learning record-correction <change> [--json]
+npx agent-orchestrator-kit learning answer <change> [--json]
 npx agent-orchestrator-kit learning export --json
 npx agent-orchestrator-kit learning scan [--project <slug> [--evidence-stdin]] [--json]
 npx agent-orchestrator-kit learning list --project <slug> [--json]
@@ -1403,7 +1414,9 @@ The conductor invokes the wrapper in isolation and consumes only its structured 
 ```bash
 npx agent-orchestrator-kit factory prompt [description]
 npx agent-orchestrator-kit factory prompt --continue NAME
-npx agent-orchestrator-kit factory ceiling [USD]
+npx agent-orchestrator-kit factory prompt --continue NAME --raise-ceiling USD|unlimited
+npx agent-orchestrator-kit factory prompt --continue NAME --unmeasured-cost USD
+npx agent-orchestrator-kit factory ceiling [USD|unlimited]
 npx agent-orchestrator-kit factory status NAME --live
 npx agent-orchestrator-kit factory --help
 

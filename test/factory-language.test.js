@@ -45,5 +45,14 @@ test('catalogues share languages, keys and substitutions', async () => {
       return [key, (String(value).match(/\{\w+\}/g) ?? []).sort()];
     }));
     for (const code of languages) assert.deepEqual(signature(catalog[code]), signature(catalog.en), prefix + code);
+    // The recommended ceiling of the preview names its amount in every language.
+    if (!prefix) for (const code of languages) assert.equal(catalog[code].recommended.split('{0}').length, 2, code);
+    // Both learning questions are asked in every language.
+    if (!prefix) for (const code of languages) assert.match(catalog[code].learningAsk, /\(a\).*\(b\)/, code);
+    // The one-pass repair wording exists in every language and never carries the learning marker.
+    if (prefix === 'agent-') for (const code of languages) {
+      for (const key of ['completeReview', 'fixAll']) assert.ok(catalog[code][key] && !catalog[code][key].includes('LEARNING_V1'), code + key);
+      assert.match(catalog[code].completeReview, /3000/, code);
+    }
   }
 });

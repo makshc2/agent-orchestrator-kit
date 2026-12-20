@@ -356,14 +356,16 @@ export function workflow([action, name, ...args], {
     return completion(record);
   }
   if (cycle && state.success) return stale();
-  if (interrupted && state.attempts >= state.budget) {
+  // A budget-only task never exhausts verification by count; the ceiling, the pause and the no-progress stop bound it.
+  const budgetOnly = state.prompt?.automation?.budgetOnly === true;
+  if (interrupted && state.attempts >= state.budget && !budgetOnly) {
     return finish('exhausted', 'Inspect interrupted verification and exhausted budget', true, 'interrupted-exhausted');
   }
   if (interrupted && action !== 'verify') {
     return finish('inspect', 'Inspect interrupted verification before another explicit ' + launch, true, 'interrupted');
   }
   delete state.success;
-  if (state.attempts >= state.budget) return finish('exhausted', 'Review exhausted verification budget', true);
+  if (state.attempts >= state.budget && !budgetOnly) return finish('exhausted', 'Review exhausted verification budget', true);
   if (taskStatus(cwd, name) !== 'pending') {
     return finish('inspect', 'Restore a pending task and verify the active plan', true, 'no-pending-task');
   }

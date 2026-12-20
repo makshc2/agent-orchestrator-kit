@@ -59,6 +59,7 @@
     "scripts/factory-agents.mjs",
     "scripts/factory-cycle.mjs",
     "scripts/factory-retries.mjs",
+    "scripts/factory-ceiling.mjs",
     "scripts/factory-analysis.mjs",
     "scripts/factory-analysis-reply.mjs",
     "scripts/factory-explicit-files.mjs",

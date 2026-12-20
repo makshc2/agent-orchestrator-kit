@@ -1,3 +1,4 @@
+import { messagesForAgent } from '../scripts/factory-agent-messages.mjs';
 import { statusReply } from './fixtures/factory-auth.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -77,6 +78,16 @@ test('prompts isolate task data, scope knowledge and distinguish role duties', t
   for (const asked of [implementation, review]) assert.match(asked, /NOT_TESTED_V1 followed by what was not checked/);
   for (const other of [prompt({ role: 'Architect' }), prompt({ role: 'Reviewer', operation: 'spec-review' }),
     prompt({ role: 'Quick', tier: 'Quick' })]) assert.doesNotMatch(other, /NOT_TESTED_V1/);
+  // A code review lists every finding at once and the Implementer fixes them in one pass; no other prompt says either.
+  const { completeReview, fixAll } = messagesForAgent('en');
+  assert.ok(review.includes(completeReview) && !review.includes(fixAll));
+  assert.ok(implementation.includes(fixAll) && !implementation.includes(completeReview));
+  for (const other of [prompt({ role: 'Architect' }), prompt({ role: 'Reviewer', operation: 'spec-review' }),
+    prompt({ role: 'Quick', tier: 'Quick' })]) assert.ok(!other.includes(completeReview) && !other.includes(fixAll));
+  assert.match(completeReview, /most serious first.*merged.*Hold none back.*3000 characters.*last line how many findings did not fit/);
+  assert.match(fixAll, /one pass.*focused tests of the changed code.*unfixed, with the reason/);
+  const uk = prompt({ language: 'uk' });
+  assert.ok(uk.includes(messagesForAgent('uk').completeReview));
   writeFileSync(registry, 'invalid PRIVATE');
   assert.doesNotMatch(prompt({}), /PRIVATE/);
 });
@@ -89,6 +100,13 @@ test('unsupported or malformed requests are rejected', t => {
     { remaining: { repairs: 2, costMicros: 0.5 } }]) {
     assert.throws(() => buildPrompt({ ...request, ...patch }, cwd), /Invalid/);
   }
+});
+
+test('provider request: a budget-only repair count passes the request validation and buildPrompt embeds it', t => {
+  const { cwd, request } = fixture(t);
+  const prompt = buildPrompt({ ...request, remaining: { repairs: 4503599627370495, tokens: 2000 } }, cwd);
+  assert.equal(JSON.parse(prompt.split('\n').at(-1)).remaining.repairs, 4503599627370495);
+  assert.throws(() => buildPrompt({ ...request, remaining: { repairs: 2 ** 53 } }, cwd), /Invalid adapter data/);
 });
 
 test('only initial Strict Architect synthesis receives three bounded proposals as untrusted data', t => {

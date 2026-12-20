@@ -20,6 +20,7 @@ import { liveView, readLive } from '../scripts/factory-live.mjs';
 import { statusReport } from '../scripts/factory-status.mjs';
 import * as budgets from '../scripts/factory-task-budget.mjs';
 import { workflow } from '../scripts/factory-workflow.mjs';
+import { project as cycleProject, checkpointOf } from './fixtures/factory-cycle-project.js';
 
 const read = path => JSON.parse(readFileSync(path));
 function put(path, data) {
@@ -894,7 +895,7 @@ test('corrections validate the existing role charges before touching the project
   assert.deepEqual(read(f.agents), saved);
 });
 
-test('an exhausted repair budget records only an independent review within every hard allowance', t => {
+test('an exhausted repair budget holds only an independent review within every hard allowance as a candidate', t => {
   const summary = 'LEARNING_V1 ' + JSON.stringify({
     topic: 'charge-review', role: 'Implementer', path: 'src/usage.js', rule: 'Charge completed reviews.',
     example: 'A review was omitted.', reason: 'Each call incurs usage.', benefit: 'The balance remains accurate.',
@@ -925,7 +926,10 @@ test('an exhausted repair budget records only an independent review within every
     assert.deepEqual(read(f.agents), saved);
     assert.equal(f.calls().length, 3);
     assert.equal(saved.taskBudget.calls.length, 3);
-    assert.equal(existsSync(cache) ? read(cache).observations.length : 0, Number(accepted));
+    // The finding waits in the checkpoint for the person's answer; nothing reaches the cache at review time.
+    assert.equal(saved.learningCandidates?.length ?? 0, Number(accepted));
+    if (accepted) assert.equal(saved.learningCandidates[0].topic, 'charge-review');
+    assert.equal(existsSync(cache), false);
     assert.doesNotMatch(JSON.stringify(output), /PRIVATE|LEARNING_V1|charge-review/);
   }
 });
@@ -1232,4 +1236,118 @@ test('projection follows 14 paid calls across skipped reviews, restoration and v
   run.phaseCalls[0].costMicros = null;
   const missing = codexProjection(plan, limits, { history, run, workflow });
   assert.deepEqual([missing.spentMicros, missing.baseMicros, missing.retryMicros, missing.retryRisk], [null, null, null, null]);
+});
+
+// A finished budget-only prompt task (four calls of $0.01 under a $10 ceiling) whose checkpoint a test reprices.
+function budgetOnlyTask(t) {
+  const p = cycleProject(t, 'plain');
+  assert.equal(p.approve().phase, 'human-pr');
+  const agents = checkpointOf(p);
+  assert.deepEqual(agents.automation, { budgetOnly: true, checks: [] });
+  const snapshot = budgets.checkBudget(read(join(p.cwd, '.agents/factory/workflows/demo.json')));
+  // costs holds the micros of each charge (null for an unknown cost); estimates the operator estimates by charge index.
+  function priced(costs, estimates = {}, patch = {}) {
+    const a = structuredClone(agents);
+    a.taskBudget.charges.forEach((charge, i) => {
+      charge.costMicros = costs[i];
+      Object.assign(a.taskBudget.calls[i], { costMicros: costs[i], costSource: costs[i] === null ? null : 'reported' });
+    });
+    const value = i => costs[i] ?? estimates[i] ?? null;
+    const sum = list => list.reduce((total, i) => total === null || value(i) === null ? null : total + value(i), 0);
+    const indexes = costs.map((_, i) => i);
+    a.usage.costMicros = sum(indexes);
+    for (const role of ['Architect', 'Implementer', 'Reviewer']) {
+      a.byRole[role].costMicros = sum(indexes.filter(i => a.taskBudget.charges[i].role === role));
+    }
+    Object.assign(a.taskBudget, patch);
+    return a;
+  }
+  const check = run => budgets.validateCharges(run, snapshot);
+  const save = run => put(join(p.cwd, '.agents/factory/agents/demo.json'), run);
+  return { p, agents, priced, check, save };
+}
+
+test('ceiling raises of a budget-only task replay after the call they follow, ascending and above the usage', t => {
+  const { agents, priced, check } = budgetOnlyTask(t);
+  assert.equal(check(agents).costMicros, 10000000);
+  const cent = 10000;
+  const limits = costMicros => ({ ...agents.taskBudget.effectiveLimits, costMicros });
+  // The Implementer call overran the $10 ceiling, and the raise to $12 replays right after it.
+  const overrun = [cent, cent, 9985000, cent];
+  const raised = priced(overrun, {}, { ceilingRaises: [{ after: 3, costMicros: 12000000 }], effectiveLimits: limits(12000000) });
+  assert.equal(check(raised).costMicros, 12000000);
+  assert.throws(() => check(priced(overrun)), /Invalid taskBudget/, 'an overrun before another call needs a raise');
+  for (const costMicros of [10004000, 10005000]) {
+    assert.throws(() => check(priced(overrun, {}, { ceilingRaises: [{ after: 3, costMicros }], effectiveLimits: limits(costMicros) })),
+      /Invalid taskBudget/, 'a raise not above the usage');
+  }
+  // A raise after the last call, for example one too small that paused again, must still exceed the usage.
+  const late = [cent, cent, cent, 9990000];
+  assert.equal(check(priced(late, {}, { ceilingRaises: [{ after: 4, costMicros: 11000000 }], effectiveLimits: limits(11000000) })).costMicros, 11000000);
+  assert.throws(() => check(priced(late, {}, { ceilingRaises: [{ after: 4, costMicros: 10010000 }], effectiveLimits: limits(10010000) })),
+    /Invalid taskBudget/, 'a last raise not above the usage');
+  // A forecast pause raises after a call that did not overrun.
+  const plain = [cent, cent, cent, cent];
+  assert.equal(check(priced(plain, {}, { ceilingRaises: [{ after: 2, costMicros: 11000000 }], effectiveLimits: limits(11000000) })).costMicros, 11000000);
+  const two = [{ after: 2, costMicros: 11000000 }, { after: 3, costMicros: 12000000 }];
+  assert.equal(check(priced(plain, {}, { ceilingRaises: two, effectiveLimits: limits(12000000) })).costMicros, 12000000);
+  for (const ceilingRaises of [[], [{ after: 2, costMicros: 11000000, by: 'user' }], [{ after: 2 }],
+    [{ after: 2, costMicros: 12000000 }, { after: 3, costMicros: 11000000 }],
+    [{ after: 2, costMicros: 11000000 }, { after: 2, costMicros: 12000000 }], [{ after: 5, costMicros: 12000000 }],
+    [{ after: 0, costMicros: 12000000 }]]) {
+    assert.throws(() => check(priced(plain, {}, { ceilingRaises, effectiveLimits: limits(12000000) })), /Invalid taskBudget/,
+      JSON.stringify(ceilingRaises));
+  }
+  assert.throws(() => check(priced(plain, {}, { ceilingRaises: [{ after: 2, costMicros: 11000000 }] })), /Invalid taskBudget/,
+    'the effective limits must match the replay');
+  assert.throws(() => check(priced(plain, {}, { ceilingRaises: [{ after: 2, costMicros: 11000000 }], effectiveLimits: limits(11000000),
+    tokenRaises: [{ after: 2, tokens: 100 }] })), /Invalid taskBudget/, 'not together with token raises');
+  const numeric = { ...priced(plain, {}, { ceilingRaises: [{ after: 2, costMicros: 11000000 }], effectiveLimits: limits(11000000) }),
+    automation: { maxRepairs: 1, completions: 2, checks: [] } };
+  assert.throws(() => check(numeric), /Invalid taskBudget/, 'only a budget-only task');
+  assert.equal(check({ ...priced(plain), automation: numeric.automation }).costMicros, 10000000);
+});
+
+test('operator estimates replace an unknown cost in the sums and an overrun or unknown last cost is valid in any phase', t => {
+  const { agents, priced, check } = budgetOnlyTask(t);
+  const cent = 10000;
+  const unknown = [cent, cent, null, cent];
+  const estimate = { operatorCosts: [{ index: 2, costMicros: 800000 }] };
+  assert.equal(check(priced(unknown, { 2: 800000 }, estimate)).costMicros, 10000000);
+  assert.throws(() => check(priced(unknown)), /Invalid taskBudget/, 'an unknown cost before another call');
+  assert.throws(() => check(priced([cent, cent, cent, cent], {}, { operatorCosts: [{ index: 1, costMicros: cent }] })),
+    /Invalid taskBudget/, 'an estimate for a known cost');
+  assert.throws(() => check(priced(unknown, {}, estimate)), /Invalid taskBudget/, 'the usage must include the estimate');
+  for (const operatorCosts of [[], [{ index: 1, costMicros: 800000 }], [{ index: 2, costMicros: 800000, note: 'x' }],
+    [{ index: 2, costMicros: -1 }], [{ index: 4, costMicros: 1 }]]) {
+    assert.throws(() => check(priced(unknown, { 2: 800000 }, { operatorCosts })), /Invalid taskBudget/, JSON.stringify(operatorCosts));
+  }
+  assert.throws(() => check({ ...priced(unknown, { 2: 800000 }, estimate), automation: { maxRepairs: 1, completions: 2, checks: [] } }),
+    /Invalid taskBudget/, 'only a budget-only task');
+  // After a final approval the last call may have overrun or have no cost: verification follows, and so may a pause.
+  const numeric = { maxRepairs: 1, completions: 2, checks: [] };
+  for (const last of [9990000, null]) {
+    const run = priced([cent, cent, cent, last]);
+    assert.equal(run.phase, 'verify');
+    assert.equal(check(run).costMicros, 10000000);
+    assert.equal(check({ ...run, phase: 'budget' }).costMicros, 10000000);
+    assert.throws(() => check({ ...run, automation: numeric }), /Invalid taskBudget/, 'a numeric policy keeps its stop');
+    assert.equal(check({ ...run, automation: numeric, phase: 'budget' }).costMicros, 10000000);
+  }
+  assert.throws(() => check(priced([cent, 9990000, cent, cent])), /Invalid taskBudget/, 'not before another call');
+  assert.equal(agents.taskBudget.ceilingRaises, undefined);
+});
+
+test('a budget-only task with a ceiling raise or an operator estimate is not budget history', t => {
+  const { agents, priced, save, p } = budgetOnlyTask(t);
+  const before = budgets.budgetCheck(p.cwd, 'demo').status;
+  assert.notEqual(before, 'ineligible');
+  const cent = 10000;
+  const limits = { ...agents.taskBudget.effectiveLimits, costMicros: 11000000 };
+  save(priced([cent, cent, cent, cent], {}, { ceilingRaises: [{ after: 2, costMicros: 11000000 }], effectiveLimits: limits }));
+  assert.equal(budgets.budgetCheck(p.cwd, 'demo').status, 'ineligible');
+  save(priced([cent, cent, null, cent], { 2: cent }, { operatorCosts: [{ index: 2, costMicros: cent }] }));
+  assert.equal(budgets.budgetCheck(p.cwd, 'demo').status, 'ineligible');
+  save(agents);
+  assert.equal(budgets.budgetCheck(p.cwd, 'demo').status, before);
 });

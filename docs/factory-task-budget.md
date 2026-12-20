@@ -64,11 +64,11 @@ In advisory mode, exceeding the calculated target appears in `taskBudget.exceede
 
 During a proven call, `pending` identifies the balance before that call. Time covers role calls rounded up to milliseconds, including retries. Pauses, local plan checks and verification do not consume role time. The live view shows input, output and cached input tokens when reported. Cached Codex input is part of input and is counted once. These are call totals.
 
-**One call can exceed the remaining budget.** Factory checks between calls. Factory can [price a built-in Codex call from its token counts](factory-provider-routing.md#codex-token-estimates) when a USD cap is set. Other missing usage or cost stays `null`. An unknown capped amount, overspend or insufficient allowance stops further launches. Exact consumption can finish the current role. At `budget`, inspect status, completed work and provider records before deciding whether to continue manually. At `uncertain`, reconcile the reserved call first. Never delete the checkpoint to retry. Neither repeating run nor resuming replenishes the allocation. Exhausted verification attempts require a new change and intake.
+**One call can exceed the remaining budget.** Factory checks between calls. Factory can [price a built-in Codex call from its token counts](factory-provider-routing.md#codex-token-estimates) when a USD cap is set. Other missing usage or cost stays `null`. An unknown capped amount, overspend or insufficient allowance stops further launches. Exact consumption can finish the current role. At `budget`, inspect status, completed work and provider records before deciding whether to continue manually. At `uncertain`, reconcile the reserved call first. Never delete the checkpoint to retry. Neither repeating run nor resuming replenishes the allocation. Exhausted verification attempts require a new change and intake. For a new automatic prompt task the verify answer is a forecast: its failed full verifications are repaired until approval, a pause or a stalled stop, and three identical failed verifications in a row stop it as `stalled`.
 
 ## Codex projections
 
-Check `preview.codexProjection` before approval and `codexProjection` on the final prompt result. Amounts are estimated USD millionths. In mixed routes they cover only Codex. This synthetic example shows a $5 ceiling, ten possible code repairs and two completion attempts.
+Check `preview.codexProjection` before approval and `codexProjection` on the final prompt result. Amounts are estimated USD millionths. In mixed routes they cover only Codex. This synthetic example shows a $5 ceiling and prices the forecast repair rounds: a new automatic task has no repair count, so `retryMicros` covers the forecast rounds, not a maximum.
 
 ```json
 {"spentMicros":0,"baseMicros":800000,"retryMicros":6000000,"baseRisk":false,"retryRisk":true}
@@ -89,6 +89,22 @@ npx agent-orchestrator-kit factory run NAME --providers providers.json --limits 
 The total must fit the ticket's original global token ceiling. Version 1 snapshots also enforce the original `--limits` token cap. The total must cover recorded usage and leave enough allowance for any next role, including its applicable reserve. Unknown usage and other hard limits can still prevent recovery.
 
 The increase checks the existing plan and records the new total without starting an agent. It preserves intake, usage, attempt counts and the next phase. For a plan awaiting approval, run independent `/opsx:review NAME` before repeating `factory run` without the flag. For an accepted implementation, the next run starts Reviewer. For an accepted final review, proceed to `factory verify`. An uncertain call still requires manual reconciliation.
+
+## Raise the USD ceiling of a paused task
+
+A new automatic prompt task does not end at its USD ceiling. Before the next paid call it pauses when the balance is exhausted, when the cost of a call is unknown or when the next round does not fit the balance. A final approval is never paused: it is already paid and verification calls no model. Nothing runs during a pause. The run result and `factory status NAME --json` (`agents.ceilingPause`) show the reason (`ceiling`, `forecast` or `unknown-cost`), the spend, the ceiling, the balance, the price of one round, the rough need for two rounds, the suggested ceiling and the recommended raise.
+
+```sh
+npx agent-orchestrator-kit factory prompt --continue NAME --json --raise-ceiling 17
+npx agent-orchestrator-kit factory prompt --continue NAME --json --raise-ceiling unlimited
+npx agent-orchestrator-kit factory prompt --continue NAME --json --unmeasured-cost 0.80
+```
+
+A raise sets a new ceiling for this task above the current ceiling and the spend, and continues the same step in the same command. The confirmed limits and the binding stay as they were. With `unlimited` the task has no ceiling and Factory announces once each when the spend reaches $25, $50 and $100. For `unknown-cost`, `--unmeasured-cost` records the operator's estimate of that call. The total then includes the estimate and status marks it with `includesOperatorEstimate`. The call record keeps its unknown cost. A refusal returns a `refusal` code and changes nothing.
+
+`npx agent-orchestrator-kit factory ceiling unlimited` writes the user-level file `~/.config/agent-orchestrator-kit/factory-ceiling.json` (or the same path under `$XDG_CONFIG_HOME`). Kit versions without this change also read that file and reject `unlimited` with the invalid-amount error, so use it only when every installed kit is this version or newer. `unlimited` as the answer for one task does not touch that file.
+
+A raise lifts none of the stops that stay: a no-progress stop (`stalled`, which includes three identical failed full verifications), the ceiling stop inside the Strict analysis stage, login, hold, binding and uncertain-call stops, and an unknown cost under a Codex phase schedule. Direct runs and tasks from earlier releases keep their numeric limits and still end as `exhausted` at their verify attempts.
 
 ## Which history counts
 

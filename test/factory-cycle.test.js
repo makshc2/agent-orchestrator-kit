@@ -5,10 +5,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { project, failureRows } from './fixtures/factory-cycle-project.js';
-import { captureBaseline, reviewBoundary, projectChecks, reviewFailures, PLANNING_REPAIRS } from '../scripts/factory-retries.mjs';
+import { project, failureRows, checkpointOf } from './fixtures/factory-cycle-project.js';
+import { captureBaseline, reviewBoundary, projectChecks, reviewFailures } from '../scripts/factory-retries.mjs';
 import { readPlan } from '../scripts/factory.mjs';
-import { APPROVAL_BASIS, bindDiagnostic, codeSnapshot, currentApproval, currentDiagnostic, handoffContext } from '../scripts/factory-cycle.mjs';
+import { APPROVAL_BASIS, bindDiagnostic, codeSnapshot, currentApproval, currentDiagnostic, handoffContext, wholeLines } from '../scripts/factory-cycle.mjs';
 import { callOrder } from '../scripts/factory-phase-models.mjs';
 
 // Planning and approval. The fake provider, the project and the other cycle scenarios live in
@@ -40,6 +40,39 @@ test('consecutive incomplete rounds preserve review numbers and focus on the rem
     { role: 'Implementer', attempt: 3, round: 3 },
     { role: 'Reviewer', attempt: 1, round: 3 },
   ]);
+});
+
+test('the Implementer gets whole review lines without learning candidates, and a cut counts what it left out', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'factory-handoff-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'tasks.md'), ['- [x] 1.1 Done', '  Files: src/a.js', '- [ ] 2.1 [factory-verify] Verify', '  Files: package.json'].join('\n'));
+  const lesson = 'LEARNING_V1 {"topic":"parser-tests","role":"Implementer","path":"src/a.js","rule":"r","example":"e","reason":"r","benefit":"b"}';
+  const review = ['Fix the parser.', lesson, 'Add a test for empty input.'].join('\n');
+  const run = { specRounds: [1], repairs: 1, automation: { checks: [] },
+    byRole: { Architect: { attempts: 1 }, Implementer: { attempts: 1 }, Reviewer: { attempts: 2 } },
+    reviewHistory: [{ kind: 'review', verdict: 'REQUEST CHANGES', summary: review }] };
+  const work = handoffContext(dir, run, 'Implementer', review, false);
+  assert.match(work, /Fix the parser\.\nAdd a test for empty input\./);
+  assert.doesNotMatch(work, /LEARNING_V1/);
+  // The Reviewer's own handoff keeps the text it was given.
+  assert.ok(handoffContext(dir, run, 'Reviewer', review, false).includes(review));
+  // Findings longer than the limit: whole lines in order, then one line that counts the rest.
+  const findings = Array.from({ length: 60 }, (_, i) => 'Finding ' + String(i + 1).padStart(2, '0') + ' ' + 'x'.repeat(88));
+  const long = { ...run, reviewHistory: [{ kind: 'review', verdict: 'REQUEST CHANGES', summary: findings.slice(0, 30).join('\n') }] };
+  const cut = handoffContext(dir, long, 'Implementer', findings.slice(30).join('\n'), false);
+  const lines = cut.split('\n');
+  assert.ok(cut.length <= 4096, String(cut.length));
+  assert.deepEqual(lines.slice(0, -1), findings.slice(0, lines.length - 1));
+  assert.equal(lines.at(-1), '[truncated] ' + (61 - lines.length) + ' more lines omitted');
+  assert.equal(wholeLines(findings.join('\n'), 4096), cut);
+  assert.equal(wholeLines('short', 4096), 'short');
+  const abc = ['a'.repeat(30), 'b'.repeat(30), 'c'.repeat(30)].join('\n');
+  assert.equal(wholeLines(abc, 70), 'a'.repeat(30) + '\n[truncated] 2 more lines omitted');
+  for (const limit of [5, 30, 45, 91]) assert.ok(wholeLines(abc, limit).length <= limit, String(limit));
+  // A single line longer than the limit is the only line that is cut.
+  assert.equal(wholeLines('y'.repeat(5000), 4096), 'y'.repeat(4096));
+  const first = wholeLines('z'.repeat(5000) + '\nrest', 4096);
+  assert.ok(first.length <= 4096 && first.endsWith('\n[truncated] 1 more line omitted') && first.startsWith('zzz'));
 });
 
 test('a code review whose reply could not be used keeps its place in the call order and is no review round', () => {
@@ -157,13 +190,16 @@ test('what the agents could not check is shown with the finished task, once, and
   assert.doesNotMatch(clean.message, /Not verified by the agent/);
 });
 
-test('a plan that fails its check after the last repair can be fixed by hand and continues without planning again', t => {
+test('a plan repair that leaves the plan unchanged stops as stalled, can be fixed by hand and continues without planning again', t => {
   const p = project(t, 'plan-fix');
-  const plans = Array(1 + PLANNING_REPAIRS).fill('plan');
+  const plans = ['plan', 'plan'];
   const stopped = p.approve(1);
   assert.equal(stopped.phase, 'planning-blocked');
   assert.deepEqual(p.calls(), plans);
-  assert.match(stopped.operator.operatorAction, /gate-check --review demo lists the errors.*prompt --continue demo checks the plan again for free/);
+  assert.equal(checkpointOf(p).stopReason, 'stalled');
+  assert.equal(checkpointOf(p).previous, 'Planning check failed');
+  assert.match(stopped.operator.operatorAction,
+    /Architect left the plan unchanged.*gate-check --review demo shows the local plan check.*prompt --continue demo checks the plan again for free/);
   assert.doesNotMatch(stopped.operator.operatorAction, /new task|Terminal/);
   // The same check that the operator is pointed to names the missing sections.
   const gate = spawnSync(process.execPath, [join(root, 'bin/agent-orchestrator.js'), 'gate-check', '--review', 'demo'], { cwd: p.cwd, encoding: 'utf8' });
@@ -177,11 +213,12 @@ test('a plan that fails its check after the last repair can be fixed by hand and
   const result = p.resume();
   assert.equal(result.phase, 'human-pr', JSON.stringify(result));
   assert.deepEqual(p.calls(), [...plans, 'spec-review', 'implement', 'Reviewer', 'verify']);
-  assert.equal(result.byRole.Architect.attempts, 1 + PLANNING_REPAIRS);
+  assert.equal(result.byRole.Architect.attempts, 2);
+  assert.equal(checkpointOf(p).stopReason, undefined);
   assert.match(p.read('review.md'), /APPROVE/);
 });
 
-test('after each review that asks for changes the architect revises the plan, up to six times, and the run goes on', t => {
+test('after each review that asks for changes the architect revises the plan and the run goes on', t => {
   const p = project(t, 'review-thrice');
   const result = p.approve();
   assert.equal(result.phase, 'human-pr', JSON.stringify(result));

@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { isUnlimited } from './factory-ceiling.mjs';
 import { cleanDecisions } from './factory-design.mjs';
 import { logFailure } from './factory-failure-log.mjs';
 import { codexArgs, phaseCharge, phaseRow } from './factory-phase-models.mjs';
@@ -81,7 +82,8 @@ export function runDesignAgent(plan, { cwd, timeout, name }) {
 // What the person's ceiling becomes after the call. It never goes below half: a call that overspent its allowance must
 // not leave a run without the money to start, and the printed record still shows what the call really cost.
 export function ceilingAfter(limits, spent) {
-  if (!spent) return { limits, takenMicros: 0 };
+  // Nothing is taken from an unlimited ceiling: it stays unlimited.
+  if (!spent || isUnlimited(limits)) return { limits, takenMicros: 0 };
   const takenMicros = Math.min(spent, limits.costMicros - Math.ceil(limits.costMicros / 2));
   const costMicros = limits.costMicros - takenMicros;
   return { limits: { ...limits, costMicros, initialCostMicros: Math.min(limits.initialCostMicros ?? costMicros, costMicros) }, takenMicros };

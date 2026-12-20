@@ -1,3 +1,4 @@
+import { makeObservation } from '../bin/learning-store.js';
 import { createHash } from 'node:crypto';
 import { loadProviders } from '../scripts/factory-providers.mjs';
 import { verification, actions } from './fixtures/factory-cycle.js';
@@ -86,7 +87,9 @@ function project(t) {
     actions,
     "const session = req.kind === 'analysis' ? 'analysis-' + req.slot : spec ? 'SpecReviewer' : req.role;",
     "fs.appendFileSync('calls', JSON.stringify([session, req.remaining.costMicros])+'\\n');",
-    "const price = req.kind === 'analysis' ? 0.02 : JSON.parse(fs.readFileSync('prices'))[req.role];",
+    "const prices = JSON.parse(fs.readFileSync('prices'));",
+    "const price = req.kind === 'analysis' ? ('analysis' in prices ? prices.analysis : 0.02)",
+    "  : spec && 'SpecReviewer' in prices ? prices.SpecReviewer : prices[req.role];",
     "const own = req.slot && fs.existsSync('analysis-text') && fs.readFileSync('analysis-text', 'utf8');",
     "if (req.slot === 1 && fs.existsSync('pause-analysis')) { fs.mkdirSync('.agents/factory/holds', {recursive:true});",
     "  fs.writeFileSync('.agents/factory/holds/demo.json', '{\"kind\":\"pause\",\"at\":1}'); }",
@@ -536,6 +539,30 @@ test('interactive 3+1 needs two explicit approvals and stops after synthesis wit
   assert.deepEqual(calls.slice(3), ['Architect']);
 });
 
+test('factory ceiling unlimited is stored, printed and read back, a preview shows no ceiling and a number restores one', t => {
+  const p = project(t);
+  const file = join(p.cwd, 'config/agent-orchestrator-kit/factory-ceiling.json');
+  assert.equal(p.run(['ceiling', 'unlimited']), 'unlimited');
+  assert.deepEqual(read(file), { ceilingUsd: 'unlimited' });
+  assert.equal(p.run(['ceiling']), 'unlimited');
+  const json = value => JSON.parse(p.run(['prompt', '--json'], JSON.stringify(value)));
+  const plan = json(request('Add retries to the export module'));
+  assert.equal(plan.phase, 'preview');
+  assert.equal(plan.preview.ceilingUsd, 'unlimited');
+  assert.equal(plan.preview.overUsd, 0);
+  assert.match(plan.message, /No ceiling applies: the task runs until it is done or stops for another reason\. Factory reports when the spend reaches \$25, \$50 and \$100\./);
+  assert.doesNotMatch(plan.message, /Ceiling \$|unlimited\./);
+  assert.doesNotMatch(JSON.stringify(plan), /4503599627/);
+  // The answer for one task does not touch the user default.
+  p.run(['ceiling', '15']);
+  const once = json(request('Add retries to the export module', { ceilingUsd: 'unlimited' }));
+  assert.equal(once.preview.ceilingUsd, 'unlimited');
+  assert.deepEqual(read(file), { ceilingUsd: 15 });
+  assert.equal(p.run(['ceiling']), '$15.00');
+  assert.equal(json(request('Add retries to the export module')).preview.ceilingUsd, 15);
+  assert.match(p.run(['ceiling', '--help']), /unlimited/);
+});
+
 test('CLI saves one user default and isolates a single Quick override, never replays confirmation', t => {
   const p = project(t);
   assert.equal(p.run(['ceiling']), '$10.00');
@@ -580,16 +607,137 @@ test('confirmation dispatches, pauses for review, grows the allocation and sums 
   assert.equal(p.log().length, 4);
 });
 
-test('unknown cost and overspend stop before another role, with no replay', t => {
+test('unknown cost and overspend pause a budget-only task before another role, with no replay', t => {
   const p = project(t);
-  for (const [name, price] of [['unknown', null], ['over', 14], ['exact', 10]]) {
+  for (const [name, price, reason] of [['unknown', null, 'unknown-cost'], ['over', 14, 'ceiling'], ['exact', 10, 'ceiling']]) {
     writeFileSync(p.prices, JSON.stringify({ Architect: price }));
-    const result = p.step(approve(p.step(request('Додай пошук', {}, name))));
+    // The Architect reply is used like any other: its plan is checked (and held here), and the next paid call pauses.
+    assert.equal(p.step(approve(p.step(request('Додай пошук', {}, name)))).phase, 'held');
+    clearHold(p.cwd, name);
+    const result = continuePrompt(name, p.options);
     assert.equal(result.phase, 'budget', JSON.stringify(result));
     assert.equal(result.usd.spentUsd, price);
+    assert.equal(result.ceilingPause.reason, reason);
     assert.equal(continuePrompt(name, p.options).phase, 'budget');
   }
   assert.equal(p.log().length, 3);
+});
+
+test('an unknown cost under a Codex phase schedule stays a terminal stop that says why, also for a final approval', t => {
+  const p = project(t);
+  installCodex(p, { input_tokens: 400, cached_input_tokens: 200, output_tokens: 50 });
+  assert.equal(p.step(approve(p.step(request('Додай пошук', { Implementer: 'codex' })))).phase, 'held');
+  clearHold(p.cwd, 'demo');
+  // The final code review approves but reports no cost: a phase schedule cannot take an estimate, so the stop stays.
+  writeFileSync(p.prices, JSON.stringify({ Architect: 0.84, SpecReviewer: 0.21, Implementer: 0.42, Reviewer: null }));
+  const stop = continuePrompt('demo', p.options);
+  assert.equal(stop.phase, 'budget', JSON.stringify(stop));
+  assert.equal(stop.ceilingPause, undefined);
+  assert.equal(stop.usd.spentUsd, null);
+  assert.match(stop.next, /^Unknown cost under a Codex phase schedule/);
+  assert.match(stop.message, /^Вартість виклику невідома\. Вартість останнього виклику невідома, а розклад фаз Codex не приймає оцінки/);
+  assert.deepEqual(p.log().map(row => row[0]), ['Architect', 'SpecReviewer', 'Implementer', 'Reviewer']);
+  const file = join(p.store, 'agents/demo.json');
+  const saved = readFileSync(file, 'utf8');
+  for (const options of [{ unmeasuredCost: 800000 }, { raiseCeiling: 20000000 }]) {
+    const refused = continuePrompt('demo', { ...p.options, ...options });
+    assert.equal(refused.refusal, options.unmeasuredCost ? 'UNSUPPORTED' : 'NOT_PAUSED');
+    assert.equal(readFileSync(file, 'utf8'), saved);
+  }
+  assert.match(continuePrompt('demo', { ...p.options, unmeasuredCost: 800000 }).message,
+    /^\(UNSUPPORTED\) Нічого не змінено\. Вартість останнього виклику невідома, а розклад фаз Codex не приймає оцінки/);
+  assert.equal(p.log().length, 4);
+});
+
+test('an unknown cost in the Strict analysis stage stays a terminal stop that says why, also without a phase schedule', t => {
+  const strict = project(t);
+  writeFileSync(strict.prices, JSON.stringify({ analysis: null, Architect: 0.84, Implementer: 0.42, Reviewer: 0.21 }));
+  const analysis = strict.step(approve(strict.step(decide(strict.step(request('Migration')), 'yes'))));
+  assert.equal(analysis.phase, 'budget', JSON.stringify(analysis));
+  assert.match(analysis.next, /^Unknown cost in the Strict analysis stage/);
+  const state = readFileSync(join(strict.store, 'agents/demo.json'), 'utf8');
+  assert.equal(JSON.parse(state).phasePlan, undefined);
+  const refused = continuePrompt('demo', { ...strict.options, unmeasuredCost: 800000 });
+  assert.equal(refused.refusal, 'UNSUPPORTED');
+  assert.match(refused.message, /^\(UNSUPPORTED\) Nothing was changed\. The cost of an analysis is unknown and the Strict analysis stage cannot take an estimate\. Inspect the analysis/);
+  assert.equal(readFileSync(join(strict.store, 'agents/demo.json'), 'utf8'), state);
+  assert.deepEqual(strict.log().map(row => row[0]).sort(), ['analysis-1', 'analysis-2', 'analysis-3']);
+});
+
+test('the preview recommends a whole-dollar ceiling from the forecast with two more repair rounds, never as a limit', t => {
+  const p = project(t);
+  const description = 'Add retries to the export module';
+  const plan = p.step(request(description));
+  const { recommendedCeilingUsd, forecast: estimate } = plan.preview;
+  assert.ok(Number.isInteger(recommendedCeilingUsd) && recommendedCeilingUsd >= estimate.usd, String(recommendedCeilingUsd));
+  // The same number as the forecast of a preview that expects two more repair rounds, rounded up to a dollar.
+  assert.equal(recommendedCeilingUsd, Math.ceil(p.step(request(description, { repairs: 3 })).preview.forecast.usd));
+  assert.equal(p.step(request(description, { repairs: 9 })).preview.recommendedCeilingUsd,
+    Math.ceil(p.step(request(description, { repairs: 10 })).preview.forecast.usd));
+  assert.match(plan.message, new RegExp('\\nRecommended ceiling: \\$' + recommendedCeilingUsd
+    + ' \\(forecast with two more repair rounds\\); it is not a limit\\.\\n'));
+  assert.match(p.step(request('Додай пошук')).message, /\nРекомендована стеля: \$\d+ \(прогноз із двома додатковими раундами виправлень\); це не ліміт\.\n/);
+  // A confirmed ceiling below the recommendation starts the task as it is.
+  const ceilingUsd = Math.ceil(estimate.usd * 100) / 100;
+  assert.ok(ceilingUsd < recommendedCeilingUsd);
+  const low = p.step(request(description, { ceilingUsd }));
+  assert.equal(low.phase, 'preview');
+  assert.equal(low.preview.recommendedCeilingUsd, recommendedCeilingUsd);
+  const started = p.step(approve(low));
+  assert.ok(!['preview', 'over-budget'].includes(started.phase), started.phase);
+  assert.equal(started.usd.ceilingUsd, ceilingUsd);
+  assert.equal(read(join(p.store, 'workflows/demo.json')).prompt.limits.costMicros, Math.round(ceilingUsd * 1e6));
+  // No forecast, no recommendation.
+  const unclear = p.step(request('Виправ це', {}, 'other'));
+  assert.equal(unclear.preview.recommendedCeilingUsd, null);
+  assert.doesNotMatch(unclear.message, /Рекомендована стеля/);
+});
+
+test('Codex executors take the recommended ceiling from the Codex forecast', t => {
+  const p = project(t);
+  installCodex(p, { input_tokens: 100, cached_input_tokens: 60, output_tokens: 10 });
+  const codexOnly = { Architect: 'codex', Implementer: 'codex', Reviewer: 'codex' };
+  const plan = p.step(request('Додай пошук', codexOnly));
+  assert.equal(plan.preview.forecast.basis, 'model-rates');
+  assert.equal(plan.preview.recommendedCeilingUsd, Math.ceil(p.step(request('Додай пошук', { ...codexOnly, repairs: 3 })).preview.forecast.usd));
+  assert.ok(plan.preview.recommendedCeilingUsd >= plan.preview.forecast.usd);
+});
+
+test('a finished task asks two learning questions per held review finding, in the task language, until answered', t => {
+  const p = project(t);
+  const candidate = (name, topic, rule) => makeObservation(name, 'review', { topic, role: 'Implementer', path: 'src/search.js',
+    rule, example: 'The search ignored an empty query.', reason: 'Queries come from users.', benefit: 'Fewer empty results.' });
+  for (const [name, description] of [['demo', 'Додай пошук'], ['other', 'Add retries to the export module']]) {
+    const held = p.step(approve(p.step(request(description, {}, name))));
+    assert.equal(held.phase, 'held');
+    const file = join(p.store, 'agents', name + '.json');
+    const state = read(file);
+    state.learningCandidates = [candidate(name, 'empty-query', 'Check an empty query.'), candidate(name, 'query-trim', 'Trim the query.')];
+    writeFileSync(file, JSON.stringify(state));
+    // Before human review the candidates stay silent, in the result and in the status.
+    assert.equal(held.learningQuestions, undefined);
+    assert.equal(statusReport(p.cwd, name).agents.learningQuestions, undefined);
+    clearHold(p.cwd, name);
+    const done = continuePrompt(name, p.options);
+    assert.equal(done.phase, 'human-pr', JSON.stringify(done));
+    assert.deepEqual(done.learningQuestions.map(item => [item.topic, item.rule]), [['empty-query', 'Check an empty query.'], ['query-trim', 'Trim the query.']]);
+    assert.deepEqual(statusReport(p.cwd, name).agents.learningQuestions, done.learningQuestions);
+    assert.match(done.message, name === 'demo'
+      ? /\nКандидати в уроки з рев’ю цієї задачі:\n1\. empty-query · Implementer · src\/search\.js — Check an empty query\.\n2\. query-trim · Implementer · src\/search\.js — Trim the query\.\nДля кожного дайте дві відповіді: \(a\) чи додати його до файла уроків цього проєкту і \(b\) чи він, імовірно, повториться в інших задачах цього проєкту\. Без обох відповідей нічого не записується, а питання ніколи не блокують задачу\.$/
+      : /\nLearning candidates from this task’s reviews:\n1\. empty-query · Implementer · src\/search\.js — Check an empty query\.\n2\. query-trim .*\nFor each one, answer two questions: \(a\) should it be added to this project’s learning file and \(b\) is it likely to recur in other tasks of this project\? Nothing is recorded without both answers, and the questions never block the task\.$/);
+    assert.doesNotMatch(JSON.stringify(done), /Queries come from users|Fewer empty results/);
+    // Unanswered, the questions come back with a later status and a later continue.
+    assert.deepEqual(statusReport(p.cwd, name).agents.learningQuestions, done.learningQuestions);
+    assert.deepEqual(continuePrompt(name, p.options).learningQuestions, done.learningQuestions);
+  }
+  // A finished task without candidates shows no block.
+  const plain = p.step(approve(p.step(request('Add a retry counter to the export module', {}, 'third'))));
+  clearHold(p.cwd, 'third');
+  const done = plain.phase === 'held' ? continuePrompt('third', p.options) : plain;
+  assert.equal(done.phase, 'human-pr');
+  assert.equal(done.learningQuestions, undefined);
+  assert.doesNotMatch(done.message, /Learning candidates/);
+  assert.equal(statusReport(p.cwd, 'third').agents.learningQuestions, undefined);
 });
 
 function catalog(p, ...slugs) {
@@ -734,20 +882,23 @@ test('a Quick model conflict keeps the approved model visible with unknown cost 
   assert.equal(p.log().length, 1);
 });
 
-test('mixed billing keeps estimates separate and blocks the next role at the exact USD cap', t => {
+test('mixed billing keeps estimates separate and pauses before a first implementation the balance cannot cover', t => {
   const p = project(t);
   installCodex(p, { input_tokens: 10000, cached_input_tokens: 0, output_tokens: 30000 });
   const plan = p.step(request('Додай пошук', { Implementer: 'codex', ceilingUsd: 1.21 }));
   assert.deepEqual(plan.preview.forecast.codexTokens, { input: 58437, output: 10313 });
   assert.equal(p.step(approve(plan)).phase, 'held');
   clearHold(p.cwd, 'demo');
+  // The first implementation is priced as the Codex fix forecast plus the last review: more than the $0.16 left.
   const stop = continuePrompt('demo', p.options);
   assert.equal(stop.phase, 'budget');
-  assert.equal(stop.usd.spentUsd, 1.21);
-  assert.equal(stop.usd.codexEstimatedUsd, 0.16);
-  assert.equal(stop.usd.remainingUsd, 0);
+  assert.equal(stop.ceilingPause.reason, 'forecast');
+  assert.ok(stop.ceilingPause.roundUsd > stop.usd.remainingUsd);
+  assert.equal(stop.usd.spentUsd, 1.05);
+  assert.equal(stop.usd.codexEstimatedUsd, 0);
+  assert.equal(stop.usd.remainingUsd, 0.16);
   assert.deepEqual(statusReport(p.cwd, 'demo').taskBudget.usd, stop.usd);
-  assert.deepEqual(p.log().map(row => row[0]), ['Architect', 'SpecReviewer', 'Implementer']);
+  assert.deepEqual(p.log().map(row => row[0]), ['Architect', 'SpecReviewer']);
 });
 
 test('scope comes from tracked paths and the description, missing providers never trigger a launch', t => {
@@ -877,6 +1028,49 @@ test('Quick prompt skips malformed learning inputs and chat instructions keep co
   assert.match(corrections, /after chat restore/);
   assert.match(corrections, /outer run, verify, resume, confirmed launch, continuation or correction/);
   assert.doesNotMatch(corrections, /factory prompt --|learning decide/);
+});
+
+test('chat instructions present repairs and verify as forecasts and name the stops that stay', () => {
+  const text = readFileSync(new URL('../templates/.agents/commands/factory-prompt.md', import.meta.url), 'utf8');
+  const intake = text.split('## Ongoing corrections\n')[0];
+  assert.match(intake, /The repairs and verify values are forecasts: they size the estimate and limit nothing\./);
+  assert.match(intake, /Code repairs, completion passes, plan repairs and full-verification attempts continue while the ceiling holds and each round makes progress\./);
+  assert.match(intake, /Show each of these numbers as a forecast, never as a limit\./);
+  assert.match(intake, /When a task stopped as `stalled`, show its reason: the user may fix the plan or the code by hand, and `npx agent-orchestrator-kit factory prompt --continue NAME --json` reviews the new revision, while an unchanged revision stops again without a paid call\./);
+  assert.match(intake, /Whatever the ceiling, a task still stops on no progress \(`stalled`, which includes three identical failed full verifications\), on the ceiling inside the Strict analysis stage, on login, hold, binding and uncertain-call stops, and on an unknown cost under a Codex phase schedule\./);
+  for (const gone of ['Explicit repair limits stay fixed', 'up to six times', 'exhausted verify attempts', 'bounded repairs']) {
+    assert.equal(text.includes(gone), false, gone);
+  }
+});
+
+test('chat instructions handle a budget pause: report, ask, then raise or estimate, and name the stops a raise never lifts', () => {
+  const text = readFileSync(new URL('../templates/.agents/commands/factory-prompt.md', import.meta.url), 'utf8');
+  const start = text.indexOf('\n## Budget pause\n');
+  assert.ok(start > text.indexOf('\n## Synthesis recovery\n') && start < text.indexOf('\n## Ongoing corrections\n'));
+  const section = text.slice(start, text.indexOf('\n## Learning questions\n'));
+  assert.match(section, /`ceilingPause`.*`agents\.ceilingPause`/s);
+  assert.match(section, /`spentUsd`, `ceilingUsd`, `remainingUsd`, `roundUsd`, `needUsd`, `suggestedUsd`, `raiseUsd`/);
+  assert.match(section, /only after the answer run `npx agent-orchestrator-kit factory prompt --continue NAME --json --progress --raise-ceiling USD`/);
+  assert.match(section, /`unknown-cost`.*approximate USD cost of the last call.*`--unmeasured-cost USD`/s);
+  assert.match(section, /Never raise the ceiling or estimate a cost on your own\./);
+  assert.match(section, /show its code as returned/);
+  assert.match(section, /Relay a spend notice progress line once\./);
+  assert.match(section, /A raise lifts none of the stops that stay: a no-progress stop \(`stalled`\), the ceiling stop inside the Strict analysis stage, login, hold, binding and uncertain-call stops, and an unknown cost under a Codex phase schedule\./);
+  // The corrections section stays as it was: it starts no Factory command.
+  assert.doesNotMatch(text.split('## Ongoing corrections\n')[1], /factory prompt --|raise-ceiling|unmeasured-cost/);
+});
+
+test('chat asks both project learning questions before sending only answered candidates', () => {
+  const text = readFileSync(new URL('../templates/.agents/commands/factory-prompt.md', import.meta.url), 'utf8');
+  const [intake, corrections] = text.split('## Ongoing corrections\n');
+  const questions = intake.split('## Learning questions\n')[1];
+  assert.match(questions, /human-pr.*learningQuestions.*agents\.learningQuestions/);
+  assert.match(questions, /in their language.*rule, role, path and example.*add it.*likely to recur/);
+  assert.match(questions, /Never answer for the user.*repeat an unanswered question/);
+  assert.ok(questions.includes('Only after both answers send `{"answers":[{"ref":"...","add":true,"recurs":true}]}`'));
+  assert.match(questions, /only the answered candidates as literal stdin to `npx agent-orchestrator-kit learning answer NAME --json`/);
+  assert.match(questions, /anything but two yes answers records nothing.*Learning stays inside this project/);
+  assert.doesNotMatch(corrections, /learning answer|learningQuestions|factory prompt --/);
 });
 
 test('localized intake sticks to the returned code, reprices equally and invalidates both approvals', t => {
@@ -1069,8 +1263,10 @@ test('continue repairs a saved Codex Reviewer checkpoint with pending work and b
   assert.equal(saved.usage.tokens, 2250);
   assert.equal(saved.repairs, 1);
   const counters = statusReport(p.cwd, 'demo').taskBudget;
+  // The completion pass is the one unreviewed round; a budget-only task shows no completions meter and no repair cap.
   assert.equal(counters.repairs.used, 0);
-  assert.equal(counters.completions.used, 1);
+  assert.equal(counters.repairs.cap, null);
+  assert.equal(counters.completions, undefined);
   for (const invalid of [[], [0], [2], [1, 1], [1, 2], null]) {
     writeFileSync(checkpoint, JSON.stringify({ ...saved, unreviewed: invalid }));
     assert.equal(continuePrompt('demo', p.options).phase, 'blocked');
@@ -1135,15 +1331,19 @@ test('adaptive continuation of a v1 budget stop keeps paid calls and uses the fr
   assert.equal(p.log().length, 7);
 });
 
-test('project checks are frozen on consent, default retries are adaptive and explicit limits stay fixed', t => {
+test('project checks are frozen on consent, every new task is budget-only and its repairs answer is a forecast', t => {
   const p = project(t);
   const path = join(p.cwd, '.agents/factory-checks.json');
   const checks = [['npm', 'test'], ['npm', 'run', 'build']];
   writeFileSync(path, JSON.stringify({ demo: checks }));
   const preview = p.step(request('Add module'));
-  assert.deepEqual(preview.preview.automation, { maxRepairs: 10, completions: 2, checks });
-  assert.deepEqual(p.step(request('Add module', { repairs: 0 })).preview.automation, { maxRepairs: 0, completions: 0, checks });
-  assert.equal(p.step(request('Add module', { repairs: 3 })).preview.automation.maxRepairs, 3);
+  assert.deepEqual(preview.preview.automation, { budgetOnly: true, checks });
+  const none = p.step(request('Add module', { repairs: 0 })).preview;
+  assert.deepEqual(none.automation, { budgetOnly: true, checks });
+  assert.equal(none.repairs, 1);
+  const three = p.step(request('Add module', { repairs: 3 })).preview;
+  assert.deepEqual(three.automation, { budgetOnly: true, checks });
+  assert.equal(three.repairs, 3);
   assert.deepEqual(p.step(request('Add module', {}, 'other')).preview.automation.checks, []);
   writeFileSync(path, JSON.stringify([['npm', 'test']]));
   assert.equal(p.step(approve(preview)).phase, 'preview');

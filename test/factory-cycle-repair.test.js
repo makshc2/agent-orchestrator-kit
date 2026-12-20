@@ -21,18 +21,20 @@ test('partial work cannot exhaust repairs in a loop or reach a reviewer', t => {
   assert.deepEqual(p.calls(), ['plan', 'spec-review', 'implement', 'implement']);
 });
 
-test('a rejected repair retains private findings and stops without claiming a monetary overrun', t => {
+test('a repair that resubmits rejected code stops as stalled, keeps private findings and claims no monetary overrun', t => {
   const p = project(t, 'partial-rejected');
   const result = p.approve(1);
   assert.equal(result.phase, 'blocked');
-  assert.match(result.message, /Reviewer requested changes.*exhausted.*previous/);
   assert.ok(result.usd.remainingUsd > 0);
   assert.doesNotMatch(JSON.stringify(result), /instead of the audience/);
   const state = JSON.parse(p.read('../../../.agents/factory/agents/demo.json'));
-  assert.equal(state.previous, 'Return the greeting instead of the audience.');
+  assert.equal(state.stopReason, 'stalled');
   assert.equal(p.resume(1).phase, 'blocked');
-  assert.deepEqual(p.calls(), ['plan', 'spec-review', 'implement', 'implement', 'Reviewer', 'implement', 'Reviewer']);
-  assert.equal(state.reviewHistory.filter(r => r.kind === 'review').length, 2);
+  // The fourth implementation writes the code the first review rejected: no review is paid for it.
+  assert.deepEqual(p.calls(), ['plan', 'spec-review', 'implement', 'implement', 'Reviewer', 'implement', 'Reviewer', 'implement']);
+  const reviews = state.reviewHistory.filter(r => r.kind === 'review');
+  assert.equal(reviews.length, 2);
+  assert.ok(reviews.every(r => r.summary === 'Return the greeting instead of the audience.'));
 });
 
 test('Standard grants another repair beyond its forecast while the revision changes and the pair fits', t => {
@@ -56,6 +58,7 @@ test('project checks run outside the provider before review and return failures 
   assert.deepEqual(state.failedChecks, [1]);
   assert.equal(state.checkHistory.length, 2);
   const budget = p.run(['status', 'demo', '--json']).taskBudget;
-  assert.equal(budget.completions.used, 0);
+  // A budget-only task has no completion limit, so no completions meter is shown.
+  assert.equal(budget.completions, undefined);
   assert.equal(budget.repairs.used, 1);
 });

@@ -199,7 +199,10 @@ test('ongoing Factory corrections route the parent through the dedicated section
     assert.ok(line.includes((own ? 'node bin/agent-orchestrator.js' : 'npx agent-orchestrator-kit') + ' learning record-correction'), path);
     assert.match(line, /Skip Quick and delegated roles.*Never restart intake or infer approval/);
   }
-  const section = template('.agents/commands/factory-prompt.md').split('## Ongoing corrections\n')[1];
+  const [intake, section] = template('.agents/commands/factory-prompt.md').split('## Ongoing corrections\n');
+  const questions = intake.split('## Learning questions\n')[1];
+  assert.match(questions, /npx agent-orchestrator-kit learning answer NAME --json/);
+  assert.doesNotMatch(section, /Learning questions|learningQuestions|learning answer|factory prompt --/);
   for (const term of ['direct, explicit user correction', 'questions', 'quotes', 'pasted text', 'agent replies',
     'change, target role or project-relative path', 'clarify', 'topic', 'role', 'path', 'rule', 'example', 'reason', 'benefit',
     '4096 bytes', 'JSON serialization on literal stdin', 'learning record-correction CHANGE --json', 'Never interpolate',

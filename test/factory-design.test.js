@@ -600,6 +600,9 @@ test('the design text is cleaned, bounded and checked; the allowance, the ceilin
   assert.deepEqual(ceilingAfter(limits, 400000), { limits: { ...limits, costMicros: 9600000 }, takenMicros: 400000 });
   assert.equal(ceilingAfter({ ...limits, initialCostMicros: 9900000 }, 400000).limits.initialCostMicros, 9600000);
   assert.deepEqual(ceilingAfter(limits, 9000000), { limits: { ...limits, costMicros: 5000000, initialCostMicros: 5000000 }, takenMicros: 5000000 });
+  // An unlimited ceiling is never reduced by the design agent's call.
+  const unlimited = { ...limits, costMicros: 2 ** 52 };
+  assert.deepEqual(ceilingAfter(unlimited, 400000), { limits: unlimited, takenMicros: 0 });
   const plan = executor => ({ ticket: { language: 'en', description: 'Build a page', tier: 'Standard' }, limits: { costMicros: 400000 },
     preview: { executors: { Architect: executor } } });
   assert.deepEqual(runDesignAgent(plan('claude'), { cwd: tmpdir(), name: 'demo' }), { reason: 'CEILING_TOO_LOW', spent: 0 });

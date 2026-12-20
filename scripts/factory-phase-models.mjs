@@ -1,4 +1,4 @@
-import { retryPlan, maxRounds, maxPlanningRepairs, reviewFailures } from './factory-retries.mjs';
+import { retryPlan, maxRounds, maxPlanningRepairs, reviewFailures, isBudgetOnly } from './factory-retries.mjs';
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -251,7 +251,8 @@ export function callOrder(run) {
   const skipped = run.unreviewed ?? [];
   if (Object.hasOwn(run, 'unreviewed')) {
     check(Array.isArray(run.specRounds) && Array.isArray(run.unreviewed)
-      && skipped.length > 0 && skipped.length <= run.repairs && skipped.length <= (run.automation ? 12 : 10)
+      && skipped.length > 0 && skipped.length <= run.repairs
+      && (isBudgetOnly(run) || skipped.length <= (run.automation ? 12 : 10))
       && skipped.every((n, j) => count(n) && n > (skipped[j - 1] ?? 0)
         && n <= run.byRole.Implementer.attempts && n <= run.repairs));
   }

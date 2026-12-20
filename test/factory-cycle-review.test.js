@@ -13,21 +13,24 @@ test('a code review asked again reuses the passing local check of the same code'
   assert.equal(checkpointOf(p).checkHistory.length, 1);
 });
 
-test('a reviewer that never answers with a verdict is asked a bounded number of times', t => {
+test('a budget-only reviewer that never answers with a verdict is asked once more per round, then once per continue', t => {
   const p = project(t, 'code-always');
-  assert.equal(p.approve(1).phase, 'blocked');
-  assert.equal(p.resume(1).phase, 'blocked');
-  assert.deepEqual(p.calls(), ['plan', 'spec-review', 'implement', 'Reviewer', 'Reviewer', 'Reviewer']);
-  assert.deepEqual(checkpointOf(p).reviewFailures, [1, 1, 1]);
-  // The fourth call for the same round has no retry left: it ends as the reserved call that is never replayed.
-  const last = p.resume(1);
-  assert.equal(last.phase, 'uncertain');
-  assert.deepEqual(p.calls().filter(call => call === 'Reviewer').length, 4);
-  assert.equal(checkpointOf(p).phase, 'uncertain');
-  assert.equal(checkpointOf(p).reserved, 'Reviewer');
-  assert.equal(p.resume(1).phase, 'uncertain');
-  assert.deepEqual(p.calls().filter(call => call === 'Reviewer').length, 4);
-  assert.deepEqual(failureRows(p).map(row => row.reason), ['INVALID_JSON', 'INVALID_JSON', 'INVALID_JSON', 'INVALID_JSON']);
+  const first = p.approve(1);
+  assert.equal(first.phase, 'blocked');
+  assert.equal(first.diagnostic.reason, 'INVALID_JSON');
+  assert.deepEqual(p.calls(), ['plan', 'spec-review', 'implement', 'Reviewer', 'Reviewer']);
+  // Each continue is one new paid review attempt that ends with the reply reason; nothing is ever left reserved.
+  for (let asked = 3; asked <= 8; asked++) {
+    const next = p.resume(1);
+    assert.equal(next.phase, 'blocked');
+    assert.equal(next.diagnostic.reason, 'INVALID_JSON');
+    assert.equal(p.calls().filter(call => call === 'Reviewer').length, asked);
+    assert.equal(checkpointOf(p).phase, 'Reviewer');
+    assert.equal(checkpointOf(p).reserved, undefined);
+  }
+  assert.deepEqual(checkpointOf(p).reviewFailures, Array(8).fill(1));
+  assert.deepEqual(failureRows(p).map(row => row.reason), Array(8).fill('INVALID_JSON'));
+  assert.deepEqual(failureRows(p).map(row => row.retry), [true, ...Array(7).fill(false)]);
 });
 
 test('reusing the spec reviewer session for code review blocks verification and preserves the open task', t => {
@@ -69,12 +72,13 @@ test('Strict repairs a rejected plan, a code finding and a confirmed test failur
   assert.equal(p.run(['resume', 'demo']).attempts, 2);
 });
 
-test('a positive balance that cannot cover the previous reviewer cost blocks another fix', t => {
+test('a positive balance that cannot cover the previous reviewer cost pauses before another fix', t => {
   const p = project(t, 'reserve');
   const result = p.approve(1);
-  assert.equal(result.phase, 'blocked');
+  assert.equal(result.phase, 'budget');
   assert.ok(result.usd.remainingUsd > 0);
-  assert.match(result.message, /Insufficient funds/);
+  assert.equal(result.ceilingPause.reason, 'forecast');
+  assert.equal(checkpointOf(p).budgetResume, 'Implementer');
   assert.deepEqual(p.calls(), ['plan', 'spec-review', 'implement', 'Reviewer']);
 });
 

@@ -2,13 +2,17 @@ import { createHash } from 'node:crypto';
 import { proofEnvelope, confirmedFailure } from '../bin/hooks/workflow/learning-proof.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile, execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { collectCheckFailures, collectReviewFindings, formatLearningDraft, recordCorrection, withLearning } from '../bin/factory-learning.js';
+import { answerLearning, collectCheckFailures, collectReviewFindings, findingCandidates, formatLearningDraft, recordCorrection, withLearning } from '../bin/factory-learning.js';
+import { project as cycleProject } from './fixtures/factory-cycle-project.js';
+import { buildPrompt } from '../scripts/factory-codex-adapter.mjs';
+import { checkedAgents } from '../scripts/factory-task-budget.mjs';
+import { markRunning } from '../scripts/factory-status.mjs';
 import { makeObservation, readLearningCache, updateLearningCache } from '../bin/learning-store.js';
 import { learningScan } from '../bin/agent-orchestrator.js';
 import { workflow } from '../scripts/factory-workflow.mjs';
@@ -43,6 +47,23 @@ function project(t) {
   const cache = () => readLearningCache(cwd);
   return { cwd, cachePath, run, put, scan, cache, intake };
 }
+
+test('findingCandidates parses review lines exactly like collectReviewFindings and writes nothing', t => {
+  const { cwd, cachePath } = project(t);
+  const summary = ['PRIVATE session', ' ' + line(finding), line({ ...finding, uid: 0 }), line(finding),
+    'LEARNING_V1 {', line({ ...finding, topic: 'second-topic' }), line({ ...finding, topic: 'third-topic', example: 'é'.repeat(2100) })].join('\r\n');
+  assert.ok(summary.length <= 4096);
+  const candidates = findingCandidates('change-a', summary);
+  // An indented line, an unknown field, broken JSON and a payload over 4096 bytes are skipped.
+  assert.deepEqual(candidates, [makeObservation('change-a', 'review', finding),
+    makeObservation('change-a', 'review', { ...finding, topic: 'second-topic' })]);
+  assert.equal(existsSync(join(cwd, cachePath)), false);
+  assert.deepEqual(findingCandidates('change-a', summary.padEnd(4097)), []);
+  assert.deepEqual(findingCandidates('change-a', 7), []);
+  // The legacy collector records the same observations, deduplicated by ref.
+  assert.equal(collectReviewFindings(cwd, 'change-a', summary), true);
+  assert.deepEqual(readLearningCache(cwd).observations.map(item => item.ref), [...new Set(candidates.map(item => item.ref))]);
+});
 
 test('one change contributes at most once across channels and the other change produces one local suggestion', async t => {
   const { cwd, run, cache, scan } = project(t);
@@ -228,4 +249,94 @@ test('full Playwright FAIL requires a separate closed proof matching the first l
   }
   assert.equal(run({ cases: [{ check: sha('mixed'), ...location }] }), null);
   assert.equal(run({ diagnostic: { ...proof.diagnostic, check: 2 } }), null);
+});
+
+// A finished task (human-pr) that holds review findings as learning candidates.
+function finishedWithCandidates(t, topics) {
+  const p = cycleProject(t, 'plain');
+  assert.equal(p.approve().phase, 'human-pr');
+  const file = join(p.cwd, '.agents/factory/agents/demo.json');
+  const candidates = topics.map(topic => makeObservation('demo', 'review', { ...finding, topic, example: 'Example of ' + topic + '.' }));
+  const state = JSON.parse(readFileSync(file, 'utf8'));
+  writeFileSync(file, JSON.stringify({ ...state, learningCandidates: candidates }) + '\n');
+  const bytes = () => readFileSync(file, 'utf8');
+  const cache = join(p.cwd, '.agents/factory/learning/cache.json');
+  return { p, file, candidates, bytes, cache };
+}
+
+test('learning answer: two yes answers record a held candidate, any no drops it, an unanswered one stays', t => {
+  const { p, file, candidates: [a, b, c], bytes, cache } = finishedWithCandidates(t, ['topic-a', 'topic-b', 'topic-c']);
+  const before = bytes();
+  const running = join(p.cwd, '.agents/factory/running/demo.json');
+  const mark = readFileSync(running, 'utf8');
+  const answer = (ref, add, recurs) => ({ ref, add, recurs });
+  // Each wrong input is refused whole and touches no file.
+  for (const input of [null, [], { answers: 'yes' }, { answers: [answer(a.ref, true, true)], extra: 1 },
+    { answers: [{ ...answer(a.ref, true, true), note: 'x' }] }, { answers: [answer(a.ref, true, true), answer(a.ref, false, false)] },
+    { answers: [answer('f'.repeat(64), true, true)] }, { answers: [answer(a.ref, 'yes', true)] }, { answers: [{ ref: a.ref, add: true }] }]) {
+    assert.throws(() => answerLearning(p.cwd, 'demo', input), JSON.stringify(input));
+    assert.equal(bytes(), before);
+    assert.equal(readFileSync(running, 'utf8'), mark);
+    assert.equal(existsSync(cache), false);
+  }
+  assert.deepEqual(answerLearning(p.cwd, 'demo', { answers: [] }), { change: 'demo', recorded: 0, dropped: 0, pending: 3 });
+  assert.equal(bytes(), before);
+  assert.deepEqual(answerLearning(p.cwd, 'demo', { answers: [answer(a.ref, true, true), answer(b.ref, true, false)] }),
+    { change: 'demo', recorded: 1, dropped: 1, pending: 1 });
+  assert.deepEqual(readLearningCache(p.cwd).observations, [a]);
+  const saved = JSON.parse(bytes());
+  assert.deepEqual(saved.learningCandidates, [c]);
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  const workflowState = JSON.parse(readFileSync(join(p.cwd, '.agents/factory/workflows/demo.json'), 'utf8'));
+  assert.deepEqual(checkedAgents(p.cwd, 'demo', workflowState).learningCandidates, [c]);
+  assert.deepEqual(p.run(['status', 'demo', '--json']).agents.learningQuestions.map(item => item.ref), [c.ref]);
+  assert.throws(() => answerLearning(p.cwd, 'demo', { answers: [answer(a.ref, true, true)] }));
+  assert.deepEqual(answerLearning(p.cwd, 'demo', { answers: [answer(c.ref, false, true)] }), { change: 'demo', recorded: 0, dropped: 1, pending: 0 });
+  assert.equal(Object.hasOwn(JSON.parse(bytes()), 'learningCandidates'), false);
+  assert.deepEqual(readLearningCache(p.cwd).observations, [a]);
+  assert.equal(p.run(['status', 'demo', '--json']).agents.learningQuestions, undefined);
+});
+
+test('learning answer changes nothing before human review or while a call is running', t => {
+  const { p, bytes } = finishedWithCandidates(t, ['topic-a']);
+  const [held] = JSON.parse(bytes()).learningCandidates;
+  const input = JSON.stringify({ answers: [{ ref: held.ref, add: true, recurs: true }] });
+  const before = bytes();
+  const close = markRunning(p.cwd, 'demo', 'run');
+  try {
+    const child = spawnSync(process.execPath, [cli, 'learning', 'answer', 'demo', '--json'], { cwd: p.cwd, env: p.env, input, encoding: 'utf8' });
+    assert.equal(child.status, 1);
+    assert.equal(child.stdout, '');
+    assert.match(child.stderr, /^Answer refused\. Nothing was changed\./);
+  } finally { close(); }
+  assert.equal(bytes(), before);
+  assert.equal(existsSync(join(p.cwd, '.agents/factory/learning')), false);
+  // Once the call has ended, the same answer goes through.
+  const after = spawnSync(process.execPath, [cli, 'learning', 'answer', 'demo', '--json'], { cwd: p.cwd, env: p.env, input, encoding: 'utf8' });
+  assert.equal(after.status, 0, after.stderr);
+  assert.deepEqual(JSON.parse(after.stdout), { change: 'demo', recorded: 1, dropped: 0, pending: 0 });
+  const paused = cycleProject(t, 'reserve');
+  assert.equal(paused.approve(1).phase, 'budget');
+  const file = join(paused.cwd, '.agents/factory/agents/demo.json');
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), learningCandidates: [held] }) + '\n');
+  const state = readFileSync(file, 'utf8');
+  assert.throws(() => answerLearning(paused.cwd, 'demo', JSON.parse(input)), /Invalid Factory change/);
+  assert.equal(readFileSync(file, 'utf8'), state);
+});
+
+test('prompts built while candidates are held carry no candidate text, and two changes with one pattern still make a draft', async t => {
+  const { p, candidates: [held] } = finishedWithCandidates(t, ['topic-a']);
+  const changeDir = join(p.cwd, 'openspec/changes/demo');
+  const request = { name: 'demo', tier: 'Standard', identity: 'description: Add a greeting module', changeDir, remaining: { repairs: 1 } };
+  for (const patch of [{ role: 'Architect', previous: null }, { role: 'Implementer', previous: 'Fix it.' },
+    { role: 'Reviewer', previous: 'Done.' }, { role: 'Reviewer', previous: null, operation: 'spec-review' }]) {
+    const prompt = buildPrompt({ ...request, ...patch }, p.cwd);
+    assert.ok(!prompt.includes(held.rule) && !prompt.includes(held.example) && !prompt.includes(held.ref), JSON.stringify(patch));
+  }
+  answerLearning(p.cwd, 'demo', { answers: [{ ref: held.ref, add: true, recurs: true }] });
+  // The answer announces no draft; with a second change on the same pattern the scan offers it as before.
+  assert.equal(collectReviewFindings(p.cwd, 'other-change', line({ ...finding, topic: 'topic-a', example: 'Another change.' })), true);
+  const { drafts } = JSON.parse((await learningScan({ json: true }, { cwd: p.cwd })).stdout);
+  assert.equal(drafts.length, 1);
+  assert.deepEqual(drafts[0].draft.examples.map(item => item.source).sort(), ['demo', 'other-change']);
 });

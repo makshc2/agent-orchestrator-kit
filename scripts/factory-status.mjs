@@ -1,4 +1,5 @@
-import { retryCounts } from './factory-retries.mjs';
+import { isBudgetOnly, retryCounts } from './factory-retries.mjs';
+import { ceilingReport, isUnlimited } from './factory-ceiling.mjs';
 import { checkProgress, currentApproval } from './factory-cycle.mjs';
 import { statusMessages } from './factory-status-messages.mjs';
 import { storedLanguage } from './factory-language.mjs';
@@ -68,6 +69,14 @@ const INSPECT = {
 const terminal = (c, why, manual) => (c.english ? 'Terminal for the role run: ' + why + ', so Factory run launches nothing more for '
   : why + c.m.end) + c.name + c.m.continue + manual;
 const rerun = c => c.run + (c.providers ? c.m.providers : c.m.adapter);
+const money = value => typeof value === 'number' ? '$' + value.toFixed(2) : value === 'unlimited' ? value : '?';
+// The pause of a budget-only task: what was spent and what the next round needs. The user decides; nothing runs before.
+function pauseText(c, pause) {
+  if (pause.reason === 'unknown-cost') return fill(c.m.pauseUnknown, c.run + ' --unmeasured-cost USD');
+  const key = pause.roundUsd === null ? 'pauseNoBasis' : pause.reason === 'forecast' ? 'pauseForecast' : 'pauseCeiling';
+  return fill(c.m[key], ...['spentUsd', 'ceilingUsd', 'remainingUsd', 'roundUsd', 'needUsd', 'suggestedUsd', 'raiseUsd']
+    .map(field => money(pause[field])), c.run + ' --raise-ceiling USD');
+}
 
 // Each row holds the finished message key and the action for this phase.
 export const WORKFLOW_PHASES = {
@@ -91,9 +100,9 @@ export const AGENT_PHASES = {
   review: ['review', c => '/opsx:review ' + c.name + c.m.then + rerun(c)],
   Implementer: ['changes', rerun],
   Reviewer: ['Implementer', rerun],
-  budget: ['budget', (c, x) => x.recoverable
+  budget: ['budget', (c, x) => x.pause ? pauseText(c, x.pause) : x.recoverable
     ? c.m.raise + c.run + ' --raise-tokens TOTAL' + c.m.manual + x.manual
-    : terminal(c, c.m.limit, x.manual)],
+    : terminal(c, x.unknownCost ?? c.m.limit, x.manual)],
   blocked: ['blocked', (c, x) => terminal(c, c.m.reviewFailed, x.manual)],
   'planning-blocked': ['planFailed', (c, x) => terminal(c, c.m.gate + c.gate + ')', x.manual)],
   verify: ['Reviewer (APPROVE)', c => c.verify],
@@ -103,8 +112,8 @@ const RESUMABLE = ['planning', 'review', 'Implementer', 'Reviewer'];
 // An automatic planning stop that a corrected plan can lift: the local check failed, not the reviewer, and the plan
 // was not written by a synthesis that reused an analysis session.
 export function fixablePlan(run) {
-  return run?.phase === 'planning-blocked' && run.previous === 'Planning check failed' && Array.isArray(run.specRounds)
-    && run.taskBudget?.charges?.at?.(-1)?.outcome !== 'invalid';
+  return run?.phase === 'planning-blocked' && (run.previous === 'Planning check failed' || run.stopReason === 'stalled')
+    && Array.isArray(run.specRounds) && run.taskBudget?.charges?.at?.(-1)?.outcome !== 'invalid';
 }
 
 function catalog(workflow) {
@@ -135,7 +144,10 @@ export function operatorStatus({
   if (!workflow) {
     return { running: false, phase: 'none', finished: 'nothing yet', operatorAction: c.cmd('intake') + ' FILE.json', required: true };
   }
-  const useAgents = Boolean(agents) && ['proposal', 'apply'].includes(workflow.phase);
+  // A budget-only task stopped by three identical failed verifications rests at the agents' stop, not at the failed check.
+  const verifyStalled = workflow.phase === 'failed' && agents?.phase === 'blocked' && agents.stopReason === 'stalled'
+    && agents.automation?.budgetOnly === true;
+  const useAgents = Boolean(agents) && (['proposal', 'apply'].includes(workflow.phase) || verifyStalled);
   const key = useAgents ? agents.phase : workflow.phase;
   const table = useAgents ? AGENT_PHASES : WORKFLOW_PHASES;
   if (typeof key !== 'string' || !Object.hasOwn(table, key)) {
@@ -147,7 +159,20 @@ export function operatorStatus({
   const by = WORKFLOW_PHASES[workflow.phase][1](c, {});
   const finishKey = reviewedStart ? WORKFLOW_PHASES.apply[0] : table[key][0];
   const finished = m[finishKey] ?? finishKey;
-  const recoverable = useAgents && ['review', 'Implementer', 'Reviewer', 'verify'].includes(agents.budgetResume);
+  const budgetOnly = agents?.automation?.budgetOnly === true;
+  const recoverable = useAgents && (['review', 'Implementer', 'Reviewer', 'verify'].includes(agents.budgetResume)
+    || (budgetOnly && agents.budgetResume === 'planning'));
+  let pause = null;
+  if (useAgents && key === 'budget' && budgetOnly && recoverable) {
+    try { pause = ceilingReport(agents, agents.taskBudget.effectiveLimits); } catch { /* An unreadable budget shows the plain stop. */ }
+  }
+  // An unknown cost that no estimate can resolve keeps a terminal stop, and the stop says why.
+  const unknownCost = useAgents && key === 'budget' && budgetOnly && !recoverable && agents.usage?.costMicros === null
+    ? agents.phasePlan ? ['the cost of the last call is unknown and a Codex phase schedule cannot take an estimate',
+      'Вартість останнього виклику невідома, а розклад фаз Codex не приймає оцінки']
+      : agents.analysis && agents.byRole?.Architect?.attempts === 1
+        ? ['the cost of an analysis is unknown and the Strict analysis stage cannot take an estimate',
+          'Вартість аналізу невідома, а етап аналізу Strict не приймає оцінки'] : null : null;
   const automatic = workflow.prompt?.cycle === 1;
   // A charged spec review without an accepted reply can be asked once more with the same command.
   const continuation = automatic && ((useAgents && ['review', 'verify'].includes(key)) || key === 'verified'
@@ -168,7 +193,8 @@ export function operatorStatus({
     checks: ['Project checks failed. Inspect the private checkpoint.', 'Перевірки проєкту не пройшли. Перегляньте локальний звіт.'],
     unstable: ['Project check evidence is uncertain. Inspect before retrying.', 'Результат перевірки непевний. Перевірте його перед продовженням.'],
   })[agents.stopReason];
-  const row = Array.isArray(stop) ? stop[m === statusMessages.uk ? 1 : 0] : priorStop ? (m === statusMessages.uk
+  const stalledCode = stop && agents.stopReason === 'stalled' && agents.automation?.budgetOnly === true;
+  const row = stalledCode ? fill(m.codeStalled, c.run) : Array.isArray(stop) ? stop[m === statusMessages.uk ? 1 : 0] : priorStop ? (m === statusMessages.uk
     ? 'Спроби виправлення вичерпано. Зауваження рев’юера не збережено. Потрібне незалежне рев’ю коду.'
     : 'Repair allowance exhausted. No review feedback was retained. Independent code review required.')
     : rejected ? (m === statusMessages.uk
@@ -176,7 +202,8 @@ export function operatorStatus({
     : 'Reviewer requested changes. Repair allowance exhausted. Inspect previous in ')
     + '.agents/factory/agents/' + name + '.json'
     : incomplete ? (m === statusMessages.uk ? 'Виправлення вичерпано. Відкриті пункти ' : 'Repair allowance exhausted. Open tasks ')
-    + agents.incomplete.join(', ') : fixable ? fill(m.planFix, c.gate, c.run) : continuation ? rerun(c) : reviewedStart ? rerun(c) + m.manual + by : table[key][1](c, { reason, role, manual: by, recoverable });
+    + agents.incomplete.join(', ') : fixable ? fill(agents.stopReason === 'stalled' ? m.planStalled : m.planFix, c.gate, c.run) : continuation ? rerun(c) : reviewedStart ? rerun(c) + m.manual + by : table[key][1](c, { reason, role, manual: by, recoverable, pause,
+      unknownCost: unknownCost?.[m === statusMessages.uk ? 1 : 0] });
   const reviewingPlan = automatic && role === 'Reviewer' && agents?.byRole?.Implementer?.attempts === 0;
   const phase = reviewingPlan ? 'agents:Spec Reviewer' : useAgents ? 'agents:' + (key === 'uncertain' && role !== 'role' ? role : key) : key;
   const inFlight = key === (useAgents ? 'uncertain' : 'verifying');
@@ -222,11 +249,13 @@ export function operatorStatus({
       && (!agents || key === 'uncertain' || (key === 'planning-blocked' && !fixable) || (key === 'budget' && !recoverable))) {
     const recovery = agents?.synthesisCheckpoint && !hold && key !== 'budget';
     const continueSynthesis = c.cmd('prompt --continue') + ' --resume-synthesis --json';
+    // An analysis that reported no cost says so first: no estimate can resume this stage.
+    const why = unknownCost?.[m === statusMessages.uk ? 1 : 0];
     return {
       running: false, phase, required: true, finished: m.analysis,
       operatorAction: recovery
         ? (m === statusMessages.uk ? 'Перегляньте продовження синтезу через ' : 'Preview synthesis recovery with ') + continueSynthesis
-        : m.consent + (hold ? m.lift + c.cmd('resume') + '.' : ''),
+        : (why ? why[0].toUpperCase() + why.slice(1) + '. ' : '') + m.consent + (hold ? m.lift + c.cmd('resume') + '.' : ''),
     };
   }
   if (key === 'quick' && workflow.quickCall && !hold) {
@@ -571,7 +600,10 @@ function taskBudgetStatus({ workflow, agents }, running, estimate) {
   const pending = outstanding && running;
   const state = !agents ? 'provisional' : pending ? 'pending' : outstanding ? 'unknown' : 'recorded';
   const advisory = advisoryBudget(snapshot);
-  const counts = retryCounts(agents ?? { repairs: 0, automation: workflow.prompt?.automation }, effective);
+  const policyRun = agents ?? { repairs: 0, automation: workflow.prompt?.automation };
+  const counts = retryCounts(policyRun, effective);
+  // A budget-only task has no repair or completion limit: the repairs answer is shown as a forecast.
+  const budgetOnly = isBudgetOnly(policyRun);
   const tokens = meter(advisory ? limits.tokens : effective.tokens, state === 'unknown' ? null : agents ? agents.usage.tokens : 0);
   const timeMs = meter(limits.timeMs, state === 'unknown' ? null : agents ? agents.timeMs : 0);
   return {
@@ -581,11 +613,18 @@ function taskBudgetStatus({ workflow, agents }, running, estimate) {
       tokenLimit: agents ? effective.tokens ?? null : null,
       exceeded: Object.entries({ tokens, timeMs }).filter(([, meter]) => meter.used > meter.cap).map(([key]) => key),
     }),
-    ...(effective.initialCostMicros && { usd: spending(effective, state === 'unknown' ? null : agents.usage.costMicros, estimate) }),
+    ...(effective.initialCostMicros && { usd: {
+      ...spending(effective, state === 'unknown' ? null : agents.usage.costMicros, estimate, Boolean(agents?.taskBudget.operatorCosts)),
+      // The spend notices an unlimited task announced, as in its run result.
+      ...(agents && budgetOnly && isUnlimited(effective) && { notices: agents.spendNotices ?? [] }),
+    } }),
     tokens, timeMs,
-    repairs: meter(counts.maxRepairs, counts.repairs),
-    ...(counts.maxCompletions && { completions: meter(counts.maxCompletions, counts.completions) }),
-    verify: meter(limits.verify, workflow.attempts),
+    repairs: budgetOnly ? { cap: null, forecast: effective.repairs, used: counts.repairs, remaining: null }
+      : meter(counts.maxRepairs, counts.repairs),
+    ...(!budgetOnly && counts.maxCompletions && { completions: meter(counts.maxCompletions, counts.completions) }),
+    // A budget-only task has no verification count either: the verify answer is a forecast.
+    verify: workflow.prompt?.automation?.budgetOnly === true
+      ? { cap: null, forecast: limits.verify, used: workflow.attempts, remaining: null } : meter(limits.verify, workflow.attempts),
   };
 }
 
@@ -605,6 +644,13 @@ export function statusReport(cwd, name, options = {}) {
   return report;
 }
 
+// What a finished task asks the person about each held review finding: copies of at most five candidates.
+export function learningQuestions(run) {
+  const held = Array.isArray(run?.learningCandidates) ? run.learningCandidates : [];
+  return held.filter(item => record(item) && ['ref', 'topic', 'role', 'path', 'rule', 'example'].every(key => typeof item[key] === 'string'))
+    .slice(0, 5).map(({ ref, topic, role, path, rule, example }) => ({ ref, topic, role, path, rule, example }));
+}
+
 export function reportFromSnapshot(name, found, command, options) {
   const { workflow, agents, hold } = found;
   const running = found.call === 'alive' && command === 'run';
@@ -619,6 +665,9 @@ export function reportFromSnapshot(name, found, command, options) {
   };
   const language = workflow?.triage?.language;
   if (typeof language === 'string' && Object.hasOwn(statusMessages, language) && record(report.workflow)) report.workflow.language = language;
+  // The same questions as the run result, until the person answers them.
+  const questions = workflow?.phase === 'human-pr' && record(report.agents) ? learningQuestions(agents) : [];
+  if (questions.length) report.agents.learningQuestions = questions;
   if (workflow?.quickCall) report.quickCall = quickStatus(workflow, running);
   const design = workflow?.design;
   if (['figma', 'image', 'project'].includes(design?.source) && validName(name)
@@ -641,8 +690,14 @@ export function reportFromSnapshot(name, found, command, options) {
       report.taskBudget = taskBudgetStatus(found, running, estimate);
       if (agents?.analysis) report.agents.analysis = analysisReport(agents);
       if (agents) {
-        report.agents.limits = { ...agents.taskBudget.effectiveLimits, repairs: report.taskBudget.repairs.cap };
+        // Neither an unlimited ceiling nor a budget-only repair count is a number an output shows.
+        report.agents.limits = { ...agents.taskBudget.effectiveLimits, repairs: report.taskBudget.repairs.cap,
+          ...(isUnlimited(agents.taskBudget.effectiveLimits) && { costMicros: null }) };
         report.agents.repairs = report.taskBudget.repairs.used;
+        // The same pause report as the run result, so that a restored chat can ask again.
+        const pause = agents.phase === 'budget' && agents.budgetResume !== undefined
+          ? ceilingReport(agents, agents.taskBudget.effectiveLimits) : null;
+        if (pause) report.agents.ceilingPause = pause;
       }
     } catch {
       report.workflow = report.agents = null;

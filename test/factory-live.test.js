@@ -563,3 +563,53 @@ test('localized retries and projection changes stay outside the journal', t => {
   assert.deepEqual(keys(journal.calls[0]), CALL_KEYS);
   assert.doesNotMatch(JSON.stringify(journal), /повтор|6000000/);
 });
+
+test('a budget-only task shows its repairs without a cap in the journal, the budget line and the Codex rows', t => {
+  const cwd = project(t);
+  const writer = live.openJournal(cwd, 'demo', 'run-1');
+  writer.start({ repairs: null, costMicros: 10000000 }, 'codex');
+  const stored = live.readLive(cwd, 'demo');
+  assert.equal(stored.state, 'ok');
+  assert.deepEqual(stored.journal.limits, { repairs: null, costMicros: 10000000 });
+  assert.deepEqual(live.budgetView({ repairs: null }, { ...RUN, repairs: 7 }, 'Implementer').repairs, { cap: null, used: 7, remaining: null });
+  assert.deepEqual(live.budgetView({ repairs: null }, null, 'Implementer').repairs, { cap: null, used: null, remaining: null });
+  const meter = (cap, used) => ({ cap, used, remaining: cap === null ? null : cap - used });
+  const taskBudget = { state: 'recorded', tokens: meter(1000, 10), timeMs: meter(5000, 20),
+    repairs: { cap: null, forecast: 1, used: 7, remaining: null }, verify: meter(2, 1) };
+  const shown = view({ live: { state: 'ok', journal: journal({ limits: { repairs: null } }), record: proof },
+    run: { ...RUN, repairs: 7, limits: { repairs: null } }, taskBudget });
+  const line = shown.lines.find(l => l.includes('verify:'));
+  assert.match(line, /repairs: 7 used \|/);
+  assert.doesNotMatch(line, /repairs: 7\/|null/);
+  assert.match(line, /verify: 1\/2 used, 1 left/);
+  assert.doesNotMatch(text(shown), /repairs: \d+ left|4503599627/);
+  const { rows } = phasePlanFor({ tier: 'Standard', repairs: 1, tokens: 100, executors: { Implementer: 'codex' } }, { source: 'bundled' });
+  const phases = rows.map(row => ({ ...row, occurrences: row.phase === 'fix' ? null : row.occurrences, state: 'unused', calls: 0, estimatedMicros: null }));
+  const lines = live.codexLines({ phases });
+  assert.match(lines.find(l => l.startsWith('Codex fix')), /calls: 0 \|/);
+  assert.match(lines.find(l => l.startsWith('Codex implementation')), /calls: 0\/1 \|/);
+});
+
+test('an unlimited USD ceiling shows the spend without the sentinel cap and prints no cost balance', () => {
+  const limits = { repairs: null, costMicros: 2 ** 52, initialCostMicros: 1000000 };
+  const view = live.budgetView(limits, { usage: { tokens: 10, costMicros: 30000000 }, byRole: {}, repairs: 2 }, 'Implementer');
+  assert.deepEqual(view.costMicros, { cap: null, used: 30000000, remaining: null, state: 'unlimited' });
+  assert.deepEqual(live.budgetView(limits, null, 'Implementer').costMicros, { cap: null, used: null, remaining: null, state: 'unlimited' });
+  assert.doesNotMatch(JSON.stringify(view), /4503599627/);
+});
+
+test('a spend notice is one progress line in the task language, only for the three thresholds', t => {
+  const cwd = project(t);
+  for (const [language, expected] of [['en', 'Spend reached $25; the task has no ceiling and continues'],
+    ['uk', 'Витрати досягли $25; стелі немає, задача триває']]) {
+    const lines = [];
+    const journal = live.openJournal(cwd, 'demo', 'notices-' + language);
+    journal.observe(line => lines.push(line), language);
+    journal.start({ repairs: null, costMicros: 2 ** 52, initialCostMicros: 1000000 }, 'claude');
+    for (const usd of [25, 30, '50', null]) journal.spendNotice(usd);
+    assert.equal(lines.length, 1);
+    assert.ok(lines[0].endsWith(expected), lines[0]);
+  }
+  // Without an observer (no --progress) nothing is sent and nothing breaks.
+  assert.equal(live.openJournal(cwd, 'demo', 'silent').spendNotice(100), undefined);
+});

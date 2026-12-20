@@ -7,6 +7,7 @@ function row(key, text) {
   codes.forEach((code, index) => { cliMessages[code][key] = values[index]; });
 }
 
+row('spendNotice', 'Spend reached ${0}; the task has no ceiling and continues|Витрати досягли ${0}; стелі немає, задача триває|Wydatki osiągnęły ${0}; zadanie nie ma limitu i trwa dalej|El gasto alcanzó ${0}; la tarea no tiene límite y continúa|Die Ausgaben haben ${0} erreicht; die Aufgabe hat keine Obergrenze und läuft weiter|La dépense a atteint ${0} ; la tâche n’a pas de plafond et continue|支出が ${0} に達しました。上限はなく、タスクは続行します|支出已达到 ${0};任务没有上限，继续运行');
 row('title', 'PR evidence|Докази для PR|Dowody do PR|Evidencia del PR|PR-Nachweise|Justificatifs de PR|PR の検証記録|PR 验证记录');
 row('fingerprint', 'Report fingerprint|Відбиток звіту|Odcisk raportu|Huella del informe|Berichtsprüfsumme|Empreinte du rapport|レポートの指紋|报告指纹');
 row('current', 'Current checks|Поточні перевірки|Bieżące kontrole|Comprobaciones actuales|Aktuelle Prüfungen|Contrôles actuels|現在のチェック|当前检查');

@@ -1,7 +1,7 @@
 import { cliMessages } from './factory-cli-messages.mjs';
 import { codexCostMicros } from '../bin/openai-cost-estimate.js';
 import { sumMeter } from './factory-phase-models.mjs';
-import { maxPlanningRepairs, retryCounts } from './factory-retries.mjs';
+import { isBudgetOnly, maxPlanningRepairs, retryCounts } from './factory-retries.mjs';
 
 const count = n => Number.isSafeInteger(n) && n >= 0;
 const same = (a, b) => a.phase === b.phase && a.model === b.model && a.effort === b.effort;
@@ -40,9 +40,12 @@ function queue(plan, automation, run, workflow, finished) {
   const phase = run?.budgetResume ?? run?.phase ?? 'Architect';
   if (['budget', 'blocked', 'planning-blocked'].includes(phase)) return { base: [], extra: [] };
   if (phase === 'uncertain') return null;
-  const counts = retryCounts(run ?? { automation, repairs: 0 }, plan);
-  let m = counts.maxRepairs - counts.repairs;
-  let c = counts.maxCompletions - counts.completions;
+  const state = run ?? { automation, repairs: 0 };
+  const counts = retryCounts(state, plan);
+  // A budget-only task has no count limit: it is priced from the forecast, never from an allowance.
+  const forecastOnly = isBudgetOnly(state);
+  let m = forecastOnly ? Math.max(0, plan.repairs - counts.repairs) : counts.maxRepairs - counts.repairs;
+  let c = forecastOnly ? 0 : counts.maxCompletions - counts.completions;
   let p = 0;
   const base = [];
   if (phase === 'verify') {
@@ -60,7 +63,8 @@ function queue(plan, automation, run, workflow, finished) {
         base.push(plan.enhanced ? 'synthesis' : 'architect');
       }
       base.push(specs ? 'spec-re-review' : 'spec-review');
-      p = maxPlanningRepairs(run ?? { automation }) - (run?.planningRepairs ?? 0) - Number(correction);
+      p = (forecastOnly ? 2 : maxPlanningRepairs(state)) - (run?.planningRepairs ?? 0) - Number(correction);
+      if (forecastOnly) p = Math.max(0, p);
     }
     if (phase !== 'Reviewer') base.push(run?.byRole.Implementer.attempts ? 'fix' : 'implementation');
     base.push((run?.byRole.Reviewer.attempts ?? 0) > specs ? 're-review' : 'review');
