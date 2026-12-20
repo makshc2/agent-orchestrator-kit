@@ -252,8 +252,8 @@ test('full Playwright FAIL requires a separate closed proof matching the first l
 });
 
 // A finished task (human-pr) that holds review findings as learning candidates.
-function finishedWithCandidates(t, topics) {
-  const p = cycleProject(t, 'plain');
+function finishedWithCandidates(t, topics, scenario = 'plain') {
+  const p = cycleProject(t, scenario);
   assert.equal(p.approve().phase, 'human-pr');
   const file = join(p.cwd, '.agents/factory/agents/demo.json');
   const candidates = topics.map(topic => makeObservation('demo', 'review', { ...finding, topic, example: 'Example of ' + topic + '.' }));
@@ -339,4 +339,13 @@ test('prompts built while candidates are held carry no candidate text, and two c
   const { drafts } = JSON.parse((await learningScan({ json: true }, { cwd: p.cwd })).stdout);
   assert.equal(drafts.length, 1);
   assert.deepEqual(drafts[0].draft.examples.map(item => item.source).sort(), ['demo', 'other-change']);
+});
+
+test('both learning commands accept a finished automatic task beyond its verification forecast', t => {
+  const { p, candidates: [held] } = finishedWithCandidates(t, ['over-forecast'], 'verify-vary');
+  const { attempts, budget } = p.run(['status', 'demo', '--json']).workflow;
+  assert.ok(attempts > budget);
+  assert.deepEqual(answerLearning(p.cwd, 'demo', { answers: [{ ref: held.ref, add: true, recurs: true }] }),
+    { change: 'demo', recorded: 1, dropped: 0, pending: 0 });
+  assert.equal(recordCorrection(p.cwd, 'demo', finding).recorded, true);
 });

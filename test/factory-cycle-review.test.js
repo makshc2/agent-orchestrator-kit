@@ -90,3 +90,38 @@ test('an unchanged rejected revision cannot trigger another paid review', t => {
   assert.deepEqual(p.calls(), ['plan', 'spec-review', 'implement', 'Reviewer', 'implement']);
   assert.equal(p.resume(1).phase, 'blocked');
 });
+
+test('an alternating plan stops before reviewing an earlier rejected draft even with unlimited spend', t => {
+  const p = project(t, 'plan-loop', 'Standard', { ceilingUsd: 'unlimited' });
+  const calls = ['plan', 'spec-review', 'plan', 'spec-review', 'plan'];
+  assert.match(p.approve(1).operator.operatorAction, /restored a rejected draft/);
+  assert.equal(checkpointOf(p).stopReason, 'stalled');
+  assert.equal(p.resume(1).phase, 'planning-blocked');
+  assert.deepEqual(p.calls(), calls);
+  p.put('openspec/changes/demo/design.md', 'Export the string "hello".');
+  assert.equal(p.resume().phase, 'human-pr');
+  assert.deepEqual(p.calls(), [...calls, 'spec-review', 'implement', 'Reviewer', 'verify']);
+});
+
+test('three identical local failures stop comment-only repairs and a hand edit restarts the checks', t => {
+  const p = project(t, 'check-loop', 'Standard', { ceilingUsd: 'unlimited' });
+  const calls = ['plan', 'spec-review', ...Array(3).fill(['implement', 'verify']).flat()];
+  assert.match(p.approve(1).operator.operatorAction, /same project check failed three times/);
+  const stopped = checkpointOf(p);
+  assert.equal(stopped.stopReason, 'stalled');
+  assert.equal(p.resume(1).phase, 'blocked');
+  assert.deepEqual(checkpointOf(p), stopped);
+  assert.deepEqual(p.calls(), calls);
+  p.put('hello.cjs', 'module.exports = "hello"; // fixed manually\n');
+  assert.equal(p.resume().phase, 'human-pr');
+  assert.deepEqual(p.calls(), [...calls, 'verify', 'Reviewer', 'verify']);
+});
+
+test('different local failures reset the streak and passing checks clear it before review', t => {
+  const p = project(t, 'check-vary');
+  assert.equal(p.approve().phase, 'human-pr');
+  const saved = checkpointOf(p);
+  assert.deepEqual(saved.checkHistory.map(check => check.results.at(-1).exitCode), [1, 1, 2, 2, 0]);
+  assert.equal(saved.checkStall, undefined);
+  assert.deepEqual(p.calls(), ['plan', 'spec-review', ...Array(5).fill('implement'), 'Reviewer', 'verify']);
+});

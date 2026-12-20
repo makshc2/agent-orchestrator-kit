@@ -41,6 +41,7 @@ function claude(scenario) {
     // A rejected plan is written again with other text, except in 'plan-stall', where the Architect changes nothing.
     put('design.md', !rejected ? 'Export the string "hello".'
       : 'Export a greeting.' + (plans && scenario !== 'plan-stall' ? ' Revision ' + plans + '.' : ''));
+    if (scenario === 'plan-loop' && plans < 4) put('design.md', 'Draft ' + (plans % 2));
   } else if (step === 'spec-review') {
     const seen = calls.filter(call => call === 'spec-review').length;
     if (seen) fs.writeFileSync('../spec-previous-' + seen, previous ?? '');
@@ -66,6 +67,9 @@ function claude(scenario) {
     // In the verification scenarios each round writes other code, so that only the verification guard can stop the task.
     const round = ['verify-vary', 'verify-same', 'verify-pause', 'reserve', 'spend-notices', 'no-cost'].includes(scenario) ? '// round ' + attempt + '\n' : '';
     fs.writeFileSync('hello.cjs', 'module.exports = ' + JSON.stringify(value) + ';\n' + round);
+    if (['check-loop', 'check-vary'].includes(scenario) && attempt < 4) {
+      fs.writeFileSync('hello.cjs', 'module.exports = "wrong"; // revision ' + attempt + '\n');
+    }
     if (attempt < 2 && ['partial', 'partial-rejected', 'unfinished'].includes(scenario)) {
       if (!attempt) answer.summary = 'Missing greeting test';
       else {
@@ -165,7 +169,12 @@ ${forced}
     require('node:test')('greeting', () => assert.equal(require('./hello.cjs'), 'hello'));
     ${forced ? "require('./forced.test.cjs');" : ''}
     assert.match(fs.readFileSync('openspec/changes/demo/tasks.md', 'utf8'), /- \\[ \\] 1.2/);`);
-  if (['checks', 'code-checks'].includes(scenario)) put('.agents/factory-checks.json', '[["node","check.cjs"]]');
+  if (['checks', 'code-checks', 'check-loop'].includes(scenario)) put('.agents/factory-checks.json', '[["node","check.cjs"]]');
+  if (scenario === 'check-vary') {
+    put('.agents/factory-checks.json', '[["node","local.cjs"]]');
+    put('local.cjs', `const revision = require('node:fs').readFileSync('hello.cjs', 'utf8');
+      if (require('./hello.cjs') !== 'hello') process.exit(/revision [01]/.test(revision) ? 1 : 2);`);
+  }
   if (scenario.includes('nested') || scenario === 'full-tap') {
     mkdirSync(join(cwd, 'test'));
     const file = scenario === 'full-tap' ? 'test/red.cjs' : 'test/a.test.cjs';

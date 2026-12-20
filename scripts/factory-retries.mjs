@@ -74,6 +74,9 @@ export function retryCounts(run, limits) {
   return { repairs, completions, maxRepairs: policy.maxRepairs, maxCompletions: policy.completions };
 }
 
+// Consecutive matching failures are counted independently for project checks and full verification.
+export const STALL_THRESHOLD = 3;
+
 // A code review whose reply could not be used is charged, recorded here (the implementation round, once per call)
 // and asked again. Such a call is not a review round: every count that compares reviews with implementations
 // leaves it out. At most 3 per round and 6 per task, only in the automatic cycle without a Codex phase schedule.

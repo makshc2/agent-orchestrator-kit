@@ -1,5 +1,5 @@
 import { codexProjection } from './factory-projection.mjs';
-import { captureBaseline, reviewBoundary, retryPolicy, retryCounts, maxRounds, maxPlanningRepairs, retryPlan, affordable, remember, projectChecks, evidenceNote, reviewFailures, MAX_REVIEW_FAILURES, isBudgetOnly } from './factory-retries.mjs';
+import { captureBaseline, reviewBoundary, retryPolicy, retryCounts, maxRounds, maxPlanningRepairs, retryPlan, affordable, remember, projectChecks, evidenceNote, reviewFailures, MAX_REVIEW_FAILURES, STALL_THRESHOLD, isBudgetOnly } from './factory-retries.mjs';
 import { NOTICE_THRESHOLDS, ceilingReport, dueNotices, isUnlimited, pauseFor, usdCeiling } from './factory-ceiling.mjs';
 import { providerTimeout, spawnProvider } from './factory-timeout.mjs';
 import { preflight } from './factory-auth.mjs';
@@ -43,6 +43,14 @@ const text = (value, max) => typeof value === 'string' && value.trim().length > 
 const meters = ['tokens', 'costMicros'];
 // The review findings a run holds for the person's answer at human review.
 const MAX_CANDIDATES = 5;
+
+// Local checks and full verification have separate streaks. A different failing
+// check, exit code or location starts a new streak even when the code changed.
+function failureStreak(previous, diagnostic) {
+  const { check, exitCode, category, locations, omitted } = diagnostic;
+  const signature = hash(JSON.stringify([check, exitCode, category, locations, omitted]));
+  return { signature, repeats: previous?.signature === signature ? previous.repeats + 1 : 1 };
+}
 
 function note(action) {
   try {
@@ -121,13 +129,17 @@ function loadRun(run, { binding, limits, snapshot, budget, codexPricing, phasePl
   if (run.learningCandidates !== undefined && !(Array.isArray(run.learningCandidates)
       && run.learningCandidates.length <= MAX_CANDIDATES && validObservations(run.learningCandidates)
       && run.learningCandidates.every(item => item.kind === 'review'))) throw Error('Invalid checkpoint');
-  if (run.planStall !== undefined && !(typeof run.planStall === 'string' && /^[0-9a-f]{64}$/.test(run.planStall))) {
+  const fingerprint = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+  if (run.planStall !== undefined && !fingerprint(run.planStall)) throw Error('Invalid checkpoint');
+  if (run.rejectedPlans !== undefined && !(isBudgetOnly(run) && Array.isArray(run.rejectedPlans)
+      && run.rejectedPlans.length <= run.planningRepairs && run.rejectedPlans.every(fingerprint))) {
     throw Error('Invalid checkpoint');
   }
-  const stall = run.verifyStall;
-  if (stall !== undefined && !(isBudgetOnly(run) && fields(stall, ['signature', 'repeats']) && Object.keys(stall).length === 2
-      && typeof stall.signature === 'string' && /^[0-9a-f]{64}$/.test(stall.signature)
-      && Number.isSafeInteger(stall.repeats) && stall.repeats >= 1 && stall.repeats <= 3)) throw Error('Invalid checkpoint');
+  for (const stall of [run.verifyStall, run.checkStall]) {
+    if (stall !== undefined && !(isBudgetOnly(run) && fields(stall, ['signature', 'repeats'])
+        && fingerprint(stall.signature) && Number.isSafeInteger(stall.repeats)
+        && stall.repeats >= 1 && stall.repeats <= STALL_THRESHOLD)) throw Error('Invalid checkpoint');
+  }
   if (run.phase === 'uncertain') {
     if (!['Architect', 'Implementer', 'Reviewer'].includes(run.reserved)) throw Error('Invalid checkpoint');
     return run;
@@ -741,8 +753,11 @@ function conduct(argv, options = {}) {
   // new planning call; a red one stays here. A synthesis that reused an analysis session is never reviewed.
   if (state && automatic && resumeSynthesis === undefined && fixablePlan(run) && !readHold(cwd, name)) {
     let revision;
-    // A stalled plan that nobody edited stays where it stopped, without a call and without a check.
-    if (run.stopReason === 'stalled' && planFingerprint(changeDir) === run.planStall) return handoff(run, name, tier, commandPrefix);
+    // Reverting to another rejected draft is no progress either. Older checkpoints kept only planStall.
+    if (run.stopReason === 'stalled') {
+      const current = planFingerprint(changeDir);
+      if (current === run.planStall || run.rejectedPlans?.includes(current)) return handoff(run, name, tier, commandPrefix);
+    }
     if (planningFeedback(checkPlan, cwd, name, journal) === '') {
       try { revision = draft(changeDir); } catch { /* No final verification task yet: the plan stays blocked. */ }
     }
@@ -763,14 +778,15 @@ function conduct(argv, options = {}) {
     // recorded like a review of code that changed (CODE_CHANGED); unchanged code stops here without a call.
     const round = run.byRole.Implementer.attempts;
     const counted = run.byRole.Reviewer.attempts - run.specRounds.length - reviewFailures(run).length + (run.unreviewed?.length ?? 0);
-    if (counted === round) {
+    if (counted === round || run.checkStall?.repeats === STALL_THRESHOLD) {
       const code = codeSnapshot(cwd, name);
       if (run.reviewHistory?.some(entry => entry.code === code)) return handoff(run, name, tier, commandPrefix);
-      (run.reviewFailures ??= []).push(round);
+      if (counted === round) (run.reviewFailures ??= []).push(round);
     }
     run.phase = 'Reviewer';
     delete run.stopReason;
     delete run.verifyStall;
+    delete run.checkStall;
   }
 
   if (resumeSynthesis === undefined && !prechecked && ['Architect', 'planning', 'review', 'Implementer', 'Reviewer'].includes(run.phase)) {
@@ -897,12 +913,8 @@ function conduct(argv, options = {}) {
         run.previous = 'Full verification failed. Diagnose the failed checks, fix the implementation and rerun tests.';
         // A budget-only task has no verification count. Three failures in a row with the same failing checks are no
         // progress; a failure without a diagnostic leaves the count as it was and never stops the task.
-        if (budgetOnly && checkDiagnostic) {
-          const d = checkDiagnostic;
-          const signature = hash(JSON.stringify([d.check, d.exitCode, d.category, d.locations, d.omitted]));
-          run.verifyStall = { signature, repeats: run.verifyStall?.signature === signature ? run.verifyStall.repeats + 1 : 1 };
-        }
-        const stalled = budgetOnly && run.verifyStall?.repeats >= 3;
+        if (budgetOnly && checkDiagnostic) run.verifyStall = failureStreak(run.verifyStall, checkDiagnostic);
+        const stalled = budgetOnly && run.verifyStall?.repeats >= STALL_THRESHOLD;
         if (!stalled) run.repairs++;
         if (run.automation) {
           remember(run, 'verification', run.previous, run.approval.code);
@@ -1049,7 +1061,18 @@ function conduct(argv, options = {}) {
         if (evidence.failed) {
           run.previous = 'Project check failed.';
           remember(run, 'checks', run.previous, code);
-          run.reviewHistory.at(-1).binding = bindDiagnostic(cwd, name, run, code, evidence.results.at(-1));
+          const diagnostic = evidence.results.at(-1);
+          run.reviewHistory.at(-1).binding = bindDiagnostic(cwd, name, run, code, diagnostic);
+          if (isBudgetOnly(run)) {
+            run.checkStall = failureStreak(run.checkStall, diagnostic);
+            if (run.checkStall.repeats >= STALL_THRESHOLD) {
+              // Keep this round open for a hand edit, a fresh check and its first review.
+              run.phase = 'blocked';
+              run.stopReason = 'stalled';
+              save();
+              break;
+            }
+          }
           if (counts.repairs >= counts.maxRepairs || !affordable(run, limits)) {
             run.phase = 'blocked';
             run.stopReason = counts.repairs >= counts.maxRepairs ? 'checks' : 'reserve';
@@ -1063,6 +1086,7 @@ function conduct(argv, options = {}) {
           save();
           continue;
         }
+        delete run.checkStall;
       }
     }
     const remaining = allowance(limits, run, role);
@@ -1128,9 +1152,9 @@ function conduct(argv, options = {}) {
     if (spec) run.specRounds.push(run.byRole.Architect.attempts);
     // Only a durable, validated reply can clear this reservation.
     if (role === 'Architect' && feedback) run.planningRepairs++;
-    // A budget-only plan repair has no count: the plan it starts from is kept to recognize a repair that changes nothing.
+    // Save every rejected input before dispatch, including plans that failed local validation.
     const planGuard = role === 'Architect' && Boolean(feedback) && isBudgetOnly(run);
-    if (planGuard) run.planStall = planFingerprint(changeDir);
+    if (planGuard) (run.rejectedPlans ??= []).push(planFingerprint(changeDir));
     run.phase = 'uncertain';
     run.reserved = role;
     const row = run.byRole?.[role];
@@ -1295,8 +1319,9 @@ function conduct(argv, options = {}) {
         }
       } else if (role === 'Architect') {
         run.previous = feedback === '' ? reply.summary : 'Planning check failed';
-        if (planGuard && planFingerprint(changeDir) === run.planStall) {
-          // The Architect left the plan as it was: no plan review is paid for it and no repair is asked again.
+        const revised = planGuard && planFingerprint(changeDir);
+        if (planGuard && run.rejectedPlans.includes(revised)) {
+          run.planStall = revised;
           run.phase = 'planning-blocked';
           run.stopReason = 'stalled';
         } else if (feedback && run.planningRepairs < maxPlanningRepairs(run)) {

@@ -5,7 +5,7 @@ import { CANONICAL_ROLE_TOKENS } from './project-knowledge.js';
 import { loadLearningInputs, scanLearning } from './learning.js';
 import { makeObservation, observationsWithMark, updateLearningCache, validObservations } from './learning-store.js';
 import { WORKFLOW_PHASES, markRunning, validName } from '../scripts/factory-status.mjs';
-import { checkBudget, checkedAgents, validateCharges } from '../scripts/factory-task-budget.mjs';
+import { checkBudget, checkedAgents, validateCharges, validVerificationAttempts } from '../scripts/factory-task-budget.mjs';
 
 const warning = 'Project learning unavailable. Check the private cache and project inputs.';
 const prefix = 'LEARNING_V1 ';
@@ -114,8 +114,7 @@ function workflowState(cwd, name) {
   if (!['Standard', 'Strict'].includes(state?.tier)
       || typeof state.identity !== 'string' || !/^(description|ticket):\s*\S/.test(state.identity)
       || typeof state.phase !== 'string' || !Object.hasOwn(WORKFLOW_PHASES, state.phase) || state.phase === 'quick'
-      || !Number.isSafeInteger(state.budget) || state.budget < 1
-      || !Number.isSafeInteger(state.attempts) || state.attempts < 0 || state.attempts > state.budget
+      || !validVerificationAttempts(state)
       || (state.triage !== undefined && state.triage?.effective !== state.tier) || !validProgress(state)) return null;
   checkBudget(state);
   checkedAgents(cwd, name, state);

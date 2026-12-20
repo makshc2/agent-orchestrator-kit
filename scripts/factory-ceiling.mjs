@@ -27,9 +27,13 @@ export function dueNotices(spentMicros, announced = []) {
 
 // The larger of the last charge of a role and the forecast of its Codex phase row, as `affordable` prices a code round.
 function charge(run, role, phase) {
-  const last = run.taskBudget?.charges?.findLast(c => c.role === role);
+  const budget = run.taskBudget;
+  const index = budget?.charges?.findLastIndex(c => c.role === role) ?? -1;
+  // Operator estimates are indexed by charge. Keep the provider's original null on the ledger.
+  const cost = index < 0 ? 0 : budget.charges[index].costMicros
+    ?? budget.operatorCosts?.find(entry => entry.index === index)?.costMicros ?? 0;
   const price = run.phasePlan?.rows?.find(row => row.phase === phase)?.forecastMicros;
-  return Math.max(last?.costMicros ?? 0, price ?? 0);
+  return Math.max(cost, price ?? 0);
 }
 
 // The price of the next round in USD micros. 0 means no price basis.
@@ -68,7 +72,8 @@ export function ceilingReport(run, limits) {
   const need = price === null ? null : 2 * price;
   let suggested = null;
   if (reason !== 'unknown-cost') {
-    suggested = need === null ? 2 * limits.costMicros
+    // A single call can already have spent twice the ceiling. A raise must exceed the spend.
+    suggested = need === null ? Math.max(2 * limits.costMicros, (Math.floor(spent / 1e6) + 1) * 1e6)
       : Math.ceil(Math.max(spent + need, limits.costMicros + 1e6) / 1e6) * 1e6;
   }
   return {

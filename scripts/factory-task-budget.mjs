@@ -273,6 +273,11 @@ export function createBudget(cwd, name, tier, config, budget = null, calls) {
   return snapshotOf(inputs, collectHistory(cwd, name, tier, config.profile.executors, calls));
 }
 
+// Only automatic budget-only tasks can exceed their verification forecast.
+export function validVerificationAttempts({ attempts, budget, prompt }) {
+  return count(attempts) && count(budget) && budget > 0 && (attempts <= budget || isBudgetOnly(prompt));
+}
+
 export function checkBudget(workflow) {
   if (!workflow || !Object.hasOwn(workflow, 'taskBudget')) return null;
   const snapshot = workflow.taskBudget;
@@ -290,8 +295,7 @@ export function checkBudget(workflow) {
   requireValid([1, 2, 3].includes(snapshot.version) && (snapshot.version >= 2 || !Object.hasOwn(inputs.config, 'mode'))
     && equal(snapshot, snapshotOf(inputs, history, snapshot.version)) && workflow.budget === snapshot.calculation.limits.verify);
   const { attempts, reservation, success } = workflow;
-  // A budget-only task has no verification count: its verify answer stays the forecast in workflow.budget.
-  requireValid(count(attempts) && (attempts <= workflow.budget || workflow.prompt?.automation?.budgetOnly === true));
+  requireValid(validVerificationAttempts(workflow));
   // Factory numbers are absolute within a plan. Only workflow attempts spend this budget.
   if (reservation !== undefined) {
     requireValid(attempts > 0 && success === undefined && count(reservation) && count(reservation + 1));

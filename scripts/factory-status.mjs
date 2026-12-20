@@ -1,4 +1,4 @@
-import { isBudgetOnly, retryCounts } from './factory-retries.mjs';
+import { isBudgetOnly, retryCounts, STALL_THRESHOLD } from './factory-retries.mjs';
 import { ceilingReport, isUnlimited } from './factory-ceiling.mjs';
 import { checkProgress, currentApproval } from './factory-cycle.mjs';
 import { statusMessages } from './factory-status-messages.mjs';
@@ -194,7 +194,8 @@ export function operatorStatus({
     unstable: ['Project check evidence is uncertain. Inspect before retrying.', 'Результат перевірки непевний. Перевірте його перед продовженням.'],
   })[agents.stopReason];
   const stalledCode = stop && agents.stopReason === 'stalled' && agents.automation?.budgetOnly === true;
-  const row = stalledCode ? fill(m.codeStalled, c.run) : Array.isArray(stop) ? stop[m === statusMessages.uk ? 1 : 0] : priorStop ? (m === statusMessages.uk
+  const stallMessage = agents?.checkStall?.repeats === STALL_THRESHOLD ? m.checkStalled : m.codeStalled;
+  const row = stalledCode ? fill(stallMessage, c.run) : Array.isArray(stop) ? stop[m === statusMessages.uk ? 1 : 0] : priorStop ? (m === statusMessages.uk
     ? 'Спроби виправлення вичерпано. Зауваження рев’юера не збережено. Потрібне незалежне рев’ю коду.'
     : 'Repair allowance exhausted. No review feedback was retained. Independent code review required.')
     : rejected ? (m === statusMessages.uk

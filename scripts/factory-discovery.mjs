@@ -6,7 +6,7 @@ import {
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { analysisConsent, normalizeLimits } from './factory-task-budget.mjs';
+import { analysisConsent, normalizeLimits, validVerificationAttempts } from './factory-task-budget.mjs';
 import { validateQuickCall } from './factory-phase-models.mjs';
 import { validJournal } from './factory-live.mjs';
 import { validateLanguage } from './factory-language.mjs';
@@ -81,8 +81,7 @@ function scan(cwd, withLive) {
     const workflow = read('workflows', file);
     check(workflow && typeof workflow.identity === 'string' && /^(ticket|description):\S/.test(workflow.identity)
       && ['Quick', 'Standard', 'Strict'].includes(workflow.tier)
-      && count(workflow.attempts) && count(workflow.budget) && workflow.budget > 0
-      && workflow.attempts <= workflow.budget && typeof workflow.reason === 'string'
+      && validVerificationAttempts(workflow) && typeof workflow.reason === 'string'
       && (workflow.prompt === undefined || object(workflow.prompt))
       && typeof workflow.phase === 'string' && Object.hasOwn(WORKFLOW_PHASES, workflow.phase)
       && (workflow.phase !== 'quick' || workflow.tier === 'Quick')

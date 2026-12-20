@@ -242,6 +242,8 @@ test('verify-same: three failed verifications with the same failure stop as stal
   const state = checkpointOf(p);
   assert.equal(state.stopReason, 'stalled');
   assert.equal(state.verifyStall.repeats, 3);
+  assert.equal(p.run(['status', '--json']).name, 'demo');
+  assert.equal(p.run(['status', '--live', '--json']).workflow.attempts, 3);
   assert.equal(state.approval, undefined);
   assert.match(state.previous, /Full verification failed/);
   assert.match(stopped.operator.operatorAction, /No progress/);

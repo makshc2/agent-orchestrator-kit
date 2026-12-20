@@ -144,3 +144,24 @@ test('due notices are the reached thresholds not announced yet, ascending', () =
   assert.deepEqual(dueNotices(usd(400), [25, 50, 100]), []);
   assert.deepEqual(dueNotices(null), []);
 });
+
+test('a large overrun without a round price suggests a ceiling above the spend', () => {
+  for (const spent of [20, 35, 35.01]) {
+    const r = run('review', [['Architect', spent]], { approvedDigest: undefined });
+    const report = ceilingReport(r, capped(10));
+    assert.ok(report.suggestedUsd > spent);
+    assert.equal(report.raiseUsd, report.suggestedUsd - 10);
+    assert.equal(pauseFor(r, capped(report.suggestedUsd)), null);
+  }
+});
+
+test('the round price includes estimates for the latest calls by charge index without changing evidence', () => {
+  const r = run('Implementer', [['Reviewer', null], ['Implementer', 0.01], ['Reviewer', null]]);
+  r.taskBudget.operatorCosts = [{ index: 0, costMicros: usd(0.02) }, { index: 2, costMicros: usd(9) }];
+  r.usage.costMicros = usd(9.03);
+  assert.equal(roundPrice(r, 'Implementer'), usd(9.01));
+  assert.equal(pauseFor(r, capped(10)), 'forecast');
+  assert.equal(r.taskBudget.charges[2].costMicros, null);
+  r.taskBudget.charges.push({ role: 'Reviewer', costMicros: 0 });
+  assert.equal(roundPrice(r, 'Reviewer'), 0);
+});
