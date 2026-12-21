@@ -4,7 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-- Pin OpenSpec 2.4.2 for development and migrate main specifications to strict validation. OpenSpec now requires Node.js ≥ 22.20.0. GitLab verification templates use Node 22. Existing consumer installations retain their own OpenSpec dependency and specs.
+## [0.30.0] - 2026-12-22
+
+### Changed
+
+- Pin OpenSpec 2.4.2 for kit development and recommend it for new projects. The setup instructions use project-scoped skills. Existing projects keep their OpenSpec dependency, configuration and specifications when running `update`.
+- Use Node.js 22.20.0 or later in the Node 22 series for GitHub Actions and Node 22 images for GitLab verification. OpenSpec 2.4.2 requires Node.js ≥ 22.20.0. The standalone kit CLI still supports Node.js ≥ 18.
+- Migrate 14 specifications to pass strict validation while preserving all 606 existing scenarios in those files.
 
 ## [0.29.0] - 2026-12-21
 

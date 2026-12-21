@@ -7,7 +7,9 @@ Universal AI agent orchestration kit for **Cursor**, **Claude Code**, **Amp Code
 
 ## What It Is
 
-**0.29.0** restores the standalone 0.26.0 workflow. The Factory commands from 0.27 and 0.28 have moved to the separate `agentik-factory` package. Finish active tasks on their original version before switching. Use separate project checkouts for each workflow because both manage project configuration and hooks.
+**0.30.0** uses OpenSpec 2.4.2 for development and recommends it for new projects. OpenSpec 2.4.2 requires Node.js ≥ 22.20.0. Running `agent-orchestrator-kit update` leaves your project's OpenSpec version and specifications unchanged.
+
+**Upgrading from 0.27 or 0.28?** Version 0.29.0 restored the standalone 0.26.0 workflow. The Factory commands moved to the separate `agentik-factory` package. Finish active tasks on their original version before switching. Use separate project checkouts for each workflow because both manage project configuration and hooks.
 
 A portable kit that installs a **role-separated AI pipeline** into any project:
 
