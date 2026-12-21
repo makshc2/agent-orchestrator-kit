@@ -83,7 +83,7 @@ Kit SHALL розповсюджувати `templates/.gitlab/agent-verify.yml` з
 #### Scenario: Fragment містить hidden base job
 
 - **WHEN** файл `.gitlab/agent-verify.yml` встановлено
-- **THEN** він містить hidden job `.agent-verify-base` з Node 20 image
+- **THEN** він містить hidden job `.agent-verify-base` з Node.js image версії >=22.20.0
 - **AND** містить concrete job `agent-verify` що extends base
 
 #### Scenario: Fragment detect package manager
