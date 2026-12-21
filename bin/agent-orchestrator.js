@@ -4240,7 +4240,7 @@ function printNextSteps(profile, projectDir, ci = 'github', specVerify = false) 
 
   if (!openspecReady) {
     lines.push(`  0. Install OpenSpec (required — kit does not install it):`);
-    lines.push(`     ${pc.cyan('npm i -D @fission-ai/openspec && npx openspec init')}`);
+    lines.push(`     ${pc.cyan('npm i -D -E @fission-ai/openspec@2.4.2 && npx openspec init --scope project')}`);
     lines.push(`     Then copy ${pc.cyan('openspec/config.yaml.example')} → ${pc.cyan('openspec/config.yaml')} if present`);
   } else {
     lines.push(`  0. OpenSpec detected ✓ — run ${pc.cyan('npx openspec validate --all --strict')} to verify`);

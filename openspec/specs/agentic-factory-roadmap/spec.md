@@ -45,7 +45,11 @@ Kit SHALL тримати роадмап розвитку до Agentic Factory я
 
 ### Requirement: Межі фаз 1–3
 
-Роадмап SHALL фіксувати скоуп кожної фази: Phase 1 (`add-factory-gates-and-mcp`) — локальний review-гейт на commit і встановлення `mcp.optional` інструментів патерном Figma-launcher-а з MCP-health у `status`, включно з VCS MCP для GitHub (особисті репо) і GitLab (робочі репо); Phase 2 (`add-factory-memory-and-skills`) — рішення в git як канон із Memory MCP як дзеркалом плюс машинний інвентар skills; Phase 3 (`add-cloud-agent-handoff`) — вимога, що артефакти сесії існують лише в git-tracked шляхах, з полем runtime у handoff.
+Роадмап SHALL фіксувати скоуп кожної фази: Phase 1 (`add-factory-gates-and-mcp`) — локальний review-гейт на commit і встановлення `mcp.optional` інструментів патерном Figma-launcher-а з MCP-health у `status`, включно з VCS MCP для GitHub (особисті репо) і GitLab (робочі репо); Phase 2 (`add-factory-memory-and-skills`) — рішення в git як канон із Memory MCP як дзеркалом плюс машинний інвентар skills.
+
+#### Scenario: Артефакти третьої фази
+- **WHEN** роадмап описує хмарний handoff
+- **THEN** Phase 3 (`add-cloud-agent-handoff`) — вимога, що артефакти сесії існують лише в git-tracked шляхах, з полем runtime у handoff.
 
 #### Scenario: Phase 1 закриває governance-розрив на commit
 

@@ -772,7 +772,7 @@ test('ci: GitLab fragment keeps the base and agent-verify jobs and adds an opt-i
     assert.ok(keys.includes(key), `${rel} defines ${key}`);
   }
   const base = doc['.agent-verify-base'];
-  assert.equal(base.image, 'node:20');
+  assert.equal(base.image, 'node:22');
   assert.ok(scriptText(base).includes('npx openspec validate --all --strict'));
   assert.ok(scriptText(base).includes('gate-check'));
 

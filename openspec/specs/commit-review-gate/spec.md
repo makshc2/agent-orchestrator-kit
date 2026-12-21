@@ -48,7 +48,12 @@ Kit SHALL постачати скрипт `scripts/pre-commit-gate-check.sh`, я
 
 ### Requirement: Гейт блокує commit коду без APPROVE і є no-op у MVP-режимі
 
-`gate-check` SHALL мати режим `--staged`, який перевіряє staged-зміни (`git diff --cached`) замість diff від `HEAD~1`. За `pipeline.require_spec_review: true` commit зі staged-змінами під `src/` без `review.md` з вердиктом APPROVE в активному change MUST завершуватися non-zero exit. За `require_spec_review: false` гейт MUST бути no-op (exit 0). Якщо staged-diff неможливо обчислити, гейт MUST пропускати з попередженням, а не блокувати. Режим `--staged` MUST використовувати той самий список pathspec `--src-glob` / `pipeline.src_glob` (через кому або пробіл), що й режим `--base`: staged-зміна під будь-яким елементом списку вважається зміною коду.
+`gate-check` SHALL мати режим `--staged`, який перевіряє staged-зміни (`git diff --cached`) замість diff від `HEAD~1`. За `pipeline.require_spec_review: true` commit зі staged-змінами під `src/` без `review.md` з вердиктом APPROVE в активному change MUST завершуватися non-zero exit. За `require_spec_review: false` гейт MUST бути no-op (exit 0). Якщо staged-diff неможливо обчислити, гейт MUST пропускати з попередженням, а не блокувати.
+
+#### Scenario: Єдині pathspec для staged і base
+
+- **WHEN** користувач задає перелік шляхів коду
+- **THEN** Режим `--staged` MUST використовувати той самий список pathspec `--src-glob` / `pipeline.src_glob` (через кому або пробіл), що й режим `--base`: staged-зміна під будь-яким елементом списку вважається зміною коду.
 
 #### Scenario: Commit без APPROVE відхиляється
 

@@ -2,7 +2,7 @@
 
 ### Requirement: Sync застосовує RENAMED Requirements
 
-`npx agent-orchestrator-kit archive <name> --sync` SHALL застосовувати секцію `## RENAMED Requirements` delta spec у форматі openspec (`- FROM: \`### Requirement: Old\`` / `- TO: \`### Requirement: New\``; дефіс і бектики необов’язкові) до `openspec/specs/<capability>/spec.md`: рядок заголовка `### Requirement: <from>` замінюється на `### Requirement: <to>`, тіло вимоги лишається. Перейменування MUST застосовуватись до REMOVED/MODIFIED/ADDED того самого delta, щоб MODIFIED із новим ім’ям знаходив вимогу. Delta лише з RENAMED SHALL рахуватись непорожньою і синхронізуватись. Якщо `<from>` відсутній у main spec або `<to>` уже існує, sync MUST відмовити з конфліктом `<capability>: RENAMED requirement not found in main spec: "<from>"` або `<capability>: RENAMED target already exists in main spec: "<to>"` і не переміщувати change. Суфікс `(was: …)` у заголовках MODIFIED MUST NOT трактуватись як перейменування.
+`npx agent-orchestrator-kit archive <name> --sync` SHALL застосовувати секцію `## RENAMED Requirements` delta spec у форматі openspec (`- FROM: \`### Requirement: Old\`` / `- TO: \`### Requirement: New\``; дефіс і бектики необов’язкові) до `openspec/specs/<capability>/spec.md`: рядок заголовка `### Requirement: <from>` замінюється на `### Requirement: <to>`, тіло вимоги лишається.
 
 #### Scenario: RENAMED-only delta перейменовує вимогу в main spec
 

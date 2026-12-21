@@ -15,7 +15,7 @@ jobs:
 
       - uses: actions/setup-node@v5
         with:
-          node-version: 22
+          node-version: '^22.20.0'
 
       - name: Detect package manager
         id: pm
@@ -112,7 +112,7 @@ jobs:
 
       - uses: actions/setup-node@v5
         with:
-          node-version: 22
+          node-version: '^22.20.0'
 
       - name: Install dependencies
         run: |

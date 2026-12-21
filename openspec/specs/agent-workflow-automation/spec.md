@@ -92,7 +92,11 @@ Evidence SHALL distinguish full, narrowed, skipped-no-command, not-run, failed a
 
 ### Requirement: Completion checks are explicit and bounded
 
-Completion enforcement SHALL apply only to an explicit genuine apply-completion intent bound to change/session/agent/task identity, where the task id is read from the exact session/agent binding. It SHALL check fresh verification evidence and a current semantic handoff receipt, never mark tasks, and request corrective follow-ups bounded by the retry limits of the completion retry requirement (one per work epoch, two per intent). It MUST bypass discussion, partial progress, pauses, cancellation, errors and manual stop; observe mode only reports findings.
+Completion enforcement SHALL apply only to an explicit genuine apply-completion intent bound to change/session/agent/task identity, where the task id is read from the exact session/agent binding. It SHALL check fresh verification evidence and a current semantic handoff receipt, never mark tasks, and request corrective follow-ups bounded by the retry limits of the completion retry requirement (one per work epoch, two per intent).
+
+#### Scenario: Bypass and observe mode
+- **WHEN** the system evaluates a session event for intervention
+- **THEN** completion enforcement MUST bypass discussion, partial progress, pauses, cancellation, errors and manual stop; observe mode only reports findings.
 
 #### Scenario: Stale evidence at completion
 - **WHEN** enforce mode receives explicit completion intent with stale evidence or handoff

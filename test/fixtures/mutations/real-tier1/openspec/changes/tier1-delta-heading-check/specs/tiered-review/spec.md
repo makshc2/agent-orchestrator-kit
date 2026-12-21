@@ -2,7 +2,7 @@
 
 ### Requirement: Скриптовий Tier 1 перед LLM-review
 
-Команда `npx agent-orchestrator-kit gate-check --review <name>` SHALL виконувати детерміновані перевірки: `openspec validate --strict --type change`, task-контракт-лінт, наявність секцій `Non-goals` і `Acceptance criteria` в proposal.md, наявність непорожніх ADDED/MODIFIED/REMOVED/RENAMED секцій у delta specs і перевірку заголовків delta проти main specs тим самим кодом, що й `archive --sync` (`planSpecSync`): кожен заголовок `### Requirement:` у MODIFIED і REMOVED та кожен `FROM:` у RENAMED MUST байт-у-байт існувати в `openspec/specs/<capability>/spec.md`, а кожен заголовок ADDED і кожен `TO:` у RENAMED MUST NOT там існувати. Порівняння точне, без толерантності до регістру чи пробілів, бо archive відмовить за тих самих умов. Кожен конфлікт SHALL потрапляти в `errors` тим самим рядком, який archive друкує як sync conflict (`<capability>: MODIFIED requirement not found in main spec: "<name>"`, `REMOVED requirement not found in main spec`, `ADDED requirement already exists in main spec`, `RENAMED requirement not found in main spec`, `RENAMED target already exists in main spec`). Capability без main spec приймає лише ADDED. Перевірка конфліктів в archive лишається чинною: main spec може змінитись між propose і archive. Команда `/opsx:review` MUST запускати Tier 1 до читання артефактів LLM-ом.
+Команда `npx agent-orchestrator-kit gate-check --review <name>` SHALL до LLM-review перевіряти change у strict-режимі, task-контракт, секції proposal, наявність delta та відповідність заголовків delta до main specs за правилами archive --sync.
 
 #### Scenario: Падіння Tier 1 завершує review без LLM-читання
 

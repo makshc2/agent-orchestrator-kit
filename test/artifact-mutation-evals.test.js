@@ -570,12 +570,12 @@ const NEIGHBOR_DELTA = `## MODIFIED Requirements
 
 ### Requirement: Sample modified requirement
 
-The system SHALL reject the new value.
+The system SHALL accept the sample value without recording it.
 
-#### Scenario: New value is rejected
+#### Scenario: Sample value is accepted
 
-- **WHEN** the new value is submitted
-- **THEN** the system rejects it
+- **WHEN** the sample value is submitted
+- **THEN** the system accepts it and does not record it
 `;
 
 // Stable order S01..S11, R01..R03 (the report keeps this order).

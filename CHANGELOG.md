@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- Pin OpenSpec 2.4.2 for development and migrate main specifications to strict validation. OpenSpec now requires Node.js ≥ 22.20.0. GitLab verification templates use Node 22. Existing consumer installations retain their own OpenSpec dependency and specs.
+
 ## [0.29.0] - 2026-12-21
 
 - Restore the standalone 0.26.0 orchestrator. Factory commands and their runtime are now maintained separately in agentik-factory.

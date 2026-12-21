@@ -6,7 +6,17 @@ cloud-agent-handoff — requirements merged from change add-cloud-agent-handoff.
 
 ### Requirement: Runtime сесії зафіксований у handoff.md
 
-`handoff.md` MUST містити секцію `## Runtime` з полями `runtime` (`local` або `cloud`) і `agent_id` (ідентифікатор або `none`). Persist-гілка CLI `npx agent-orchestrator-kit handoff <name>` і фінальний handoff команди `archive <name>` SHALL записувати цю секцію завжди. Значення runtime SHALL визначатися детермінованим пріоритетом: прапорець `--runtime <local|cloud>` → env `AOK_RUNTIME` → best-effort cloud-маркери середовища з однієї константи CLI → значення з наявної секції Runtime → `local`. Значення `agent_id` SHALL визначатися пріоритетом: `--agent-id` → env `AOK_AGENT_ID` → значення з наявної секції → `none`. Невалідне значення `--runtime` (не `local` і не `cloud`) MUST завершувати команду з помилкою. Інтерактивні питання для визначення runtime MUST NOT використовуватись.
+`handoff.md` MUST містити секцію `## Runtime` з полями `runtime` (`local` або `cloud`) і `agent_id` (ідентифікатор або `none`). Persist-гілка CLI `npx agent-orchestrator-kit handoff <name>` і фінальний handoff команди `archive <name>` SHALL записувати цю секцію завжди.
+
+#### Scenario: Пріоритет джерел runtime та agent_id
+
+- **WHEN** CLI визначає runtime і агента
+- **THEN** Значення runtime SHALL визначатися детермінованим пріоритетом: прапорець `--runtime <local|cloud>` → env `AOK_RUNTIME` → best-effort cloud-маркери середовища з однієї константи CLI → значення з наявної секції Runtime → `local`. Значення `agent_id` SHALL визначатися пріоритетом: `--agent-id` → env `AOK_AGENT_ID` → значення з наявної секції → `none`.
+
+#### Scenario: Помилка прапорця без інтерактивного запиту
+
+- **WHEN** CLI перевіряє runtime
+- **THEN** Невалідне значення `--runtime` (не `local` і не `cloud`) MUST завершувати команду з помилкою. Інтерактивні питання для визначення runtime MUST NOT використовуватись.
 
 #### Scenario: Persist пише runtime за прапорцем
 
@@ -39,7 +49,17 @@ cloud-agent-handoff — requirements merged from change add-cloud-agent-handoff.
 
 ### Requirement: Cloud-check верифікує git-стан артефактів change-у
 
-CLI SHALL надавати перевірку `npx agent-orchestrator-kit handoff <name> --cloud-check`, яка верифікує: (1) `git status --porcelain` не показує змінених або untracked шляхів під `openspec/changes/<name>/`; (2) поточна гілка має upstream і не має локальних комітів попереду upstream. Вердикт SHALL залежати від runtime, визначеного тим самим пріоритетним ланцюжком, що й у persist: при `runtime: cloud` невиконання будь-якої умови MUST завершувати команду з non-zero exit code і переліком проблемних шляхів або причин; при `runtime: local` ті самі знахідки SHALL виводитись як warning з exit 0. Помилка git-команд (немає upstream, detached HEAD) при cloud-runtime MUST трактуватись як фейл перевірки з підказкою, а не як crash CLI. Перевірка MUST NOT виконувати `git commit` чи `git push` самостійно.
+CLI SHALL надавати перевірку `npx agent-orchestrator-kit handoff <name> --cloud-check`, яка верифікує: (1) `git status --porcelain` не показує змінених або untracked шляхів під `openspec/changes/<name>/`; (2) поточна гілка має upstream і не має локальних комітів попереду upstream.
+
+#### Scenario: Різні коди виходу local та cloud
+
+- **WHEN** git-стан не відповідає вимогам
+- **THEN** Вердикт SHALL залежати від runtime, визначеного тим самим пріоритетним ланцюжком, що й у persist: при `runtime: cloud` невиконання будь-якої умови MUST завершувати команду з non-zero exit code і переліком проблемних шляхів або причин; при `runtime: local` ті самі знахідки SHALL виводитись як warning з exit 0.
+
+#### Scenario: Контрольована відмова без push
+
+- **WHEN** перевірка стикається з помилкою git
+- **THEN** Помилка git-команд (немає upstream, detached HEAD) при cloud-runtime MUST трактуватись як фейл перевірки з підказкою, а не як crash CLI. Перевірка MUST NOT виконувати `git commit` чи `git push` самостійно.
 
 #### Scenario: Cloud з незакоміченими артефактами падає
 
@@ -74,7 +94,12 @@ CLI SHALL надавати перевірку `npx agent-orchestrator-kit handof
 
 ### Requirement: Cloud-сесія закривається лише через commit, push і cloud-check
 
-Persist із `runtime: cloud` SHALL друкувати в stderr обов'язкові кроки закриття: додати `openspec/changes/<name>/` у git, закомітити, запушити і виконати `handoff <name> --cloud-check` з exit 0; stdout MUST лишатися чистим next-thread prompt-ом. Канонічний протокол Session Exit (rule `session-handoff.mdc`, skill `agent-orchestration`, субагент `session-handoff`) SHALL фіксувати: агент (local або cloud) пише артефакти сесії лише в git-tracked шляхи; закриття cloud-сесії без commit + push + зеленого cloud-check вважається неповним handoff-ом. Автоматичний запуск `git commit`/`git push` з CLI MUST NOT виконуватись.
+Persist із `runtime: cloud` SHALL друкувати в stderr обов'язкові кроки закриття: додати `openspec/changes/<name>/` у git, закомітити, запушити і виконати `handoff <name> --cloud-check` з exit 0; stdout MUST лишатися чистим next-thread prompt-ом.
+
+#### Scenario: Вимоги протоколу Session Exit
+
+- **WHEN** агент завершує сесію
+- **THEN** Канонічний протокол Session Exit (rule `session-handoff.mdc`, skill `agent-orchestration`, субагент `session-handoff`) SHALL фіксувати: агент (local або cloud) пише артефакти сесії лише в git-tracked шляхи; закриття cloud-сесії без commit + push + зеленого cloud-check вважається неповним handoff-ом. Автоматичний запуск `git commit`/`git push` з CLI MUST NOT виконуватись.
 
 #### Scenario: Persist у cloud друкує кроки закриття
 

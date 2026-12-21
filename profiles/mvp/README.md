@@ -19,8 +19,8 @@ npx agent-orchestrator-kit init --profile mvp --lang uk --name "My Demo"
 ## Recommended stack setup
 
 ```bash
-npm i -D @fission-ai/openspec
-npx openspec init
+npm i -D -E @fission-ai/openspec@2.4.2
+npx openspec init --scope project
 # copy openspec/config.yaml.example → openspec/config.yaml
 
 npx frontend-agent-skills install --agent all --yes

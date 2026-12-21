@@ -68,9 +68,25 @@ test('a 501-character MODIFIED requirement reaches main-spec validation with the
   });
 });
 
-test('CLI gate reports a projected MODIFIED length finding even when delta validation passes', () => {
+test('OpenSpec 2.4.2 rejects a growing MODIFIED description during strict change validation', {
+  skip: VERSION !== '2.4.2',
+}, () => {
   withProject((root) => {
     put(root, 'openspec/specs/auth/spec.md', PREFIX + req('Login', 'The system SHALL authenticate.'));
+    plan(root, '## MODIFIED Requirements\n\n' + req('Login', 'The system SHALL '.padEnd(501, 'x')));
+    const direct = spawnSync(process.execPath, [OPENSPEC, 'validate', 'update', '--strict', '--type', 'change', '--json'], {
+      cwd: root, encoding: 'utf-8', env: { ...process.env, OPENSPEC_TELEMETRY: '0' }, timeout: 15000,
+    });
+    assert.equal(direct.status, 1, direct.stdout + direct.stderr);
+    assert.ok(JSON.parse(direct.stdout).items[0].issues.some(({ level, message }) =>
+      level === 'WARNING' && /MODIFIED "Login".*500 characters/.test(message)), direct.stdout);
+  });
+});
+
+test('CLI gate reports a projected MODIFIED length finding even when delta validation passes', () => {
+  withProject((root) => {
+    // A shrinking description passes delta validation but still exceeds the main-spec limit.
+    put(root, 'openspec/specs/auth/spec.md', PREFIX + req('Login', 'The system SHALL '.padEnd(502, 'x')));
     plan(root, '## MODIFIED Requirements\n\n' + req('Login', 'The system SHALL '.padEnd(501, 'x')));
     put(root, 'openspec/changes/update/proposal.md', '# Update\n\n## Why\n\nCheck the requirement before it is merged into the main specification.\n\n## What Changes\n\n- Update authentication.\n\n## Non-goals\n\n- Other features.\n\n## Acceptance criteria\n\n- Valid specs.\n');
     put(root, 'openspec/changes/update/tasks.md', '- [ ] 1.1 Update login\n  Files: src/auth.js\n  Do: update login validation\n  Done-when: authentication tests pass\n');

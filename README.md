@@ -71,7 +71,7 @@ The `AGENTS.md` / `CLAUDE.md` files tell each IDE exactly what the roles are, so
 **🆕 New project:**
 
 ```bash
-npm i -D @fission-ai/openspec && npx openspec init
+npm i -D -E @fission-ai/openspec@2.4.2 && npx openspec init --scope project
 npx agent-orchestrator-kit@latest init --profile generic          # default: GitHub Actions CI
 ./scripts/sync-local-agent-skills.sh
 ```
@@ -101,12 +101,12 @@ This refreshes kit-managed files, installs `.agents/subagents/`, generates Amp `
 
 ### Prerequisites
 
-- Node.js ≥ 18
+- Node.js ≥ 22.20.0 for OpenSpec 2.4.2 and kit development. The standalone kit CLI still supports Node.js ≥ 18.
 - [OpenSpec](https://github.com/fission-ai/openspec) installed in the project:
 
 ```bash
-npm i -D @fission-ai/openspec
-npx openspec init
+npm i -D -E @fission-ai/openspec@2.4.2
+npx openspec init --scope project
 ```
 
 > **Important:** `agent-orchestrator-kit init` does **not** install OpenSpec automatically. Install OpenSpec first (or ensure it exists in the repo), then run kit init.
@@ -221,7 +221,7 @@ your-project/
 
 | What | How |
 |------|-----|
-| OpenSpec CLI | `npm i -D @fission-ai/openspec && npx openspec init` |
+| OpenSpec CLI | `npm i -D -E @fission-ai/openspec@2.4.2 && npx openspec init --scope project` |
 | Stack skills (Vue, JS, Vite) | `npx frontend-agent-skills install` for vue3 profile |
 | Project conventions | Create `.agents/project-conventions/SKILL.md` manually |
 | Domain specs | Live in `openspec/specs/` per project |
@@ -550,7 +550,7 @@ Deterministic Tier 1 of the review phase: strict OpenSpec validation, the task-c
 
 After change validation and heading checks pass, the gate builds a temporary copy of **all main specs**, overlays the planned delta sync, and runs `openspec validate --specs --strict --json` with the project's installed OpenSpec. The working specs stay untouched; the preview is removed on success and failure. Diagnostics identify specs **after delta sync** or **existing main specs outside this change**. This catches a long MODIFIED requirement and existing blockers before apply, instead of first discovering them at archive. The preview does not validate other active changes; archive still runs its final `--all --strict` check.
 
-**500 characters means one requirement description**, excluding its heading and scenarios. Write one behavior per requirement, examples and edge cases in scenarios, and implementation details in design/tasks. OpenSpec 1.14.1 made this finding a WARNING, which fails `--strict`; older versions such as 1.4.1 emit INFO. The kit preserves the installed validator's severity; INFO is printed in human-readable output and does not fail the gate. Keep strict enabled. Migrate existing long descriptions separately, preserving all behavior and scenarios; do not truncate them or expand an unrelated change to silence a warning. When the gate reports an existing blocker outside the change, report that blocker and the migration needed rather than repeatedly rewriting the current delta.
+**500 characters means one requirement description**, excluding its heading and scenarios. Write one behavior per requirement, examples and edge cases in scenarios, and implementation details in design/tasks. OpenSpec 2.4.2 reports a WARNING that fails `--strict` for long main descriptions. It also checks ADDED and growing MODIFIED descriptions during change validation. Older versions such as 1.4.1 emit INFO for long main descriptions. The kit preserves the installed validator's severity; INFO is printed in human-readable output and does not fail the gate. Keep strict enabled. Migrate existing long descriptions separately, preserving all behavior and scenarios; do not truncate them or expand an unrelated change to silence a warning. When the gate reports an existing blocker outside the change, report that blocker and the migration needed rather than repeatedly rewriting the current delta.
 
 It also measures `proposal.md`, `design.md`, `tasks.md` and the delta specs in bytes and reports `artifact budget: …` when `tasks.md` is over 60 000 B or their total is over 150 000 B, with the advice to split the change into slices. `pipeline.artifact_budget` sets the mode: `warn` (default) prints a warning and keeps the exit code, `strict` makes it an error (exit 1), `off` skips the measurement.
 
@@ -776,7 +776,7 @@ npx agent-orchestrator-kit update
 - `openspec/changes/`
 - Any project-conventions skills
 
-**Existing `openspec/config.yaml`:** `update` never touches it, and `init` skips `openspec/config.yaml.example` when `openspec/config.yaml` already exists (for example after `npx openspec init`). Add the proposal rule by hand, under `rules.proposal`, so `openspec instructions proposal` tells the architect about the Tier 1 headings:
+**Existing `openspec/config.yaml`:** `update` never touches it, and `init` skips `openspec/config.yaml.example` when `openspec/config.yaml` already exists (for example after `npx openspec init --scope project`). Add the proposal rule by hand, under `rules.proposal`, so `openspec instructions proposal` tells the architect about the Tier 1 headings:
 
 ```yaml
 rules:
@@ -789,7 +789,7 @@ rules:
 
 Double-quote every rule: an unquoted item that contains `: ` makes OpenSpec drop the whole list for that artifact, and an unquoted ` #` silently cuts the rule short (YAML reads the rest as a comment). A fresh `init --profile node` or `init --profile generic` installs `openspec/config.yaml.example` with these rules from `templates/openspec-config.yaml.example`; `init --force` overwrites an existing `openspec/config.yaml`.
 
-**OpenSpec version consistency:** pin a reviewed local version using `npm install --save-dev --save-exact @fission-ai/openspec@<version>`, commit the lockfile, and use `npm ci` in CI (or the equivalent frozen-lockfile install for your package manager). Avoid mixing a global CLI with a different local version. This kit's own development baseline stays pinned to 1.4.1; upgrading it and migrating existing main specs are separate work. The preview regression suite also supports checking another installed version via `AOK_TEST_OPENSPEC_MODULES=/path/to/node_modules node --test --test-concurrency=1 test/spec-preflight.test.js` without downloading packages during tests. Kit `update` distributes the new rules and skills, but does not upgrade OpenSpec or rewrite consumer specs/config.
+**OpenSpec version consistency:** pin a reviewed local version using `npm install --save-dev --save-exact @fission-ai/openspec@<version>`, commit the lockfile, and use `npm ci` in CI (or the equivalent frozen-lockfile install for your package manager). Avoid mixing a global CLI with a different local version. The kit pins OpenSpec 2.4.2 for development and CI. When upgrading a consumer, run `npx openspec validate --all --strict` and migrate long descriptions while preserving existing scenario names and behavior. The preview regression suite also supports checking another installed version via `AOK_TEST_OPENSPEC_MODULES=/path/to/node_modules node --test --test-concurrency=1 test/spec-preflight.test.js` without downloading packages during tests. Kit `update` distributes the new rules and skills, but does not upgrade OpenSpec or rewrite consumer specs/config.
 
 ### Upgrading from older versions
 

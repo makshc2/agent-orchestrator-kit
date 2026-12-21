@@ -6,7 +6,12 @@ Provide secure optional MCP setup, VCS-aware configuration, cross-IDE parity, an
 
 ### Requirement: Optional MCP ставляться патерном Figma-launcher-а
 
-Kit SHALL постачати stdio launcher-и `scripts/github-mcp-launcher.cjs`, `scripts/gitlab-mcp-launcher.cjs` і `scripts/browser-mcp-launcher.cjs` за наявним патерном Figma: gitignored env-файл (`.agents/github.local.env`, `.agents/gitlab.local.env`) + committed `.example` + launcher, що читає токен локально і передає його лише через process env. Setup- і status-команди MUST NOT друкувати значення токенів. Committed файли (examples, launcher-и) MUST NOT містити реальних токенів. Browser MCP SHALL працювати без токена і без env-файлу.
+Kit SHALL постачати stdio launcher-и `scripts/github-mcp-launcher.cjs`, `scripts/gitlab-mcp-launcher.cjs` і `scripts/browser-mcp-launcher.cjs` за наявним патерном Figma: gitignored env-файл (`.agents/github.local.env`, `.agents/gitlab.local.env`) + committed `.example` + launcher, що читає токен локально і передає його лише через process env. Setup- і status-команди MUST NOT друкувати значення токенів. Committed файли (examples, launcher-и) MUST NOT містити реальних токенів.
+
+#### Scenario: Запуск браузера без токена
+
+- **WHEN** користувач запускає Browser MCP
+- **THEN** Browser MCP SHALL працювати без токена і без env-файлу.
 
 #### Scenario: Launcher без токена падає з підказкою
 

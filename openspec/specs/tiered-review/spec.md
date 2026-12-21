@@ -6,7 +6,22 @@ tiered-review — requirements merged from change lean-pipeline-v2.
 
 ### Requirement: Скриптовий Tier 1 перед LLM-review
 
-Команда `npx agent-orchestrator-kit gate-check --review <name>` SHALL виконувати детерміновані перевірки: `openspec validate --strict --type change`, task-контракт-лінт, наявність секцій `Non-goals` і `Acceptance criteria` в proposal.md, наявність непорожніх ADDED/MODIFIED/REMOVED/RENAMED секцій у delta specs і перевірку заголовків delta проти main specs тим самим кодом, що й `archive --sync` (`planSpecSync`): кожен заголовок `### Requirement:` у MODIFIED і REMOVED та кожен `FROM:` у RENAMED MUST байт-у-байт існувати в `openspec/specs/<capability>/spec.md`, а кожен заголовок ADDED і кожен `TO:` у RENAMED MUST NOT там існувати. Порівняння точне, без толерантності до регістру чи пробілів, бо archive відмовить за тих самих умов. Кожен конфлікт SHALL потрапляти в `errors` тим самим рядком, який archive друкує як sync conflict (`<capability>: MODIFIED requirement not found in main spec: "<name>"`, `REMOVED requirement not found in main spec`, `ADDED requirement already exists in main spec`, `RENAMED requirement not found in main spec`, `RENAMED target already exists in main spec`). Capability без main spec приймає лише ADDED. Перевірка конфліктів в archive лишається чинною: main spec може змінитись між propose і archive. Команда `/opsx:review` MUST запускати Tier 1 до читання артефактів LLM-ом.
+Команда `npx agent-orchestrator-kit gate-check --review <name>` SHALL виконувати детерміновані перевірки: `openspec validate --strict --type change`, task-контракт-лінт, наявність секцій `Non-goals` і `Acceptance criteria` в proposal.md, наявність непорожніх ADDED/MODIFIED/REMOVED/RENAMED секцій у delta specs і перевірку заголовків delta проти main specs тим самим кодом, що й `archive --sync` (`planSpecSync`).
+
+#### Scenario: Точна відповідність назв
+
+- **WHEN** Tier 1 звіряє заголовки
+- **THEN** Кожен заголовок `### Requirement:` у MODIFIED і REMOVED та кожен `FROM:` у RENAMED MUST байт-у-байт існувати в `openspec/specs/<capability>/spec.md`, а кожен заголовок ADDED і кожен `TO:` у RENAMED MUST NOT там існувати. Порівняння точне, без толерантності до регістру чи пробілів, бо archive відмовить за тих самих умов.
+
+#### Scenario: Текст помилки синхронізації
+
+- **WHEN** перевірка виявляє конфлікт
+- **THEN** Кожен конфлікт SHALL потрапляти в `errors` тим самим рядком, який archive друкує як sync conflict (`<capability>: MODIFIED requirement not found in main spec: "<name>"`, `REMOVED requirement not found in main spec`, `ADDED requirement already exists in main spec`, `RENAMED requirement not found in main spec`, `RENAMED target already exists in main spec`).
+
+#### Scenario: Повторна перевірка під час archive
+
+- **WHEN** main spec відсутня або змінюється до archive
+- **THEN** Capability без main spec приймає лише ADDED. Перевірка конфліктів в archive лишається чинною: main spec може змінитись між propose і archive. Команда `/opsx:review` MUST запускати Tier 1 до читання артефактів LLM-ом.
 
 #### Scenario: Падіння Tier 1 завершує review без LLM-читання
 
@@ -48,7 +63,12 @@ tiered-review — requirements merged from change lean-pipeline-v2.
 
 ### Requirement: Вичерпний скан Tier 2 до вердикту
 
-Після проходження `gate-check --review` `spec-reviewer` MUST завершити повний LLM-чекліст Tier 2 і повний скан артефактів change (proposal.md, design.md, tasks.md, усі delta specs, згадані main specs і шляхи репозиторію) **до** запису вердикту в `review.md`. Він MUST NOT зупинятись на першому blocking-знаходженні. Один пункт чекліста ✗ усе одно SHALL давати `Verdict: REQUEST CHANGES`, але файл MUST перелічити **кожне** blocking-знаходження цього проходу. Косметичні зауваження MUST NOT потрапляти в Required Before Apply. Наявні вимоги «Скриптовий Tier 1 перед LLM-review» і «apply-notes.md при APPROVE» лишаються чинними; сценарій «Падіння Tier 1 завершує review без LLM-читання» MUST NOT змінюватись.
+Після проходження `gate-check --review` `spec-reviewer` MUST завершити повний LLM-чекліст Tier 2 і повний скан артефактів change (proposal.md, design.md, tasks.md, усі delta specs, згадані main specs і шляхи репозиторію) **до** запису вердикту в `review.md`. Він MUST NOT зупинятись на першому blocking-знаходженні. Один пункт чекліста ✗ усе одно SHALL давати `Verdict: REQUEST CHANGES`, але файл MUST перелічити **кожне** blocking-знаходження цього проходу.
+
+#### Scenario: Межі Required Before Apply
+
+- **WHEN** рев’юер класифікує зауваження
+- **THEN** Косметичні зауваження MUST NOT потрапляти в Required Before Apply. Наявні вимоги «Скриптовий Tier 1 перед LLM-review» і «apply-notes.md при APPROVE» лишаються чинними; сценарій «Падіння Tier 1 завершує review без LLM-читання» MUST NOT змінюватись.
 
 #### Scenario: Один ✗ не обрізає решту blocking
 
@@ -67,7 +87,17 @@ tiered-review — requirements merged from change lean-pipeline-v2.
 
 ### Requirement: Схема review.md на REQUEST CHANGES і повторному review
 
-Після Tier 2 будь-який `review.md` з `Verdict: REQUEST CHANGES` і будь-який повторний Tier 2 review MUST містити секції з цими заголовками (англійські імена в шаблонах): `Checklist`, `Findings`, `Required Before Apply`, `Previous findings`. У Findings SHALL бути відра Blocker, Major, Minor (або еквівалентні іменовані відра); порожні відра дозволені. Checklist MUST перелічити кожен пункт чекліста Tier 2 з ✓ або ✗. Заголовок `Previous findings` ALWAYS присутній після будь-якого Tier 2 проходу. Якщо попереднього `review.md` не було — тіло є літеральним рядком `none — first review cycle`. Якщо був — кожен попередній пункт Required Before Apply MUST з’явитись як `resolved` або `unresolved` з однорядковим evidence. Запис після падіння лише Tier 1 MUST містити рядок `**Source:** gate-check`, MUST перелічити помилки скрипта, MUST NOT мати секцію `## Checklist` і MUST NOT вимагати заповненого LLM-Checklist. Parent-запис цього T1 `review.md` є прийнятим винятком з вимоги pipeline-subagents «parent MUST NOT сама писати вердикт».
+Після Tier 2 будь-який `review.md` з `Verdict: REQUEST CHANGES` і будь-який повторний Tier 2 review MUST містити секції з цими заголовками (англійські імена в шаблонах): `Checklist`, `Findings`, `Required Before Apply`, `Previous findings`. У Findings SHALL бути відра Blocker, Major, Minor (або еквівалентні іменовані відра); порожні відра дозволені. Checklist MUST перелічити кожен пункт чекліста Tier 2 з ✓ або ✗.
+
+#### Scenario: Історія зауважень
+
+- **WHEN** Tier 2 звітує про попередні знахідки
+- **THEN** Заголовок `Previous findings` ALWAYS присутній після будь-якого Tier 2 проходу. Якщо попереднього `review.md` не було — тіло є літеральним рядком `none — first review cycle`. Якщо був — кожен попередній пункт Required Before Apply MUST з’явитись як `resolved` або `unresolved` з однорядковим evidence.
+
+#### Scenario: Формат відмови Tier 1
+
+- **WHEN** review завершується на Tier 1
+- **THEN** Запис після падіння лише Tier 1 MUST містити рядок `**Source:** gate-check`, MUST перелічити помилки скрипта, MUST NOT мати секцію `## Checklist` і MUST NOT вимагати заповненого LLM-Checklist. Parent-запис цього T1 `review.md` є прийнятим винятком з вимоги pipeline-subagents «parent MUST NOT сама писати вердикт».
 
 #### Scenario: T2 REQUEST CHANGES має всі обов'язкові секції
 
@@ -89,7 +119,17 @@ tiered-review — requirements merged from change lean-pipeline-v2.
 
 ### Requirement: Повнота повторного review і той самий клас дефекту
 
-Пізніший `/opsx:review` після існуючого `review.md` MUST трактувати попередній punch list як вхід: прочитати існуючий `review.md` перед overwrite, перенести punch list у Previous findings і все одно виконати повний чекліст плюс скан того самого класу дефекту в усіх артефактах. Клас дефекту для цього rescan — лише LLM-only, наприклад: інший таск, чий `Do:` не виконується без design.md; інша design-поведінка без вимоги в delta; інший drift proposal↔tasks; інший згаданий заголовок/шлях, якого немає. Класи Tier 1 (відсутня секція proposal, порожня підсекція delta, провал validate / task-contract) NEVER входять у same-class rescan Tier 2. Confirmation review після вичерпного propose MUST виконати ту саму повноту; він MUST NOT вважатись третім discovery-циклом, але MUST NOT зупинятись на першому новому leftover. Файл MUST NOT бути однопунктовим RC, який називає лише перший leftover і залишає інші знайдені blocking поза Required Before Apply.
+Пізніший `/opsx:review` після існуючого `review.md` MUST трактувати попередній punch list як вхід: прочитати існуючий `review.md` перед overwrite, перенести punch list у Previous findings і все одно виконати повний чекліст плюс скан того самого класу дефекту в усіх артефактах.
+
+#### Scenario: Класи дефектів Tier 2
+
+- **WHEN** рев’юер визначає межі повторного сканування
+- **THEN** Клас дефекту для цього rescan — лише LLM-only, наприклад: інший таск, чий `Do:` не виконується без design.md; інша design-поведінка без вимоги в delta; інший drift proposal↔tasks; інший згаданий заголовок/шлях, якого немає. Класи Tier 1 (відсутня секція proposal, порожня підсекція delta, провал validate / task-contract) NEVER входять у same-class rescan Tier 2.
+
+#### Scenario: Повнота confirmation review
+
+- **WHEN** рев’юер підтверджує виправлення
+- **THEN** Confirmation review після вичерпного propose MUST виконати ту саму повноту; він MUST NOT вважатись третім discovery-циклом, але MUST NOT зупинятись на першому новому leftover. Файл MUST NOT бути однопунктовим RC, який називає лише перший leftover і залишає інші знайдені blocking поза Required Before Apply.
 
 #### Scenario: Re-review переносить попередній punch list
 
@@ -109,7 +149,17 @@ tiered-review — requirements merged from change lean-pipeline-v2.
 
 ### Requirement: Перевірка заголовків conductor-ом після Tier 2
 
-Після звіту `spec-reviewer` conductor MUST перевірити `review.md` з `Verdict: REQUEST CHANGES`: наявні обов’язкові заголовки схеми і Checklist не порожній. Перед першим спавном conductor MUST зафіксувати, чи існував `review.md`, і передати цей факт плюс шлях до файла в spawn-промпт. Якщо перевірка падає, conductor MUST один раз переспавнити `spec-reviewer` з причиною відхилення і списком обов’язкових заголовків. Якщо другий файл знову неконформний, conductor MUST закрити сесію з `## Blocked`, назвати відсутні заголовки і поставити next command `/opsx:review <name>`; відхилений файл не є прийнятим вердиктом. Conductor MUST NOT сам редагувати `review.md`. Ця перевірка застосовується після Tier 2, не до T1-запису від gate-check. На APPROVE conductor і далі перевіряє наявність `apply-notes.md` і MUST NOT переписувати файли спеціаліста.
+Після звіту `spec-reviewer` conductor MUST перевірити `review.md` з `Verdict: REQUEST CHANGES`: наявні обов’язкові заголовки схеми і Checklist не порожній. Перед першим спавном conductor MUST зафіксувати, чи існував `review.md`, і передати цей факт плюс шлях до файла в spawn-промпт.
+
+#### Scenario: Єдина повторна спроба
+
+- **WHEN** conductor отримує неконформний файл
+- **THEN** Якщо перевірка падає, conductor MUST один раз переспавнити `spec-reviewer` з причиною відхилення і списком обов’язкових заголовків. Якщо другий файл знову неконформний, conductor MUST закрити сесію з `## Blocked`, назвати відсутні заголовки і поставити next command `/opsx:review <name>`; відхилений файл не є прийнятим вердиктом.
+
+#### Scenario: Межі редагування review.md
+
+- **WHEN** conductor обробляє результат Tier 2
+- **THEN** Conductor MUST NOT сам редагувати `review.md`. Ця перевірка застосовується після Tier 2, не до T1-запису від gate-check. На APPROVE conductor і далі перевіряє наявність `apply-notes.md` і MUST NOT переписувати файли спеціаліста.
 
 #### Scenario: Порожній Checklist після T2 блокує сесію
 
@@ -135,7 +185,12 @@ tiered-review — requirements merged from change lean-pipeline-v2.
 
 ### Requirement: Next command після REQUEST CHANGES є propose
 
-Після прийнятого (schema-conforming) `Verdict: REQUEST CHANGES` (Tier 1 або Tier 2) Session Exit next command SHALL бути `/opsx:propose <name>`. NEXT-AFTER-RC застосовується лише до прийнятого RC; відхилений неконформний файл не є прийнятим вердиктом і MUST NOT мапитись на `/opsx:propose`. Після другого неконформного T2 файла next command SHALL бути `/opsx:review <name>`. Він MUST NOT бути негайним `/opsx:review <name>` після прийнятого RC. Після `Verdict: APPROVE` next command SHALL лишатись `/opsx:apply <name>`. Шаблони `/opsx:review` MUST NOT вказувати «потім знову `/opsx:review`» як next command після прийнятого RC.
+Після прийнятого (schema-conforming) `Verdict: REQUEST CHANGES` (Tier 1 або Tier 2) Session Exit next command SHALL бути `/opsx:propose <name>`. NEXT-AFTER-RC застосовується лише до прийнятого RC; відхилений неконформний файл не є прийнятим вердиктом і MUST NOT мапитись на `/opsx:propose`.
+
+#### Scenario: Маршрут після прийняття чи відхилення вердикту
+
+- **WHEN** conductor обирає наступну команду залежно від вердикту
+- **THEN** Після другого неконформного T2 файла next command SHALL бути `/opsx:review <name>`. Він MUST NOT бути негайним `/opsx:review <name>` після прийнятого RC. Після `Verdict: APPROVE` next command SHALL лишатись `/opsx:apply <name>`. Шаблони `/opsx:review` MUST NOT вказувати «потім знову `/opsx:review`» як next command після прийнятого RC.
 
 #### Scenario: T2 RC веде в propose
 
@@ -152,7 +207,12 @@ tiered-review — requirements merged from change lean-pipeline-v2.
 
 ### Requirement: Метрика discovery loops не більше двох
 
-Шаблони kit (`templates/.agents/skills/agent-orchestration/SKILL.md` і `templates/AGENTS.md`) SHALL описувати health-метрику: Spec review discovery loops ≤ 2 — опційний цикл Tier 1 structural RC плюс один семантичний RC Tier 2. У skill точна форма рядка — `Spec review discovery loops: ≤ 2` (з двокрапкою; smoke regex MUST збігатися саме з цією формою). Confirmation `/opsx:review` з очікуваним APPROVE після вичерпного propose MUST NOT рахуватись discovery loop. Текст MUST NOT лишати «Spec review loops: ≤ 1» як ціль. Анти-патерн one-finding review loop SHALL бути названий у цих шаблонах. Після Request Changes skill MUST містити фразу `run `/opsx:propose <name>` to fix the punch list`.
+Шаблони kit (`templates/.agents/skills/agent-orchestration/SKILL.md` і `templates/AGENTS.md`) SHALL описувати health-метрику: Spec review discovery loops ≤ 2 — опційний цикл Tier 1 structural RC плюс один семантичний RC Tier 2. У skill точна форма рядка — `Spec review discovery loops: ≤ 2` (з двокрапкою; smoke regex MUST збігатися саме з цією формою). Confirmation `/opsx:review` з очікуваним APPROVE після вичерпного propose MUST NOT рахуватись discovery loop.
+
+#### Scenario: Формулювання цілі та анти-патерн
+
+- **WHEN** шаблони описують цикли review
+- **THEN** Текст MUST NOT лишати «Spec review loops: ≤ 1» як ціль. Анти-патерн one-finding review loop SHALL бути названий у цих шаблонах. Після Request Changes skill MUST містити фразу `run `/opsx:propose <name>` to fix the punch list`.
 
 #### Scenario: Skill більше не цілить ≤ 1 discovery loop
 
@@ -164,7 +224,32 @@ tiered-review — requirements merged from change lean-pipeline-v2.
 
 ### Requirement: Propose проганяє Tier 1 до handoff на review
 
-Команда `templates/.agents/commands/opsx-propose.md` і skill `templates/.agents/skills/openspec-propose/SKILL.md` MUST вимагати: після звіту `spec-architect` conductor сам запускає `npx agent-orchestrator-kit gate-check --review <name>` (Tier 1 pre-gate); рядок `**Gate:**` у звіті архітектора лише інформаційний і його не замінює, хоч би яке значення мав (зокрема `not run` чи відсутній рядок). Якщо exit ≠ 0, conductor MUST один раз переспавнити `spec-architect` з повним списком помилок gate-check (targeted fix) і MUST запустити gate-check повторно. Якщо exit усе ще ≠ 0, conductor MUST закрити сесію з `## Blocked`, перелічити помилки gate-check, що лишились, і поставити next command `/opsx:propose <name>`. Handoff на `/opsx:review <name>` без exit 0 MUST NOT відбуватись: рядок Prompt у розділі **Output** обох файлів і перший рядок промпта в Session Exit команди MUST пропонувати `/opsx:review <name>` лише після exit 0, а інакше — `## Blocked` і `/opsx:propose <name>`. Правило SHALL діяти однаково для першого propose, re-propose після Tier 2 REQUEST CHANGES і structure-only re-propose після T1-only REQUEST CHANGES (рядок `**Source:** gate-check` без `## Checklist`). Conductor MUST NOT сам виправляти proposal/design/specs/tasks за помилками gate-check. Стан «є `proposal.md`, немає `review.md`, gate-check exit ≠ 0» після `## Blocked` MUST маршрутизуватись на `/opsx:propose <name>` і в `openspec-guide` (MODIFIED-вимога pipeline-subagents «openspec-guide маршрутизує REQUEST CHANGES на propose»). `/opsx:quick` не має окремої propose-сесії і цей pre-gate не отримує; свій Tier 1 він запускає за вимогою «Quick проходить легке рев'ю, коли review обов'язковий». Pre-gate є адитивним: вимога «Скриптовий Tier 1 перед LLM-review» лишається чинною, і `/opsx:review` MUST і далі сам запускати Tier 1 до читання артефактів LLM-ом; вимога «Метрика discovery loops не більше двох» і рядок `Spec review discovery loops: ≤ 2` не змінюються; логіка, regex і вивід `gate-check --review` не змінюються.
+Команда `templates/.agents/commands/opsx-propose.md` і skill `templates/.agents/skills/openspec-propose/SKILL.md` MUST вимагати: після звіту `spec-architect` conductor сам запускає `npx agent-orchestrator-kit gate-check --review <name>` (Tier 1 pre-gate); рядок `**Gate:**` у звіті архітектора лише інформаційний і його не замінює, хоч би яке значення мав (зокрема `not run` чи відсутній рядок).
+
+#### Scenario: Повторний запуск архітектора
+
+- **WHEN** pre-gate повертає помилки
+- **THEN** Якщо exit ≠ 0, conductor MUST один раз переспавнити `spec-architect` з повним списком помилок gate-check (targeted fix) і MUST запустити gate-check повторно. Якщо exit усе ще ≠ 0, conductor MUST закрити сесію з `## Blocked`, перелічити помилки gate-check, що лишились, і поставити next command `/opsx:propose <name>`.
+
+#### Scenario: Умова передачі на рев’ю
+
+- **WHEN** conductor формує підказку для наступної сесії
+- **THEN** Handoff на `/opsx:review <name>` без exit 0 MUST NOT відбуватись: рядок Prompt у розділі **Output** обох файлів і перший рядок промпта в Session Exit команди MUST пропонувати `/opsx:review <name>` лише після exit 0, а інакше — `## Blocked` і `/opsx:propose <name>`.
+
+#### Scenario: Однаковий pre-gate для всіх режимів propose
+
+- **WHEN** conductor повторює propose
+- **THEN** Правило SHALL діяти однаково для першого propose, re-propose після Tier 2 REQUEST CHANGES і structure-only re-propose після T1-only REQUEST CHANGES (рядок `**Source:** gate-check` без `## Checklist`). Conductor MUST NOT сам виправляти proposal/design/specs/tasks за помилками gate-check.
+
+#### Scenario: Маршрут після невдалого pre-gate
+
+- **WHEN** guide маршрутизує заблоковану зміну
+- **THEN** Стан «є `proposal.md`, немає `review.md`, gate-check exit ≠ 0» після `## Blocked` MUST маршрутизуватись на `/opsx:propose <name>` і в `openspec-guide` (MODIFIED-вимога pipeline-subagents «openspec-guide маршрутизує REQUEST CHANGES на propose»).
+
+#### Scenario: Незалежність перевірок quick та review
+
+- **WHEN** команда запускає власну перевірку Tier 1
+- **THEN** `/opsx:quick` не має окремої propose-сесії і цей pre-gate не отримує; свій Tier 1 він запускає за вимогою «Quick проходить легке рев'ю, коли review обов'язковий». Pre-gate є адитивним: вимога «Скриптовий Tier 1 перед LLM-review» лишається чинною, і `/opsx:review` MUST і далі сам запускати Tier 1 до читання артефактів LLM-ом; вимога «Метрика discovery loops не більше двох» і рядок `Spec review discovery loops: ≤ 2` не змінюються; логіка, regex і вивід `gate-check --review` не змінюються.
 
 #### Scenario: Відсутня Acceptance criteria виправляється в тій самій propose-сесії
 
@@ -201,7 +286,12 @@ tiered-review — requirements merged from change lean-pipeline-v2.
 
 ### Requirement: Шаблонні умови виходу Architect включають Tier 1 pre-gate
 
-Шаблони kit, що описують умови виходу propose, MUST називати `gate-check --review` як pre-gate перед handoff на review:
+Шаблони kit, що описують умови виходу propose, MUST називати `gate-check --review` як pre-gate перед handoff на review.
+
+#### Scenario: Покриття шаблонів та README
+
+- **WHEN** перевіряють точки виходу propose
+- **THEN** вимога діє в усіх наведених місцях
 - розділ `### propose → review` у `templates/.agents/skills/agent-orchestration/SKILL.md`: команда `npx agent-orchestrator-kit gate-check --review <name>` з вимогою exit 0, один re-spawn `spec-architect` і вихід `## Blocked` з `/opsx:propose <name>`;
 - Orchestration Checklist того ж skill;
 - абзац «Quality gates:» у `templates/AGENTS.md`;
@@ -209,7 +299,10 @@ tiered-review — requirements merged from change lean-pipeline-v2.
 - рядок CLI ↔ Cursor для `/opsx:propose` у `templates/.agents/skills/openspec-howto/SKILL.md`;
 - блок **Exit gate:** розділу Role 2 Architect у `README.md`.
 
-`templates/AGENTS.md` MUST лишатись коротшим за 4000 символів. `test/smoke.test.js` SHALL асертити `gate-check --review` у `opsx-propose.md`, у `openspec-propose/SKILL.md` і у зрізі skill між `### propose → review` та `### review → apply`. Для skill потрібен саме зріз: whole-file match хибно-позитивний через рядок маршрутизації `/opsx:review`.
+#### Scenario: Перевірка конкретного розділу skill
+
+- **WHEN** smoke-тест перевіряє шаблони
+- **THEN** `templates/AGENTS.md` MUST лишатись коротшим за 4000 символів. `test/smoke.test.js` SHALL асертити `gate-check --review` у `opsx-propose.md`, у `openspec-propose/SKILL.md` і у зрізі skill між `### propose → review` та `### review → apply`. Для skill потрібен саме зріз: whole-file match хибно-позитивний через рядок маршрутизації `/opsx:review`.
 
 #### Scenario: Skill називає pre-gate в умовах виходу Architect
 
@@ -226,7 +319,22 @@ tiered-review — requirements merged from change lean-pipeline-v2.
 
 ### Requirement: Tier 1 попереджає про бюджет розміру артефактів
 
-Команда `gate-check --review <name>` SHALL міряти в байтах `proposal.md`, `design.md`, `tasks.md` і всі delta specs change (інші файли change не рахуються) і SHALL повідомляти про перевищення двох стартових порогів: `tasks.md` більше 60 000 B і сума цих файлів більше 150 000 B (порівняння строге `>`). Кожне повідомлення MUST містити виміряне значення, ліміт і пораду розбити change на зрізи, кожен у бюджет. Режим задає `pipeline.artifact_budget: warn|strict|off` у `.agents/orchestrator.yaml` (відсутнє або невідоме значення — `warn`): `warn` SHALL друкувати повідомлення як warnings без зміни exit code, `strict` SHALL додавати їх до `errors` (exit 1), `off` SHALL не міряти і не друкувати нічого. CLI MUST читати цей ключ тим самим рядковим reader-ом, що й решту `pipeline.*` (як `pipeline.archive_after_merge`): лише як прямий дочірній ключ top-level блоку `pipeline:`; рядки-коментарі і той самий ключ під іншою секцією MUST NOT впливати на результат; файл без блоку `pipeline:` читається попереднім regex-fallback-ом (перше входження ключа); невалідне значення, відсутній ключ і відсутній файл дають `warn`. Шаблон `templates/orchestrator.yaml` SHALL містити `artifact_budget: warn` у блоці `pipeline:`. Формат `gate-check --review --json` MUST лишатись `{pass, errors}`.
+Команда `gate-check --review <name>` SHALL міряти в байтах `proposal.md`, `design.md`, `tasks.md` і всі delta specs change (інші файли change не рахуються) і SHALL повідомляти про перевищення двох стартових порогів: `tasks.md` більше 60 000 B і сума цих файлів більше 150 000 B (порівняння строге `>`). Кожне повідомлення MUST містити виміряне значення, ліміт і пораду розбити change на зрізи, кожен у бюджет.
+
+#### Scenario: Режими бюджету артефактів
+
+- **WHEN** зміна перевищує бюджет
+- **THEN** Режим задає `pipeline.artifact_budget: warn|strict|off` у `.agents/orchestrator.yaml` (відсутнє або невідоме значення — `warn`): `warn` SHALL друкувати повідомлення як warnings без зміни exit code, `strict` SHALL додавати їх до `errors` (exit 1), `off` SHALL не міряти і не друкувати нічого.
+
+#### Scenario: Розпізнавання ключа конфігурації
+
+- **WHEN** CLI читає конфігурацію бюджету
+- **THEN** CLI MUST читати цей ключ тим самим рядковим reader-ом, що й решту `pipeline.*` (як `pipeline.archive_after_merge`): лише як прямий дочірній ключ top-level блоку `pipeline:`; рядки-коментарі і той самий ключ під іншою секцією MUST NOT впливати на результат; файл без блоку `pipeline:` читається попереднім regex-fallback-ом (перше входження ключа); невалідне значення, відсутній ключ і відсутній файл дають `warn`.
+
+#### Scenario: Значення за замовчуванням і формат JSON
+
+- **WHEN** перевіряють інтерфейс бюджетів
+- **THEN** Шаблон `templates/orchestrator.yaml` SHALL містити `artifact_budget: warn` у блоці `pipeline:`. Формат `gate-check --review --json` MUST лишатись `{pass, errors}`.
 
 #### Scenario: warn попереджає про завеликий change
 
@@ -263,7 +371,32 @@ tiered-review — requirements merged from change lean-pipeline-v2.
 
 ### Requirement: review.md schema gate
 
-Команда `gate-check --review-md <name>` SHALL детерміновано перевіряти `openspec/changes/<name>/review.md` за схемою `/opsx:review` і завершуватись exit 1 з переліком помилок, інакше exit 0; з `--json` SHALL друкувати `{pass, errors[]}`. Перевірки: файл існує; у ньому рівно один рядок `Verdict:` (та сама регулярка, що в `parseReviewVerdict`; другий збіг є помилкою) зі значенням, що починається з APPROVE або REQUEST CHANGES (без урахування регістру, суфікс на кшталт `✓` дозволений); для Tier 1 запису (рядок точно `**Source:** gate-check` і немає заголовка Checklist) вердикт MUST бути REQUEST CHANGES, інших перевірок немає; інакше (Tier 2) MUST бути заголовок `Previous findings`; для REQUEST CHANGES MUST бути непорожні `Checklist`, `Findings` з відрами Blocker, Major, Minor і `Required Before Apply`; для APPROVE MUST існувати `apply-notes.md` не довший за 20 рядків. Заголовки порівнюються без урахування регістру і рівня, відро Findings може бути й рядком `**Blocker**`, додаткові секції дозволені й не перевіряються. Ім'я, що не є безпечним ім'ям change, і відсутній `openspec/changes/<name>/` SHALL давати exit 1 з помилкою `invalid change name: <name>` або `change not found: <name>`. Після звіту `spec-reviewer` команда `/opsx:review` MUST звірити `Verdict:` у `review.md` з вердиктом зі звіту і запустити цей режим замість ручної перевірки заголовків: exit ≠ 0 відхиляє файл (conductor MUST NOT його переписувати), далі один re-spawn зі списком помилок скрипта і списком обов'язкових заголовків, а після другої відмови `## Blocked` і next command `/opsx:review <name>`; T1-запис parent-а не перевіряється. `spec-reviewer` MUST записувати `review.md` так, щоб цей режим проходив; приклад APPROVE `review.md` в `opsx-review.md` MUST містити розділ `Previous findings` (літерал `none — first review cycle`), щоб скопійований зразок проходив. Наявна вимога «Перевірка заголовків conductor-ом після Tier 2» лишається чинною: скрипт є способом цієї перевірки.
+Команда `gate-check --review-md <name>` SHALL детерміновано перевіряти `openspec/changes/<name>/review.md` за схемою `/opsx:review` і завершуватись exit 1 з переліком помилок, інакше exit 0; з `--json` SHALL друкувати `{pass, errors[]}`.
+
+#### Scenario: Єдиний вердикт і виняток Tier 1
+
+- **WHEN** гейт перевіряє вердикт і джерело
+- **THEN** Перевірки: файл існує; у ньому рівно один рядок `Verdict:` (та сама регулярка, що в `parseReviewVerdict`; другий збіг є помилкою) зі значенням, що починається з APPROVE або REQUEST CHANGES (без урахування регістру, суфікс на кшталт `✓` дозволений); для Tier 1 запису (рядок точно `**Source:** gate-check` і немає заголовка Checklist) вердикт MUST бути REQUEST CHANGES, інших перевірок немає.
+
+#### Scenario: Заголовки та додаткові файли Tier 2
+
+- **WHEN** гейт перевіряє секції Tier 2
+- **THEN** Для Tier 2 MUST бути заголовок `Previous findings`; для REQUEST CHANGES MUST бути непорожні `Checklist`, `Findings` з відрами Blocker, Major, Minor і `Required Before Apply`; для APPROVE MUST існувати `apply-notes.md` не довший за 20 рядків. Заголовки порівнюються без урахування регістру і рівня, відро Findings може бути й рядком `**Blocker**`, додаткові секції дозволені й не перевіряються.
+
+#### Scenario: Невалідна назва або відсутній каталог
+
+- **WHEN** гейт не може знайти зміну
+- **THEN** Ім'я, що не є безпечним ім'ям change, і відсутній `openspec/changes/<name>/` SHALL давати exit 1 з помилкою `invalid change name: <name>` або `change not found: <name>`.
+
+#### Scenario: Відхилення звіту за результатом скрипта
+
+- **WHEN** conductor звіряє звіт із файлом
+- **THEN** Після звіту `spec-reviewer` команда `/opsx:review` MUST звірити `Verdict:` у `review.md` з вердиктом зі звіту і запустити цей режим замість ручної перевірки заголовків: exit ≠ 0 відхиляє файл (conductor MUST NOT його переписувати), далі один re-spawn зі списком помилок скрипта і списком обов'язкових заголовків, а після другої відмови `## Blocked` і next command `/opsx:review <name>`; T1-запис parent-а не перевіряється.
+
+#### Scenario: Валідний приклад APPROVE
+
+- **WHEN** автор формує зразок для спеціаліста
+- **THEN** `spec-reviewer` MUST записувати `review.md` так, щоб цей режим проходив; приклад APPROVE `review.md` в `opsx-review.md` MUST містити розділ `Previous findings` (літерал `none — first review cycle`), щоб скопійований зразок проходив. Наявна вимога «Перевірка заголовків conductor-ом після Tier 2» лишається чинною: скрипт є способом цієї перевірки.
 
 #### Scenario: Конформні Tier 2 і Tier 1 файли проходять
 
@@ -305,21 +438,35 @@ tiered-review — requirements merged from change lean-pipeline-v2.
 
 ### Requirement: Quick проходить легке рев'ю, коли review обов'язковий
 
-Команда `templates/.agents/commands/opsx-quick.md` MUST читати `pipeline.require_spec_review` (відсутній файл чи ключ означає `true`). Якщо значення `false`, quick MUST NOT запускати review. Якщо `true`, quick MUST у тій самій сесії між validate і apply:
+Команда `templates/.agents/commands/opsx-quick.md` MUST читати `pipeline.require_spec_review` (відсутній файл чи ключ означає `true`). Якщо значення `false`, quick MUST NOT запускати review.
+
+#### Scenario: Послідовність команд quick
+
+- **WHEN** quick потребує review
+- **THEN** Якщо `true`, quick MUST у тій самій сесії між validate і apply:
 - запустити `npx agent-orchestrator-kit gate-check --review <name>`; за exit ≠ 0 один раз переспавнити `spec-architect` з усіма помилками і повторити запуск;
 - заспавнити `spec-reviewer` у quick-режимі, тобто згадати `/opsx:quick` у spawn-промпті;
 - запустити `npx agent-orchestrator-kit gate-check --review-md <name>`, який має завершитись з exit 0.
 
-Parent MUST NOT пропускати цей крок і MUST NOT сам писати `review.md`. REQUEST CHANGES дає один повторний цикл architect → reviewer. Якщо після нього лишається REQUEST CHANGES або Tier 1 і далі падає, сесія MUST закриватись з `## Blocked` і next command `/opsx:propose <name>`.
+#### Scenario: Ліміт повторних спроб quick
 
-Інструкція `templates/.agents/subagents/spec-reviewer.md` MUST описувати quick-режим:
+- **WHEN** перевірка quick виявляє проблеми
+- **THEN** Parent MUST NOT пропускати цей крок і MUST NOT сам писати `review.md`. REQUEST CHANGES дає один повторний цикл architect → reviewer. Якщо після нього лишається REQUEST CHANGES або Tier 1 і далі падає, сесія MUST закриватись з `## Blocked` і next command `/opsx:propose <name>`.
+
+#### Scenario: Критерії вердикту quick
+
+- **WHEN** спеціаліст отримує завдання quick
+- **THEN** Інструкція `templates/.agents/subagents/spec-reviewer.md` MUST описувати quick-режим:
 - той самий LLM-only checklist і ті самі правила читання;
 - REQUEST CHANGES лише за Blocker: таск не виконується з Files/Do/Done-when, конфлікт із main spec, delta суперечить таскам;
 - Major і Minor ідуть в `apply-notes.md` і `**Risks:**`;
 - рядок `**Mode:** quick` під вердиктом;
 - схема `review.md` і правило `apply-notes.md` (не більше 20 рядків) не змінюються.
 
-Такий `review.md` є справжнім Tier 2 записом, тому CI-гейт і archive Gate 1 приймають quick-зміну без жодних обходів. Логіка `gate-check` не змінюється.
+#### Scenario: Сумісність quick зі стандартними перевірками
+
+- **WHEN** quick проходить гейт CI та archive
+- **THEN** Такий `review.md` є справжнім Tier 2 записом, тому CI-гейт і archive Gate 1 приймають quick-зміну без жодних обходів. Логіка `gate-check` не змінюється.
 
 #### Scenario: Quick у профілі з обов'язковим review пише справжній review.md
 

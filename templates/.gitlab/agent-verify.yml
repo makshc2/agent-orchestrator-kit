@@ -1,5 +1,5 @@
 .agent-verify-base:
-  image: node:20
+  image: node:22
   variables:
     GIT_DEPTH: 0
   before_script:

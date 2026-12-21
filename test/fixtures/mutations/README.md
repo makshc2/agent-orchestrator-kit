@@ -36,7 +36,7 @@ not the default `warn` configuration.
 
 - Source commit: `046e5f3e6955493b3857b3487bd344c16582c67f`
 - Source archive path: `openspec/changes/archive/2026-10-02-tier1-delta-heading-check/`
-- Copied unchanged into `real-tier1/openspec/changes/tier1-delta-heading-check/`
+- Originally copied into `real-tier1/openspec/changes/tier1-delta-heading-check/`
   (via `git show <commit>:<path>` once, when the fixture was prepared):
   - `proposal.md`
   - `design.md`
@@ -44,11 +44,16 @@ not the default `warn` configuration.
   - `specs/tiered-review/spec.md`
   - `specs/lean-archive/spec.md`
 - Main specs in `real-tier1/openspec/specs/`, taken from the same commit:
-  - `tiered-review/spec.md` — byte-for-byte copy of `openspec/specs/tiered-review/spec.md`.
+  - `tiered-review/spec.md` — based on `openspec/specs/tiered-review/spec.md`.
   - `lean-archive/spec.md` — copy of `openspec/specs/lean-archive/spec.md` with the
     whole `### Requirement: Sync застосовує RENAMED Requirements` block removed.
 
 ### Adaptations
+
+- For OpenSpec 2.4.2, the frozen main and delta specs use short descriptions
+  for requirements over 500 characters. The snapshot retains the headings
+  and scenarios exercised by the mutations. The synthetic MODIFIED scenario
+  keeps its original name when adding the recording behavior.
 
 - The change folder is named `tier1-delta-heading-check` (no date prefix).
 - The `Sync застосовує RENAMED Requirements` block is removed from the

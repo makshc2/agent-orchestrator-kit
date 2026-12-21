@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "change": "upgrade-openspec-2-4-2",
+  "seq": 7,
+  "savedAt": "2026-12-21T22:44:05.398Z",
+  "role": null,
+  "done": "725/725 tests, strict validation 28/28, Tier 1 and Tier 2 passed",
+  "blocked": "",
+  "next": "Archive after merge",
+  "task": "3.1",
+  "decisions": [],
+  "snapshot": {
+    "tasks": {
+      "total": 7,
+      "done": 7
+    },
+    "review": "APPROVE",
+    "head": "e974f29c8e4831d6db60aca5a4070675ffaf61a6",
+    "handoffSha256": null
+  },
+  "contentDigest": "a2a0ea5338fd0b4d79f626879fea9baf5a2bc08f5f9f4097380c0c1265783c01",
+  "digest": "d77d50c1c8fffaf68b4c56a72c719fbf902c449f4fd321b1abc3f11f1dba17ce"
+}

@@ -14,7 +14,7 @@
 #   GITLAB_VERIFIER_TOKEN — Project token with api scope (masked)
 # ──────────────────────────────────────────────────────────────
 .spec-verify-base:
-  image: node:20
+  image: node:22
   script:
     - apt-get update -qq && apt-get install -y -qq python3 curl git > /dev/null
     - npm install -g @sourcegraph/amp@latest

@@ -183,7 +183,7 @@ GET /api/v1/...
 
 Це довжина опису **однієї вимоги** між `### Requirement:` і першим `#### Scenario:`, а не всього spec-файла. Заголовок і сценарії не рахуються. Нова вимога описує одну поведінку; приклади та крайові випадки йдуть у сценарії, деталі реалізації — у design.md/tasks.md.
 
-У OpenSpec 1.14.1 перевищення стало WARNING замість INFO, тому `--strict` почав його блокувати. Перевірка change і main specs має різний scope: довгий MODIFIED може пройти як delta та впасти після sync. Використовуйте однакову локально зафіксовану версію OpenSpec і lockfile у розробці та CI.
+OpenSpec 2.4.2 у режимі `--strict` блокує задовгі описи в main specs, а також у нових ADDED і подовжених MODIFIED вимогах. Перевірка change і main specs має різний scope: довгий MODIFIED може пройти як delta та впасти після sync. Використовуйте однакову локально зафіксовану версію OpenSpec і lockfile у розробці та CI.
 
 Не обрізайте стару вимогу заради ліміту. MODIFIED має зберегти заголовок, сценарії та поведінку. Для погодженої міграції залиште одну поведінку під старим заголовком, решту перенесіть в ADDED-вимоги зі сценаріями; звірте, що жодна умова не загубилася.
 
@@ -228,17 +228,20 @@ GET /api/v1/...
 ## Установка у новому проєкті
 
 ```bash
-npm install -D @fission-ai/openspec@latest
-npx openspec init --tools cursor --force --profile core
+# Node.js >=22.20.0
+npm install -D -E @fission-ai/openspec@2.4.2
+npx openspec init --tools cursor --scope project --profile core
 ```
 
 Додай у `package.json`:
 
 ```json
 "openspec:list": "openspec list",
-"openspec:validate": "openspec validate --all",
-"openspec:update": "openspec update --force"
+"openspec:validate": "openspec validate --all --strict",
+"openspec:update": "openspec update"
 ```
+
+Перед оновленням перевір `npx openspec update --dry-run`, щоб зберегти локальні налаштування навичок оркестратора.
 
 Заповни `openspec/config.yaml` контекстом проєкту (стек, мова, правила).
 
