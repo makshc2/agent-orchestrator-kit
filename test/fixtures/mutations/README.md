@@ -44,15 +44,9 @@ not the default `warn` configuration.
   - `specs/tiered-review/spec.md`
   - `specs/lean-archive/spec.md`
 - Main specs in `real-tier1/openspec/specs/`, taken from the same commit:
-  - `tiered-review/spec.md` — copy of `openspec/specs/tiered-review/spec.md`.
+  - `tiered-review/spec.md` — byte-for-byte copy of `openspec/specs/tiered-review/spec.md`.
   - `lean-archive/spec.md` — copy of `openspec/specs/lean-archive/spec.md` with the
     whole `### Requirement: Sync застосовує RENAMED Requirements` block removed.
-  - Requirement descriptions longer than 500 characters in these main specs and
-    in the change deltas were later split the same way as the live specs: the
-    opening text stays before the first scenario, and the remaining normative
-    text stays in a `Continued requirement text` or `Решта норми` scenario.
-    Existing scenario headings are unchanged, and each `MODIFIED` block keeps
-    the continuation scenario.
 
 ### Adaptations
 

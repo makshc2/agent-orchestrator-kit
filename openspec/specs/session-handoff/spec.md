@@ -6,7 +6,7 @@
 
 ### Requirement: Restore context at session start
 
-На початку кожної рольової сесії агент MUST відновити контекст **до** будь-якої роботи, у такому порядку: (1) виконати `/opsx:<phase>` з pasted промпта, якщо він є, (2) виконати `npx agent-orchestrator-kit handoff --restore` — CLI друкує briefing із memory.json/handoff.md, (3) якщо CLI недоступний або впав — прочитати `openspec/changes/<active>/handoff.md`, (4) заспавнити `session-handoff` у режимі restore ЛИШЕ якщо і CLI, і handoff.md недоступні.
+На початку кожної рольової сесії агент MUST відновити контекст **до** будь-якої роботи, у такому порядку: (1) виконати `/opsx:<phase>` з pasted промпта, якщо він є, (2) виконати `npx agent-orchestrator-kit handoff --restore` — CLI друкує briefing із memory.json/handoff.md, (3) якщо CLI недоступний або впав — прочитати `openspec/changes/<active>/handoff.md`, (4) заспавнити `session-handoff` у режимі restore ЛИШЕ якщо і CLI, і handoff.md недоступні. Окремий крок читання Memory MCP entities НЕ вимагається — CLI-briefing є канонічним. Відсутність Memory MCP MUST NOT блокувати сесію.
 
 #### Scenario: CLI briefing достатній без субагента
 
@@ -19,13 +19,9 @@
 - **AND** користувач у новому чаті пише «продовжуй» або «далі» без paste
 - **THEN** інструкції start-протоколу вимагають виконати `/opsx:apply <name>`, а не питати «яка фаза?»
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** Окремий крок читання Memory MCP entities НЕ вимагається — CLI-briefing є канонічним. Відсутність Memory MCP MUST NOT блокувати сесію.
 ### Requirement: Persist Memory and handoff on session exit
 
-Агент MUST NOT оголошувати фазу закритою, поки не виконає кроки **в цьому порядку в батьківській сесії**: (1) записати `openspec/changes/<name>/handoff.md`, (2) виконати `npx agent-orchestrator-kit handoff <name>` з exit 0 (CLI upsert memory.json абсолютним шляхом, записує сесію в `metrics.json` і друкує розширений промпт у stdout), (3) вставити stdout CLI у чат як один fenced промпт. Спавн `session-handoff` у режимі persist дозволений ЛИШЕ як fallback, коли крок (2) повернув помилку.
+Агент MUST NOT оголошувати фазу закритою, поки не виконає кроки **в цьому порядку в батьківській сесії**: (1) записати `openspec/changes/<name>/handoff.md`, (2) виконати `npx agent-orchestrator-kit handoff <name>` з exit 0 (CLI upsert memory.json абсолютним шляхом, записує сесію в `metrics.json` і друкує розширений промпт у stdout), (3) вставити stdout CLI у чат як один fenced промпт. Спавн `session-handoff` у режимі persist дозволений ЛИШЕ як fallback, коли крок (2) повернув помилку. Оновлення Memory MCP entities — опційне дзеркало (одним викликом, якщо tools доступні); його відсутність MUST NOT блокувати закриття. Вимоги до змісту промпта не змінюються: перший рядок `/opsx:<command>`, самодостатній, без службового ярлика; єдиний виняток — зелений apply, коли замість промпту CLI друкує один рядок `npx agent-orchestrator-kit archive <name> --sync` (вимога «Зелений apply друкує команду archive замість промпту»).
 
 #### Scenario: Exit без субагента
 
@@ -45,16 +41,14 @@
 - **AND** fenced next-prompt не вимагається
 - **AND** stdout містить зводку по всьому change
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** Оновлення Memory MCP entities — опційне дзеркало (одним викликом, якщо tools доступні); його відсутність MUST NOT блокувати закриття. Вимоги до змісту промпта не змінюються: перший рядок `/opsx:<command>`, самодостатній, без службового ярлика; єдиний виняток — зелений apply, коли замість промпту CLI друкує один рядок `npx agent-orchestrator-kit archive <name> --sync` (вимога «Зелений apply друкує команду archive замість промпту»).
 ### Requirement: Next-session prompt follows agent_language
-Тіло промпта MUST використовувати ефективну project.agent_language з .agents/orchestrator.yaml, яку лише для поточної задачі перекриває перевірена мова Factory. За коду крім en англійське тіло заборонено. Команди, ключі Memory й шляхи незмінні. Субагент береться лише з backtick у Subagents to spawn або Next role чи карти Explorer→explorer, Architect→spec-architect, Spec Reviewer→spec-reviewer, Implementer й Archiver→порожньо. Для невідомого імені вживати `<phase-specialist>`.
+
+Тіло промпта наступної сесії MUST бути мовою `project.agent_language` з `.agents/orchestrator.yaml`. Команди-ідентифікатори (`/opsx:review`, ключі Memory `Change:`, `Handoff:`, `Decision:`, шляхи файлів) SHALL лишатися як у протоколі (латиниця). Англійська мова тіла промпта не є вимогою якості і MUST NOT використовуватись, коли `agent_language` не `en`.
+
+Ім'я субагента фази у промпті (`Наступна роль / субагент фази`, `subagent-<name>`, `.cursor/agents/<name>.md`) SHALL братися лише з backtick-токена у `## Subagents to spawn` / `## Next role` або з карти канонічна роль → субагент (`Explorer`→`explorer`, `Architect`→`spec-architect`, `Spec Reviewer`→`spec-reviewer`, `Implementer`→порожньо, `Archiver`→порожньо); вільний текст Next role MUST NOT парситись на слова. Коли ім'я невідоме, промпт SHALL друкувати плейсхолдер `<phase-specialist>`.
 
 #### Scenario: Ukrainian project gets Ukrainian prompt body
 
-- **GIVEN** немає мовного перекриття Factory
 - **WHEN** `.agents/orchestrator.yaml` має `project.agent_language: uk`
 - **AND** агент виводить промпт наступної сесії
 - **THEN** інструктивне тіло (починаю сесію, запусти restore, conductor, HARD STOP) написане українською
@@ -62,7 +56,6 @@
 
 #### Scenario: English project keeps English body
 
-- **GIVEN** немає мовного перекриття Factory
 - **WHEN** `project.agent_language` є `en` або відсутній
 - **THEN** тіло промпта MAY бути англійською; команда `/opsx:` не змінюється
 
@@ -86,16 +79,13 @@
 - **WHEN** `## Next role` містить лише `Spec Reviewer`
 - **THEN** промпт містить `subagent-spec-reviewer`
 
-#### Scenario: Відновлення іншою мовою
-- **WHEN** задача Factory має pl у проєкті uk
-- **THEN** restore навіть без повного handoff, секція Prompt і stdout використовують польську зі збереженням лімітів, протоколу батьківського агента й винятку archive
-- **AND** мова інших задач і конфігурація не змінюються
-
 ### Requirement: Handoff file template
 
 Kit SHALL постачати шаблон `handoff.md` (у skill/команді) з секціями: Closed role, Change, Done, Decisions, Blocked, Next command, Next role, Attach, Subagents to spawn, Constraints, Runtime, і готовий текст промпта наступної сесії (без ярлика `NEXT_SESSION_PROMPT`). Секція Runtime SHALL містити поля `runtime` (`local` або `cloud`) і `agent_id`. Шаблон MUST NOT містити секцію `## Metrics`: метрики сесії приходять з прапорців і адаптерів persist-виклику.
 
-Правила,
+Правила, які шаблон і канонічний протокол MUST фіксувати: `--model` SHALL бути LLM product id (наприклад `cursor-grok-4.6-xhigh-fast`, `claude-opus-5`), не Closed role і не ім'я субагента; family-ярлик (`cursor-grok-4.6`) MAY бути fallback, коли product id невідомий, але CLI все одно візьме product id з adapter sources, коли вони є. Closed role у `handoff.md` MAY містити речення після `—`; metrics зберігає лише канонічний токен (`Explorer|Architect|Spec Reviewer|Implementer|Archiver|Design Intake`).
+
+Наявні файли без секції Runtime лишаються валідними — секція дописується наступним persist-ом без помилки; наявна секція `## Metrics` ігнорується і відкидається при наступному перезаписі файла (вимога «Legacy `## Metrics` section in handoff.md is ignored» у change-metrics). Файл SHALL жити в `openspec/changes/<name>/handoff.md` (не в gitignored cache). Він не є артефактом схеми OpenSpec. CLI `npx agent-orchestrator-kit handoff <name>` SHALL перезаписувати секцію Prompt розширеним самодостатнім текстом мовою `project.agent_language`.
 
 #### Scenario: Init documents the template
 
@@ -126,14 +116,9 @@ Kit SHALL постачати шаблон `handoff.md` (у skill/команді)
 - **THEN** the command exits 0
 - **AND** the file after the write has no `## Metrics` section
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** які шаблон і канонічний протокол MUST фіксувати: `--model` SHALL бути LLM product id (наприклад `cursor-grok-4.6-xhigh-fast`, `claude-opus-5`), не Closed role і не ім'я субагента; family-ярлик (`cursor-grok-4.6`) MAY бути fallback, коли product id невідомий, але CLI все одно візьме product id з adapter sources, коли вони є. Closed role у `handoff.md` MAY містити речення після `—`; metrics зберігає лише канонічний токен (`Explorer|Architect|Spec Reviewer|Implementer|Archiver|Design Intake`).
-- **AND** Наявні файли без секції Runtime лишаються валідними — секція дописується наступним persist-ом без помилки; наявна секція `## Metrics` ігнорується і відкидається при наступному перезаписі файла (вимога «Legacy `## Metrics` section in handoff.md is ignored» у change-metrics). Файл SHALL жити в `openspec/changes/<name>/handoff.md` (не в gitignored cache). Він не є артефактом схеми OpenSpec. CLI `npx agent-orchestrator-kit handoff <name>` SHALL перезаписувати секцію Prompt розширеним самодостатнім текстом мовою `project.agent_language`.
 ### Requirement: Memory entity schema for handoff
 
-Правило Memory MCP SHALL фіксувати схему: `Change:<name>` (status, tasks n/m, last_role, review), `Handoff:<name>` (next_role, next_command, session_count, summary, blocked), `Decision:<topic>` (chosen + reason). Старт сесії НЕ вимагає читання цих ключів: канонічним є CLI-брифінг `npx agent-orchestrator-kit handoff <name> --restore`, а Memory MCP — опційне дзеркало файлів (`decisions.md` → `Decision:*`, `handoff.md` → `Handoff:<name>` / `Change:<name>`),
+Правило Memory MCP SHALL фіксувати схему: `Change:<name>` (status, tasks n/m, last_role, review), `Handoff:<name>` (next_role, next_command, session_count, summary, blocked), `Decision:<topic>` (chosen + reason). Старт сесії НЕ вимагає читання цих ключів: канонічним є CLI-брифінг `npx agent-orchestrator-kit handoff <name> --restore`, а Memory MCP — опційне дзеркало файлів (`decisions.md` → `Decision:*`, `handoff.md` → `Handoff:<name>` / `Change:<name>`), яке CLI persist і далі upsert-ить у Memory JSON. Жоден шаблон (rule, skill, субагент) і CLI-промпт MUST NOT інструктувати агента читати ці ключі як окремий крок Session Start.
 
 #### Scenario: Memory rule lists Handoff fields
 
@@ -146,13 +131,9 @@ Kit SHALL постачати шаблон `handoff.md` (у skill/команді)
 - **THEN** жоден не містить кроку «Read Memory entities `Change:<name>`, `Handoff:<name>`, and `Decision:*`» у Session Start / Restore mode
 - **AND** rule і skill містять «no separate Memory MCP read step» (без урахування регістру)
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** яке CLI persist і далі upsert-ить у Memory JSON. Жоден шаблон (rule, skill, субагент) і CLI-промпт MUST NOT інструктувати агента читати ці ключі як окремий крок Session Start.
 ### Requirement: Orchestrator yaml handoff flags
 
-Шаблон `templates/orchestrator.yaml` і всі профілі SHALL містити `handoff.restore_on_start`, `handoff.persist_on_exit`, `handoff.emit_next_session_prompt`, `handoff.prompt_self_contained` зі значенням `true` і `handoff.spawn_handoff_subagent` зі значенням `false` — документований дефолт parent-driven протоколу, де `session-handoff` є лише fallback-ом. CLI SHALL читати `handoff.spawn_handoff_subagent` у `readOrchestratorMeta` (regex, без yaml-залежності;
+Шаблон `templates/orchestrator.yaml` і всі профілі SHALL містити `handoff.restore_on_start`, `handoff.persist_on_exit`, `handoff.emit_next_session_prompt`, `handoff.prompt_self_contained` зі значенням `true` і `handoff.spawn_handoff_subagent` зі значенням `false` — документований дефолт parent-driven протоколу, де `session-handoff` є лише fallback-ом. CLI SHALL читати `handoff.spawn_handoff_subagent` у `readOrchestratorMeta` (regex, без yaml-залежності; відсутній ключ або відсутній файл = `false`) і друкувати в промпті наступної сесії рядки fallback-спавну `session-handoff` (restore — лише коли недоступні і CLI, і handoff.md; persist — лише коли CLI persist впав; Amp: isolated `subagent-session-handoff`) тільки коли значення `true`. При `false` промпт MUST NOT згадувати spawn `session-handoff`.
 
 #### Scenario: Flags present after init
 
@@ -173,13 +154,9 @@ Kit SHALL постачати шаблон `handoff.md` (у skill/команді)
 - **THEN** результат містить `spawnHandoffSubagent: false`
 - **AND** побудований промпт не містить `` `session-handoff` `` і `subagent-session-handoff`
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** відсутній ключ або відсутній файл = `false`) і друкувати в промпті наступної сесії рядки fallback-спавну `session-handoff` (restore — лише коли недоступні і CLI, і handoff.md; persist — лише коли CLI persist впав; Amp: isolated `subagent-session-handoff`) тільки коли значення `true`. При `false` промпт MUST NOT згадувати spawn `session-handoff`.
 ### Requirement: CLI persist is the durable Memory writer
 
-Kit SHALL постачати команду `npx agent-orchestrator-kit handoff <name>`, яка валідує `handoff.md`, дописує рішення з `handoff.md ## Decisions` у append-only `openspec/changes/<name>/decisions.md`, upsert-ить entities у `.cursor/memory.json` за **абсолютним** шляхом і друкує розширений next-thread prompt у stdout мовою `project.agent_language`. Entities `Decision:*` SHALL будуватися з записів decisions.md (у порядку файлу, останній запис topic-а перемагає), а не з handoff.md; напрям синхронізації
+Kit SHALL постачати команду `npx agent-orchestrator-kit handoff <name>`, яка валідує `handoff.md`, дописує рішення з `handoff.md ## Decisions` у append-only `openspec/changes/<name>/decisions.md`, upsert-ить entities у `.cursor/memory.json` за **абсолютним** шляхом і друкує розширений next-thread prompt у stdout мовою `project.agent_language`. Entities `Decision:*` SHALL будуватися з записів decisions.md (у порядку файлу, останній запис topic-а перемагає), а не з handoff.md; напрям синхронізації — лише файл → Memory, зворотний запис з Memory у файл MUST NOT виконуватись. Наявні `Decision:*` entities від інших changes MUST NOT мігруватися чи видалятися. Команда `handoff --restore` SHALL друкувати брифінг зі файлу та Memory JSON, а рішення — з `decisions.md` (за відсутності файлу — `none`), не з Memory. Команда `memory-setup` SHALL ставити Memory MCP на `scripts/memory-mcp-launcher.cjs`.
 
 #### Scenario: Persist writes absolute Memory JSON and prompt
 
@@ -215,10 +192,6 @@ Kit SHALL постачати команду `npx agent-orchestrator-kit handoff 
 - **AND** виконується `npx agent-orchestrator-kit memory-setup`
 - **THEN** Memory server запускається через `scripts/memory-mcp-launcher.cjs` без відносного `MEMORY_FILE_PATH`
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** — лише файл → Memory, зворотний запис з Memory у файл MUST NOT виконуватись. Наявні `Decision:*` entities від інших changes MUST NOT мігруватися чи видалятися. Команда `handoff --restore` SHALL друкувати брифінг зі файлу та Memory JSON, а рішення — з `decisions.md` (за відсутності файлу — `none`), не з Memory. Команда `memory-setup` SHALL ставити Memory MCP на `scripts/memory-mcp-launcher.cjs`.
 ### Requirement: Quick mode emits a single exit prompt
 
 У `/opsx:quick` агент MUST NOT емітити mid-session промпт наступної сесії між propose, легким рев'ю і apply. На виході quick-сесії він MUST записати `handoff.md` з `## Closed role`, що починається з канонічного токена `Implementer`, і вивести один fenced block. Після зеленого quick (усі таски `[x]`, build/lint зелені, немає блокерів) цей блок містить рядок `npx agent-orchestrator-kit archive <name> --sync`. Інакше блок містить промпт `/opsx:propose <name>` або `/opsx:apply <name>`.
@@ -247,7 +220,7 @@ Kit SHALL постачати команду `npx agent-orchestrator-kit handoff 
 
 ### Requirement: Рішення change-у накопичуються в git-tracked decisions.md
 
-Канонічним місцем рішень change-у SHALL бути git-tracked файл `openspec/changes/<name>/decisions.md`. CLI `npx agent-orchestrator-kit handoff <name>` SHALL дописувати в нього записи з `handoff.md ## Decisions` у форматі `- <YYYY-MM-DD> <текст рішення>`. Файл MUST бути append-only: наявні записи MUST NOT переписуватися чи видалятися CLI. Запис MUST додаватися лише якщо його нормалізований текст (без date-префікса, з згорнутими пробілами) відсутній серед наявних записів;
+Канонічним місцем рішень change-у SHALL бути git-tracked файл `openspec/changes/<name>/decisions.md`. CLI `npx agent-orchestrator-kit handoff <name>` SHALL дописувати в нього записи з `handoff.md ## Decisions` у форматі `- <YYYY-MM-DD> <текст рішення>`. Файл MUST бути append-only: наявні записи MUST NOT переписуватися чи видалятися CLI. Запис MUST додаватися лише якщо його нормалізований текст (без date-префікса, з згорнутими пробілами) відсутній серед наявних записів; той самий topic з новим текстом SHALL додаватися новим рядком зі збереженням старого. При `Decisions: none` файл MUST NOT створюватися. `design.md ## Decisions` лишається окремим шаром design-time рішень архітектора і MUST NOT синхронізуватися з decisions.md. `gate-check` і pre-commit hook MUST NOT перевіряти наявність або вміст decisions.md.
 
 #### Scenario: Рішення з handoff.md потрапляє в git-файл
 
@@ -280,13 +253,9 @@ Kit SHALL постачати команду `npx agent-orchestrator-kit handoff 
 - **WHEN** виконується `gate-check` або pre-commit hook
 - **THEN** відсутність файлу не є помилкою і не впливає на exit code
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** той самий topic з новим текстом SHALL додаватися новим рядком зі збереженням старого. При `Decisions: none` файл MUST NOT створюватися. `design.md ## Decisions` лишається окремим шаром design-time рішень архітектора і MUST NOT синхронізуватися з decisions.md. `gate-check` і pre-commit hook MUST NOT перевіряти наявність або вміст decisions.md.
 ### Requirement: Зелений apply друкує команду archive замість промпту
 
-Коли `npx agent-orchestrator-kit handoff <name>` (persist, не `--restore`) закриває сесію, CLI SHALL після перевірки обов'язкових секцій `handoff.md` і підрахунку progress у `tasks.md`, але **до** побудови next-session промпта, визначити «зелений apply»: канонічна Closed role — `Implementer` (`Implementer — …` теж), `tasks.md` має хоча б один таск і всі таски `[x]`, а секція `## Blocked` порожня — рівно `none`, `none.`, `-`, `—`, `n/a` або `немає` (без урахування регістру,
+Коли `npx agent-orchestrator-kit handoff <name>` (persist, не `--restore`) закриває сесію, CLI SHALL після перевірки обов'язкових секцій `handoff.md` і підрахунку progress у `tasks.md`, але **до** побудови next-session промпта, визначити «зелений apply»: канонічна Closed role — `Implementer` (`Implementer — …` теж), `tasks.md` має хоча б один таск і всі таски `[x]`, а секція `## Blocked` порожня — рівно `none`, `none.`, `-`, `—`, `n/a` або `немає` (без урахування регістру, з необов'язковим маркером списку); будь-який інший текст не вважається порожнім. У зеленому apply CLI MUST: виставити Next command = `npx agent-orchestrator-kit archive <name> --sync` і Next role = `none` (Next command, вказаний агентом через `--next-command` чи в `handoff.md`, MUST бути замінений, а коли він відрізнявся — stderr-нотатка `green apply — Next command replaced with the archive command (was: …)`); записати `handoff.md` із цими полями та блоком `## Prompt`, що містить той самий рядок; надрукувати в stdout РІВНО цей рядок і `\n` — жодних інших рядків (решта повідомлень persist лишається в stderr, плюс один рядок-підказка: запустити в терміналі після merge, новий чат не потрібен, `/opsx:archive` — fallback). У решті станів (інша роль, незакритий таск, відсутній `tasks.md` або `tasks.md` без тасків, непорожній `## Blocked`) поведінка MUST лишатися незмінною, включно з промптом, чий перший рядок — `/opsx:…`. Тригер MUST NOT залежати від `pipeline.archive_after_merge` і від мови `project.agent_language`; повторний `handoff <name> --no-metrics` MUST давати той самий stdout і той самий `handoff.md`; `handoff <name> --restore` MUST лишатися без змін (без підказки про archive). Це єдиний виняток із вимоги, що перший рядок stdout persist — `/opsx:…`. Шаблон `/opsx:apply` і skill `openspec-apply-change` SHALL вимагати на виході зеленого apply записати `## Blocked` = `none`, `## Next command` = буквальний рядок `npx agent-orchestrator-kit archive <name> --sync` і `## Next role` = `none`, а інакше лишати `/opsx:apply <name>` (є таски) або `/opsx:propose <name>` (escape valve із записом прогалини в `## Blocked`).
 
 #### Scenario: Зелений apply друкує один рядок
 
@@ -332,13 +301,9 @@ Kit SHALL постачати команду `npx agent-orchestrator-kit handoff 
 - **THEN** обидва містять буквальний рядок `npx agent-orchestrator-kit archive <name> --sync`
 - **AND** `opsx-apply.md` на виході вимагає `## Blocked` = `none`, `## Next role` = `none` і забороняє запускати archive у цьому apply-чаті
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** з необов'язковим маркером списку); будь-який інший текст не вважається порожнім. У зеленому apply CLI MUST: виставити Next command = `npx agent-orchestrator-kit archive <name> --sync` і Next role = `none` (Next command, вказаний агентом через `--next-command` чи в `handoff.md`, MUST бути замінений, а коли він відрізнявся — stderr-нотатка `green apply — Next command replaced with the archive command (was: …)`); записати `handoff.md` із цими полями та блоком `## Prompt`, що містить той самий рядок; надрукувати в stdout РІВНО цей рядок і `\n` — жодних інших рядків (решта повідомлень persist лишається в stderr, плюс один рядок-підказка: запустити в терміналі після merge, новий чат не потрібен, `/opsx:archive` — fallback). У решті станів (інша роль, незакритий таск, відсутній `tasks.md` або `tasks.md` без тасків, непорожній `## Blocked`) поведінка MUST лишатися незмінною, включно з промптом, чий перший рядок — `/opsx:…`. Тригер MUST NOT залежати від `pipeline.archive_after_merge` і від мови `project.agent_language`; повторний `handoff <name> --no-metrics` MUST давати той самий stdout і той самий `handoff.md`; `handoff <name> --restore` MUST лишатися без змін (без підказки про archive). Це єдиний виняток із вимоги, що перший рядок stdout persist — `/opsx:…`. Шаблон `/opsx:apply` і skill `openspec-apply-change` SHALL вимагати на виході зеленого apply записати `## Blocked` = `none`, `## Next command` = буквальний рядок `npx agent-orchestrator-kit archive <name> --sync` і `## Next role` = `none`, а інакше лишати `/opsx:apply <name>` (є таски) або `/opsx:propose <name>` (escape valve із записом прогалини в `## Blocked`).
 ### Requirement: Next-session prompt follows the parent-driven protocol
 
-CLI-промпт наступної сесії (`buildNextSessionPrompt`, stdout `npx agent-orchestrator-kit handoff <name>`) SHALL повторювати протокол `.agents/rules/session-handoff.mdc`, а не дублювати його: секція Start складається з одного виклику `npx agent-orchestrator-kit handoff <name> --restore` (канонічний брифінг) і читання `openspec/changes/<name>/handoff.md` лише якщо restore впав, після чого спавниться субагент фази;
+CLI-промпт наступної сесії (`buildNextSessionPrompt`, stdout `npx agent-orchestrator-kit handoff <name>`) SHALL повторювати протокол `.agents/rules/session-handoff.mdc`, а не дублювати його: секція Start складається з одного виклику `npx agent-orchestrator-kit handoff <name> --restore` (канонічний брифінг) і читання `openspec/changes/<name>/handoff.md` лише якщо restore впав, після чого спавниться субагент фази; секція Exit HARD STOP складається з двох рядків (записати `handoff.md` → `npx agent-orchestrator-kit handoff <name>` exit 0 → вставити stdout одним fenced-блоком з першим рядком `/opsx:…` → зупинитись; посилання на `.agents/rules/session-handoff.mdc`). Промпт MUST NOT містити окремий крок читання Memory MCP entities, крок дзеркалення Memory MCP, крок `status` і рутинний spawn `session-handoff` («never skip»). Промпт MUST лишатися самодостатнім: перший рядок `/opsx:<command> <name>`, блок ролі (субагент фази, Amp: isolated `subagent-<name>`, Cursor/Claude agents-файл, conductor-only), Closed role, Change, Done, Blocked, Attach, Subagents to spawn, Constraints, HARD STOP. Блок Decisions MUST NOT інлайнитись у промпт — рішення друкує restore з `decisions.md`, а `## Decisions` лишається у handoff.md. Статичний скелет промпта з мінімальними полями SHALL бути ≤ 1536 байт для `en` і ≤ 1600 символів для `uk`.
 
 #### Scenario: Промпт без Memory-read і без рутинного spawn session-handoff
 
@@ -366,13 +331,9 @@ CLI-промпт наступної сесії (`buildNextSessionPrompt`, stdout
 - **WHEN** промпт побудовано з мінімальними полями (name, next command, next role, spawn)
 - **THEN** EN-промпт ≤ 1536 байт, UK-промпт ≤ 1600 символів
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** секція Exit HARD STOP складається з двох рядків (записати `handoff.md` → `npx agent-orchestrator-kit handoff <name>` exit 0 → вставити stdout одним fenced-блоком з першим рядком `/opsx:…` → зупинитись; посилання на `.agents/rules/session-handoff.mdc`). Промпт MUST NOT містити окремий крок читання Memory MCP entities, крок дзеркалення Memory MCP, крок `status` і рутинний spawn `session-handoff` («never skip»). Промпт MUST лишатися самодостатнім: перший рядок `/opsx:<command> <name>`, блок ролі (субагент фази, Amp: isolated `subagent-<name>`, Cursor/Claude agents-файл, conductor-only), Closed role, Change, Done, Blocked, Attach, Subagents to spawn, Constraints, HARD STOP. Блок Decisions MUST NOT інлайнитись у промпт — рішення друкує restore з `decisions.md`, а `## Decisions` лишається у handoff.md. Статичний скелет промпта з мінімальними полями SHALL бути ≤ 1536 байт для `en` і ≤ 1600 символів для `uk`.
 ### Requirement: Restore briefing prints Attach and the last decisions
 
-Команда `npx agent-orchestrator-kit handoff <name> --restore` SHALL друкувати після Done рядок `attach:` і вміст секції Attach з `handoff.md` без парсингу (file:line-діапазони, записані батьком, друкуються як є), а з `openspec/changes/<name>/decisions.md` — лише останні 10 записів; коли записів більше 10, після них SHALL друкуватися трейлер `(N older entries in openspec/changes/<name>/decisions.md)`, де N — кількість не надрукованих старіших записів.
+Команда `npx agent-orchestrator-kit handoff <name> --restore` SHALL друкувати після Done рядок `attach:` і вміст секції Attach з `handoff.md` без парсингу (file:line-діапазони, записані батьком, друкуються як є), а з `openspec/changes/<name>/decisions.md` — лише останні 10 записів; коли записів більше 10, після них SHALL друкуватися трейлер `(N older entries in openspec/changes/<name>/decisions.md)`, де N — кількість не надрукованих старіших записів. Читання `decisions.md` як джерела рішень не змінюється; рядки `Memory entities: N` / `Memory JSON empty or missing` і `decisions: none` не змінюються. Окрема секція Read set НЕ додається.
 
 #### Scenario: Понад 10 рішень друкуються з трейлером
 
@@ -394,13 +355,9 @@ CLI-промпт наступної сесії (`buildNextSessionPrompt`, stdout
 - **THEN** брифінг містить рядок `attach:` і цей рядок секції без змін
 - **AND** рядок `Memory entities: N` надруковано, як і раніше
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** Читання `decisions.md` як джерела рішень не змінюється; рядки `Memory entities: N` / `Memory JSON empty or missing` і `decisions: none` не змінюються. Окрема секція Read set НЕ додається.
 ### Requirement: Restore попереджає про пропущений Session Exit
 
-`handoff <name> --restore` SHALL друкувати попередження `UNPERSISTED SESSION`, коли попередня сесія не виконала Session Exit: у `metrics.json` лишився `pending`, `handoff.md` відсутній при наявних артефактах change, або `handoff.md` старший за артефакти більш ніж на 2 секунди. `handoff.md`, `metrics.json`, `decisions.md` і `.openspec.yaml` не рахуються артефактами. Попередження не змінює exit code і не блокує restore.
+`handoff <name> --restore` SHALL друкувати попередження `UNPERSISTED SESSION`, коли попередня сесія не виконала Session Exit: у `metrics.json` лишився `pending`, `handoff.md` відсутній при наявних артефактах change, або `handoff.md` старший за артефакти більш ніж на 2 секунди. `handoff.md`, `metrics.json`, `decisions.md` і `.openspec.yaml` не рахуються артефактами. Попередження не змінює exit code і не блокує restore. Пояснення в `opsx-explore.md` і `openspec-explore` SHALL називати Session Exit винятком із заборони писати артефакти.
 
 #### Scenario: Відкрита сесія без persist
 
@@ -421,10 +378,6 @@ CLI-промпт наступної сесії (`buildNextSessionPrompt`, stdout
 - **WHEN** виконується restore
 - **THEN** вивід не містить `UNPERSISTED SESSION`
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** Пояснення в `opsx-explore.md` і `openspec-explore` SHALL називати Session Exit винятком із заборони писати артефакти.
 ### Requirement: Restore prints a recovery briefing for an unpersisted session
 
 When `handoff <name> --restore` prints at least one `UNPERSISTED SESSION` warning, it SHALL then print a recovery briefing built from `checkpoint.json`, `handoff.md`, `decisions.md`, `tasks.md`, `review.md` and git. The existing lines, their order and the exit code MUST NOT change; without such a warning no briefing is printed. The briefing starts with the line `RECOVERY BRIEFING`.
@@ -667,17 +620,3 @@ The protocol SHALL state: pass `--model <llm-product-id>` (never a Closed role, 
 - **WHEN** the rule, the skill `agent-orchestration` and the subagent `session-handoff` are read
 - **THEN** all three describe the same `npx agent-orchestrator-kit handoff <name>` call
 - **AND** none requires the Cursor SDK, a Claude `/cost` parser or an Amp billing API
-
-### Requirement: Область дії мовного перекриття Factory
-У Handoff file template, CLI persist is the durable Memory writer і Next-session prompt follows the parent-driven protocol значення project.agent_language MUST означати ефективну мову поточного NAME. Буквальні приклади прози Prompt та stdout обов’язкові лише для відповідної ефективної мови. Для restore без перекриття зберігаються чинні рядки, з перекриттям локалізується проза до обмеження розміру.
-
-#### Scenario: Польський промпт у проєкті uk
-- **WHEN** persist для pl записує Prompt і друкує stdout
-- **THEN** обидва тексти містять польську рольову інструкцію замість обов’язкового лише для uk «Ти — conductor»
-- **AND** незмінні /opsx:, команди, шляхи, імена ролей, conductor, HARD STOP, Closed role, Change, Done, Blocked, Attach, Subagents for this session, Constraints і формальні заголовки
-
-#### Scenario: Неповний restore з багатобайтовими даними й понад десятьма рішеннями
-- **WHEN** Factory виконує restore з перекриттям ja
-- **THEN** пояснення, питання й тексти про пропуски японські, буквальні older entries і more omitted потрібні лише для en або без перекриття
-- **AND** незмінні attach:, decisions: none, Memory entities: N, Memory JSON empty or missing, UNPERSISTED SESSION, RECOVERY BRIEFING, FACTS, UNKNOWN, CONTRADICTIONS, GAPS, QUESTIONS FOR THE USER, - none, DETAILS:, [DETAILS] і джерела у дужках
-- **AND** після локалізації бриф обмежено 40 рядками, 4096 байтами UTF-8 і 200 символами на рядок без розриву символів, hooks без каталогу працюють як раніше

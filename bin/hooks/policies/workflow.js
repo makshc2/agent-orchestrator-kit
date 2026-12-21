@@ -1,11 +1,12 @@
 import { scopeIds } from '../adapters/shared.js';
 import { resolveBinding } from '../binding.js';
 import { resolvePolicyOptions } from '../install.js';
-import { evaluateCompletion as evaluateCompletionEvent, markEvidenceStale } from '../workflow/completion.js';
+import { evaluateCompletion as evaluateCompletionEvent } from '../workflow/completion.js';
 import { enqueueJob } from '../workflow/jobs.js';
 import { drainOutcomes } from '../workflow/notifications.js';
 import { recordOutcome } from '../workflow/outcomes.js';
 import { evaluateScopePolicy } from '../workflow/scope.js';
+import { changeStore } from '../workflow/stores.js';
 import { enqueueScopedChecks, ensureWorker } from '../workflow/worker.js';
 
 const WORKFLOW_EVENTS = Object.freeze(['tool.before', 'tool.after', 'file.changed', 'agent.end', 'session.end']);
@@ -37,7 +38,14 @@ async function evaluateVerification(event, ctx) {
     agentId: event?.scope?.agentId ?? null,
   });
   if (!binding) return emptyResult();
-  await markEvidenceStale(where.projectDir, where.ids, binding.changeId);
+  const store = changeStore(where.projectDir, where.ids, binding.changeId);
+  if (store) {
+    await store.transact('verification-evidence', 'latest', (prior) => ({
+      ...(prior ?? {}),
+      reusable: false,
+      status: 'stale',
+    }));
+  }
   return {
     context: [],
     findings: [{

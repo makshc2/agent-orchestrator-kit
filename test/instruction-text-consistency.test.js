@@ -61,15 +61,14 @@ test('the quick command has no time-box and keeps the single exit', () => {
 
 test('data-contradicting rules stay removed from README and templates', () => {
   const readme = readFileSync(join(KIT_ROOT, 'README.md'), 'utf-8');
-  const docs = [['README.md', readme], ['docs/reference.md', readFileSync(join(KIT_ROOT, 'docs/reference.md'), 'utf-8')]];
-  const files = [...docs, ...listMarkdown(join(KIT_ROOT, 'templates')).map((f) => [f, readFileSync(f, 'utf-8')])];
+  const files = [['README.md', readme], ...listMarkdown(join(KIT_ROOT, 'templates')).map((f) => [f, readFileSync(f, 'utf-8')])];
   for (const [name, text] of files) {
     for (const s of ['1–3 tasks', 'Max ~3 hours', 'All tasks in one apply session']) {
       assert.ok(!text.includes(s), `${name} contains ${s}`);
     }
   }
   const skill = template(SKILL);
-  for (const [name, text] of [...docs, [SKILL, skill]]) {
+  for (const [name, text] of [['README.md', readme], [SKILL, skill]]) {
     for (const re of [/`(rush|smart|deep)`/, /\(rush\/smart\/deep\)/, /rush\/flash/]) {
       assert.doesNotMatch(text, re, `${name} matches ${re}`);
     }
@@ -185,28 +184,4 @@ test('template descriptions are one sentence and keep subagent triggers', () => 
   const handoff = described.find((item) => item.file.endsWith('/subagents/session-handoff.md'));
   assert.ok(handoff, 'session-handoff description missing');
   assert.ok(handoff.description.includes('FALLBACK ONLY'));
-});
-
-test('ongoing Factory corrections route the parent through the dedicated section even after restore', () => {
-  const route = '.agents/commands/factory-prompt.md#ongoing-corrections';
-  for (const path of ['AGENTS.md', 'templates/AGENTS.md', 'templates/CLAUDE.md', 'profiles/mvp/AGENTS.md',
-    'templates/.agents/rules/agent-orchestration.mdc']) {
-    const text = readFileSync(join(KIT_ROOT, path), 'utf8');
-    const own = path === 'AGENTS.md';
-    const line = text.split('\n').find(s => s.includes(route));
-    assert.ok(line?.includes('ongoing or restored Standard/Strict') && line.includes('only the parent'), path);
-    assert.ok(line.includes((own ? 'templates/' : '`') + route), path);
-    assert.ok(line.includes((own ? 'node bin/agent-orchestrator.js' : 'npx agent-orchestrator-kit') + ' learning record-correction'), path);
-    assert.match(line, /Skip Quick and delegated roles.*Never restart intake or infer approval/);
-  }
-  const [intake, section] = template('.agents/commands/factory-prompt.md').split('## Ongoing corrections\n');
-  const questions = intake.split('## Learning questions\n')[1];
-  assert.match(questions, /npx agent-orchestrator-kit learning answer NAME --json/);
-  assert.doesNotMatch(section, /Learning questions|learningQuestions|learning answer|factory prompt --/);
-  for (const term of ['direct, explicit user correction', 'questions', 'quotes', 'pasted text', 'agent replies',
-    'change, target role or project-relative path', 'clarify', 'topic', 'role', 'path', 'rule', 'example', 'reason', 'benefit',
-    '4096 bytes', 'JSON serialization on literal stdin', 'learning record-correction CHANGE --json', 'Never interpolate',
-    'learningSuggestion', 'two examples from different changes', 'all references', 'draft digest', 'acknowledgement IDs',
-    'protected decision status is unchecked', 'approval, recommend rejection or defer', 'chat answer as a preference only',
-    'Never infer approval, issue a decision']) assert.ok(section.includes(term), term);
 });

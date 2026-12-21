@@ -51,6 +51,13 @@ task-contract — requirements merged from change lean-pipeline-v2.
 ### Requirement: Architect знає обов’язкові заголовки proposal і звітує Tier 1
 
 Інструкція `templates/.agents/subagents/spec-architect.md` MUST вимагати в `proposal.md` англійські заголовки рівня 2 `## Non-goals` і `## Acceptance criteria`: з колонки 0, без перекладу і без bold-only міток. Ця вимога діє навіть тоді, коли шаблон схеми OpenSpec чи `openspec/config.yaml` їх не згадує, і для кожного spawn, зокрема з `/opsx:quick`. Коли architect заспавнений з `/opsx:propose` (перший propose, re-propose, structure-only re-propose), перед звітом він MUST:
+- сам запустити `npx agent-orchestrator-kit gate-check --review <name>` (read-only);
+- виправити в межах `openspec/changes/<name>/` усі помилки, які назвав gate-check;
+- записати фінальний exit code у звіт рядком `**Gate:** gate-check --review exit <code>`.
+
+Коли architect заспавнений з `/opsx:quick`, він MUST зберегти легкий обсяг quick: короткий proposal з чотирма заголовками, таски в контрактному форматі і мінімальну delta з однією вимогою та одним `#### Scenario:`, бо `openspec validate --strict` відхиляє зміну без delta. Він MUST NOT запускати цей self-check і пише у звіт рядок `**Gate:** not run (/opsx:quick)`; Tier 1 для quick запускає conductor, коли review обов'язковий (вимога tiered-review «Quick проходить легке рев'ю, коли review обов'язковий»). Правило вибору MUST бути вирішуваним без знання батьківської команди: spawn, чий промпт не згадує `/opsx:quick` чи quick-mode scope, architect MUST вважати spawn-ом з `/opsx:propose` і виконувати self-check.
+
+Report contract `spec-architect` SHALL містити рядок `**Gate:** gate-check --review exit <code>`. Запуск Tier 1 архітектором не є review власних артефактів і не замінює запуск pre-gate conductor-ом.
 
 #### Scenario: Proposal без Acceptance criteria не виходить з architect мовчки
 
@@ -82,17 +89,16 @@ task-contract — requirements merged from change lean-pipeline-v2.
 - **THEN** exit ≠ 0
 - **AND** інструкція `spec-architect.md` вимагає точну англійську форму `## Acceptance criteria` з колонки 0
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** - сам запустити `npx agent-orchestrator-kit gate-check --review <name>` (read-only);
-- **AND** - виправити в межах `openspec/changes/<name>/` усі помилки, які назвав gate-check;
-- **AND** - записати фінальний exit code у звіт рядком `**Gate:** gate-check --review exit <code>`.
-- **AND** Коли architect заспавнений з `/opsx:quick`, він MUST зберегти легкий обсяг quick: короткий proposal з чотирма заголовками, таски в контрактному форматі і мінімальну delta з однією вимогою та одним `#### Scenario:`, бо `openspec validate --strict` відхиляє зміну без delta. Він MUST NOT запускати цей self-check і пише у звіт рядок `**Gate:** not run (/opsx:quick)`; Tier 1 для quick запускає conductor, коли review обов'язковий (вимога tiered-review «Quick проходить легке рев'ю, коли review обов'язковий»). Правило вибору MUST бути вирішуваним без знання батьківської команди: spawn, чий промпт не згадує `/opsx:quick` чи quick-mode scope, architect MUST вважати spawn-ом з `/opsx:propose` і виконувати self-check.
-- **AND** Report contract `spec-architect` SHALL містити рядок `**Gate:** gate-check --review exit <code>`. Запуск Tier 1 архітектором не є review власних артефактів і не замінює запуск pre-gate conductor-ом.
 ### Requirement: Якість Done-when у контракті тасків
 
 Кожен `Done-when:` у `tasks.md` MUST перевіряти наявність нового стану, який приписує `Do:`, а не лише відсутність старого. Кількісна перевірка в `Done-when:` (`grep -c`, «рівно N рядків») MUST бути узгоджена з кодом або текстом, який приписує `Do:` того ж таску. `Do:` і `Done-when:` MUST NOT хардкодити мінливі значення репозиторію (поточний номер версії, дати, «верхній запис»); їх SHALL описувати як «поточне значення» плюс правило, що обчислюється на момент apply.
+
+Ці три правила SHALL бути в таких місцях:
+- `templates/.agents/subagents/spec-architect.md`;
+- блок Task contract у `templates/.agents/commands/opsx-propose.md` і `templates/.agents/skills/openspec-propose/SKILL.md`, з англійськими фразами «new state is present», «consistent with the code», «volatile repo values»;
+- `rules.tasks` у `templates/openspec-config.yaml.example` і в копіях `profiles/mvp/openspec-config.yaml.example`, `profiles/vue3/openspec-config.yaml.example`.
+
+Правила лишаються текстовими інструкціями: `gate-check --tasks` і `gate-check --review` MUST NOT отримувати новий детермінований лінт якості Done-when.
 
 #### Scenario: Кількісна перевірка узгоджена з Do
 
@@ -120,23 +126,16 @@ task-contract — requirements merged from change lean-pipeline-v2.
 - **WHEN** виконується `npx agent-orchestrator-kit gate-check --tasks <name>`
 - **THEN** звіт лінта такий самий, як до цього change (правила застосовує architect, не лінт)
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** Ці три правила SHALL бути в таких місцях:
-- **AND** - `templates/.agents/subagents/spec-architect.md`;
-- **AND** - блок Task contract у `templates/.agents/commands/opsx-propose.md` і `templates/.agents/skills/openspec-propose/SKILL.md`, з англійськими фразами «new state is present», «consistent with the code», «volatile repo values»;
-- **AND** - `rules.tasks` у `templates/openspec-config.yaml.example` і в копіях `profiles/mvp/openspec-config.yaml.example`, `profiles/vue3/openspec-config.yaml.example`.
-- **AND** Правила лишаються текстовими інструкціями: `gate-check --tasks` і `gate-check --review` MUST NOT отримувати новий детермінований лінт якості Done-when.
 ### Requirement: Стек-нейтральний openspec config template для node і generic
 
 Kit SHALL постачати `templates/openspec-config.yaml.example` — стек-нейтральний fallback, який `resolveTemplate` бере, коли профіль не має власного `openspec-config.yaml.example` (`node`, `generic`). Файл MUST містити:
-
 - плейсхолдери `{{PROJECT_NAME}}` і `{{LANG}}`;
-
 - `rules.proposal` з вимогою точних заголовків `## Non-goals` і `## Acceptance criteria`;
-
 - `rules.tasks` з контрактом Files/Do/Done-when, забороною неконкретних формулювань і трьома правилами якості Done-when.
+
+Файл MUST NOT містити Vue/Pinia-специфіки. Кожен пункт списків під `rules:` MUST бути YAML-рядком у подвійних лапках: неекранований `: ` робить пункт map-ом, і OpenSpec відкидає весь список rules артефакта з попередженням `must be an array of strings`; неекранований ` #` YAML мовчки обрізає як коментар.
+
+`init --profile node` і `init --profile generic` SHALL створювати `openspec/config.yaml.example` із заміненими плейсхолдерами, коли `openspec/config.yaml` відсутній. Наявний `openspec/config.yaml` MUST NOT змінюватись під час `init` без `--force` і під час `update`. `init --force --profile node|generic` тепер перезаписує наявний `openspec/config.yaml` цим template, як `init --force` уже робить для `vue3` / `mvp`; розділ `## Update` у `README.md` і запис у `CHANGELOG.md` `[Unreleased]` MUST про це попереджати і MUST NOT стверджувати без застереження, що наявний config не змінюється. Автоміграції немає: README і CHANGELOG описують ручне додавання правила. Профілі `vue3` і `mvp` і далі беруть власні файли.
 
 #### Scenario: Node init ставить config example з Acceptance criteria
 
@@ -173,11 +172,6 @@ Kit SHALL постачати `templates/openspec-config.yaml.example` — сте
 - **THEN** запис про config template каже, що `update` і `init` без `--force` не чіпають наявний `openspec/config.yaml`
 - **AND** попереджає, що `init --force --profile node|generic` перезаписує його template-ом
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** Файл MUST NOT містити Vue/Pinia-специфіки. Кожен пункт списків під `rules:` MUST бути YAML-рядком у подвійних лапках: неекранований `: ` робить пункт map-ом, і OpenSpec відкидає весь список rules артефакта з попередженням `must be an array of strings`; неекранований ` #` YAML мовчки обрізає як коментар.
-- **AND** `init --profile node` і `init --profile generic` SHALL створювати `openspec/config.yaml.example` із заміненими плейсхолдерами, коли `openspec/config.yaml` відсутній. Наявний `openspec/config.yaml` MUST NOT змінюватись під час `init` без `--force` і під час `update`. `init --force --profile node|generic` тепер перезаписує наявний `openspec/config.yaml` цим template, як `init --force` уже робить для `vue3` / `mvp`; розділ `## Update` у `README.md` і запис у `CHANGELOG.md` `[Unreleased]` MUST про це попереджати і MUST NOT стверджувати без застереження, що наявний config не змінюється. Автоміграції немає: README і CHANGELOG описують ручне додавання правила. Профілі `vue3` і `mvp` і далі беруть власні файли.
 ### Requirement: Fix changes start with a failing regression test
 
 For a change whose name starts with `fix-` or whose brief describes a bug fix, the architect SHALL make the first implementation task a regression test that fails on the unfixed code, with a `Done-when:` that names the test and states it fails before the fix and passes after. The rule stays a text instruction; no lint enforces it.

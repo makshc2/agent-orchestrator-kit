@@ -6,7 +6,7 @@ Provide secure optional MCP setup, VCS-aware configuration, cross-IDE parity, an
 
 ### Requirement: Optional MCP ставляться патерном Figma-launcher-а
 
-Kit SHALL постачати stdio launcher-и `scripts/github-mcp-launcher.cjs`, `scripts/gitlab-mcp-launcher.cjs` і `scripts/browser-mcp-launcher.cjs` за наявним патерном Figma: gitignored env-файл (`.agents/github.local.env`, `.agents/gitlab.local.env`) + committed `.example` + launcher, що читає токен локально і передає його лише через process env. Setup- і status-команди MUST NOT друкувати значення токенів. Committed файли (examples, launcher-и) MUST NOT містити реальних токенів.
+Kit SHALL постачати stdio launcher-и `scripts/github-mcp-launcher.cjs`, `scripts/gitlab-mcp-launcher.cjs` і `scripts/browser-mcp-launcher.cjs` за наявним патерном Figma: gitignored env-файл (`.agents/github.local.env`, `.agents/gitlab.local.env`) + committed `.example` + launcher, що читає токен локально і передає його лише через process env. Setup- і status-команди MUST NOT друкувати значення токенів. Committed файли (examples, launcher-и) MUST NOT містити реальних токенів. Browser MCP SHALL працювати без токена і без env-файлу.
 
 #### Scenario: Launcher без токена падає з підказкою
 
@@ -21,10 +21,6 @@ Kit SHALL постачати stdio launcher-и `scripts/github-mcp-launcher.cjs`
 - **THEN** `.gitignore` містить `.agents/github.local.env` і `.agents/gitlab.local.env`
 - **AND** committed конфіги містять лише виклики launcher-ів без секретів
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** Browser MCP SHALL працювати без токена і без env-файлу.
 ### Requirement: VCS MCP визначається з git remote origin
 
 `mcp-setup` SHALL визначати VCS-хост із `git remote get-url origin` (підтримуючи https- і ssh-форми URL): hostname `github.com` → встановлюється лише GitHub MCP; hostname `gitlab.com` або hostname, що містить `gitlab` → встановлюється лише GitLab MCP з base URL, взятим з remote hostname; відсутність remote або нерозпізнаний хост → жоден VCS MCP не встановлюється. Прапорець `--ci` MUST NOT впливати на детекцію. Явний override MUST бути доступний через `mcp-setup --vcs <github|gitlab>`.
@@ -59,7 +55,7 @@ Kit SHALL постачати stdio launcher-и `scripts/github-mcp-launcher.cjs`
 
 ### Requirement: Паритет Cursor, Claude Code, Amp Code і Codex
 
-Записи `github`, `gitlab` і `browser` SHALL бути в `.agents/mcp.json.example`, `.agents/amp.settings.json.example` і `.agents/codex.config.toml.example` з відносними `scripts/<tool>-mcp-launcher.cjs`. `mcp-setup` SHALL оновлювати `.cursor/mcp.json`, `.mcp.json`, `.amp/settings.json` і `.codex/config.toml`, додаючи Browser за замовчуванням і лише вибраний VCS. Невибраний VCS MUST NOT потрапляти в живий конфіг із прикладу.
+Записи `github`, `gitlab` і `browser` SHALL бути в `.agents/mcp.json.example`, `.agents/amp.settings.json.example` і `.agents/codex.config.toml.example` і SHALL вказувати на ті самі `scripts/<tool>-mcp-launcher.cjs`. `mcp-setup` SHALL оновлювати `.mcp.json`, `.amp/settings.json` і `.codex/config.toml`, додаючи `browser` завжди і лише детектований VCS MCP. Недетектований VCS MUST NOT потрапляти в живий конфіг, створений з example.
 
 #### Scenario: Examples синхронні для чотирьох клієнтів
 
@@ -74,11 +70,6 @@ Kit SHALL постачати stdio launcher-и `scripts/github-mcp-launcher.cjs`
 - **THEN** створений `.mcp.json` містить `github` і `browser`, але не містить `gitlab`
 - **AND** `.amp/settings.json` оновлюється за тим самим правилом
 - **AND** `.codex/config.toml` містить `[mcp_servers.github]` і `[mcp_servers.browser]` і не містить `[mcp_servers.gitlab]`
-
-#### Scenario: Окремий конфіг Cursor
-
-- **WHEN** запускають `mcp-setup` з GitLab origin у проєкті без конфігів
-- **THEN** обидва файли `.cursor/mcp.json` та `.mcp.json` містять у `mcpServers` memory, figma, browser, gitlab із відносними launcher-шляхами без github
 
 ### Requirement: MCP-health видимий у status
 
@@ -131,86 +122,3 @@ Browser MCP SHALL be a portable stdio server that starts in Cursor, Claude Code,
 - **WHEN** `memory-setup` runs
 - **THEN** `[mcp_servers.memory]` uses `node` and `scripts/memory-mcp-launcher.cjs`
 - **AND** `[agents]` is unchanged
-
-### Requirement: Базова конфігурація Cursor
-
-CLI SHALL забезпечувати Memory у `.cursor/mcp.json` під час `init`, `sync`, `update`, `memory-setup` і `mcp-setup`, створюючи файл зі спільного прикладу незалежно від Claude.
-
-#### Scenario: Перехід із кореневого файла
-
-- **WHEN** виконують `sync` за наявності лише Claude JSON зі стороннім сервером
-- **THEN** Cursor отримує memory і figma без Browser, VCS та стороннього сервера
-- **AND** сервер Claude збережено
-
-### Requirement: Абсолютні шляхи Amp
-
-`init`, `sync`, `update`, `memory-setup` і `mcp-setup` SHALL забезпечувати Memory та актуалізувати керовані memory, browser, github і gitlab в `amp.mcpServers` локального `.amp/settings.json` через `node` з єдиним абсолютним аргументом до launcher-а поточного проєкту.
-
-#### Scenario: Міграція і перенесення
-
-- **WHEN** після старого setup з відносними аргументами виконують `mcp-setup`, переносять проєкт і виконують `update`
-- **THEN** після кожної команди всі три активні керовані записи посилаються на відповідні файли в поточному корені навіть за наявності пробілів у шляху
-
-### Requirement: Повторний вибір VCS у JSON
-
-`mcp-setup` SHALL залишати в JSON Cursor, Claude й Amp лише керований VCS за поточним origin або `--vcs`. Повтор з однаковими параметрами MUST давати ідентичний результат.
-
-#### Scenario: Зміна origin без очищення файлів
-
-- **WHEN** послідовно запускають setup для GitHub, GitLab, без origin та з `--vcs github`
-- **THEN** керовані VCS послідовно дорівнюють github, gitlab, порожньому набору й github
-- **AND** повтор останньої команди зберігає байти трьох JSON
-
-#### Scenario: Пропуск Browser
-
-- **WHEN** виконують `mcp-setup --no-browser`
-- **THEN** наявний Browser зберігається, відсутній не додається
-
-### Requirement: Захист локальних JSON
-
-Злиття CLI MUST зберігати сторонні поля й сервери трьох JSON навіть при конфлікті імен та попереджати про конфлікт або невалідний файл без друку значень. Виняток для старого Memory SHALL обмежуватися точним зразком kit у Claude й Amp.
-
-#### Scenario: Перехід зі старого Memory
-
-- **GIVEN** memory дорівнює `{"command":"npx","args":["-y","@modelcontextprotocol/server-memory"],"env":{"MEMORY_FILE_PATH":".cursor/memory.json"}}` без інших полів, незалежно від порядку ключів
-- **WHEN** виконують init, sync, update, memory-setup або безпосередньо mcp-setup
-- **THEN** Claude й Amp отримують launcher без env із відповідно відносним і абсолютним шляхом
-- **AND** у Cursor цей запис зберігається з попередженням без значень
-
-#### Scenario: Приватний граф або змінений запис
-
-- **WHEN** будь-яка з п’яти команд обробляє старий запис з іншим шляхом, зміненими аргументами, додатковим полем сервера чи ключем env
-- **THEN** CLI зберігає запис цілком і попереджає без значень
-
-#### Scenario: Нестандартні записи
-
-- **WHEN** setup знаходить VCS із додатковим env та Browser з іншою командою
-- **THEN** обидва записи й інші налаштування збережено, попередження не містить значень env
-
-#### Scenario: Пошкоджений Cursor JSON
-
-- **WHEN** `mcp-setup` зустрічає невалідний JSON Cursor
-- **THEN** файл залишається без змін, CLI називає його у попередженні й обробляє решту клієнтів
-
-### Requirement: Codex Browser environment forwarding
-
-The Codex Browser example and generated entry SHALL use node and the existing relative launcher with `env_vars` listing only `PLAYWRIGHT_MCP_HEADLESS`, `PLAYWRIGHT_MCP_ISOLATED`, `PLAYWRIGHT_MCP_SANDBOX` in that order. Only operator-supplied values can be forwarded. Setup MUST write no values or permissions and leave other clients' Browser entries unchanged.
-
-#### Scenario: New setup with environment variables present
-- **WHEN** the operator has set a Playwright variable and an unrelated secret and runs `mcp-setup`
-- **THEN** the Codex table contains just command, args and the fixed names, without values, arbitrary variable names or a sandbox override
-- **AND** JSON Browser entries still use only command and args
-
-### Requirement: Preserve operator Browser settings
-
-Setup SHALL upgrade the exact old generated Codex Browser table once, preserve customized tables byte for byte and respect `--no-browser`.
-
-#### Scenario: Existing generated block
-- **WHEN** the original bare Browser header, node command and single launcher argument are present between other tables
-- **THEN** setup adds the list once, preserves surrounding content and a second run leaves the file identical
-
-#### Scenario: Operator owns the block
-- **WHEN** the entry has a comment, extra flag, custom executable, different arguments or its own environment settings
-- **THEN** setup retains it without appending another Browser entry
-- **WHEN** Browser setup is skipped
-- **THEN** no Browser entry is added or migrated

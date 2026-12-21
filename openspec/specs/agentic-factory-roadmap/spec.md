@@ -45,7 +45,7 @@ Kit SHALL тримати роадмап розвитку до Agentic Factory я
 
 ### Requirement: Межі фаз 1–3
 
-Роадмап SHALL фіксувати скоуп кожної фази: Phase 1 (`add-factory-gates-and-mcp`) — локальний review-гейт на commit і встановлення `mcp.optional` інструментів патерном Figma-launcher-а з MCP-health у `status`, включно з VCS MCP для GitHub (особисті репо) і GitLab (робочі репо); Phase 2 (`add-factory-memory-and-skills`) — рішення в git як канон із Memory MCP як дзеркалом плюс машинний інвентар skills; Phase 3 (`add-cloud-agent-handoff`) — вимога,
+Роадмап SHALL фіксувати скоуп кожної фази: Phase 1 (`add-factory-gates-and-mcp`) — локальний review-гейт на commit і встановлення `mcp.optional` інструментів патерном Figma-launcher-а з MCP-health у `status`, включно з VCS MCP для GitHub (особисті репо) і GitLab (робочі репо); Phase 2 (`add-factory-memory-and-skills`) — рішення в git як канон із Memory MCP як дзеркалом плюс машинний інвентар skills; Phase 3 (`add-cloud-agent-handoff`) — вимога, що артефакти сесії існують лише в git-tracked шляхах, з полем runtime у handoff.
 
 #### Scenario: Phase 1 закриває governance-розрив на commit
 
@@ -83,10 +83,6 @@ Kit SHALL тримати роадмап розвитку до Agentic Factory я
 - **THEN** handoff вважається неповним
 - **AND** `handoff.md` MUST фіксувати runtime сесії (`local` або `cloud`)
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** що артефакти сесії існують лише в git-tracked шляхах, з полем runtime у handoff.
 ### Requirement: Платформенний скоуп відкладений у Phase 4
 
 Роадмап MUST відносити зовнішній orchestration runtime (LangGraph, CrewAI, Temporal), Control Plane API, dashboard run-ів, multi-tenant/RBAC, token accounting і Docker sandbox до Phase 4. Ці пункти MUST NOT входити у фази 1–3. Старт Phase 4 MUST вимагати окремого рішення після підтвердженої роботи фаз 1–3 у кількох проєктах.

@@ -92,7 +92,7 @@ Evidence SHALL distinguish full, narrowed, skipped-no-command, not-run, failed a
 
 ### Requirement: Completion checks are explicit and bounded
 
-Completion enforcement SHALL apply only to an explicit genuine apply-completion intent bound to change/session/agent/task identity, where the task id is read from the exact session/agent binding. It SHALL check fresh verification evidence and a current semantic handoff receipt, never mark tasks, and request corrective follow-ups bounded by the retry limits of the completion retry requirement (one per work epoch, two per intent). It MUST bypass discussion, partial progress, pauses, cancellation,
+Completion enforcement SHALL apply only to an explicit genuine apply-completion intent bound to change/session/agent/task identity, where the task id is read from the exact session/agent binding. It SHALL check fresh verification evidence and a current semantic handoff receipt, never mark tasks, and request corrective follow-ups bounded by the retry limits of the completion retry requirement (one per work epoch, two per intent). It MUST bypass discussion, partial progress, pauses, cancellation, errors and manual stop; observe mode only reports findings.
 
 #### Scenario: Stale evidence at completion
 - **WHEN** enforce mode receives explicit completion intent with stale evidence or handoff
@@ -112,10 +112,6 @@ Completion enforcement SHALL apply only to an explicit genuine apply-completion 
 - **WHEN** the adapter cannot distinguish completion from cancellation or cannot return a bounded follow-up
 - **THEN** it reports manual verification required and never claims enforced completion
 
-#### Scenario: Continued requirement text
-
-- **WHEN** this requirement applies
-- **THEN** errors and manual stop; observe mode only reports findings.
 ### Requirement: Pre-edit scope checks use explicit approved context
 
 The scope handler SHALL validate intercepted edit paths against explicit change, task, role and allowed roots plus the content revision covered by approval. It MUST cover conductor and subagents, respect review-disabled profiles, and never select a change by mtime or use `gate-check --staged` as its pre-edit primitive. Unknown context or unsupported writes SHALL be reported as incomplete coverage.
@@ -246,20 +242,12 @@ Queued jobs SHALL retain exact identity, binding, allowed files, command/options
 
 ### Requirement: Full verification requires explicit invocation
 
-Write events SHALL only invalidate full verification evidence and schedule explicitly configured scoped checks or owned synchronization. Only explicit hooks verify and explicit local Factory affected or module invocations MAY run verifier.test_command. Factory intermediate runs MUST use the same protected runner in transient mode, including full fallback. Completion refresh MUST hash inputs without running tests.
+Write events SHALL only invalidate full verification evidence and schedule explicitly configured scoped checks or owned synchronization. Only explicit hooks verify SHALL execute verifier.test_command; completion refresh MUST hash inputs without running tests.
 
 #### Scenario: Isolated edit
 - **WHEN** one edit occurs with a full verifier.test_command configured and workflow policies enabled
 - **THEN** no full-suite job or test process is started, even after the debounce expires
 - **AND** a later explicit hooks verify executes that command under the shared lease
-
-#### Scenario: Explicit local Factory check
-- **WHEN** a developer explicitly requests affected or module after a reviewed start
-- **THEN** the bound session uses the shared verification runner and worktree lease in transient mode for the selected subset or the configured full command when impact is uncertain
-
-#### Scenario: Completion refresh
-- **WHEN** completion refreshes stale evidence after an edit
-- **THEN** it hashes inputs without invoking affected, module or the full suite
 
 ### Requirement: Semantic handoff confirmation and completion validation are explicit
 
@@ -296,7 +284,7 @@ One completion intent is keyed by session, agent and bound task and persists acr
 
 ### Requirement: Workflow producers persist outcomes for local consumers
 
-Scope, ordinary verification, completion, checks and sync SHALL persist bounded outcomes with identity for notifications. Transient local Factory affected and module MUST leave workflow-outcomes unchanged even on full fallback. End-event and worker consumers MUST use this transport without relying on prior-policy results. Audit metadata SHALL survive the existing sanitizer through allowed fields and bounded messages, with no raw output, commands or secrets.
+Scope, verification, completion, checks and sync SHALL persist identity-bearing bounded outcomes for notification consumption. End-event and worker consumers MUST use this transport rather than unavailable prior-policy results. Audit metadata SHALL survive the existing sanitizer through allowed fields and bounded messages, with no raw output, commands or secrets.
 
 #### Scenario: Real producer and consumer
 - **WHEN** a checks worker fails and a scope tool.before is denied, followed by an end event
@@ -310,67 +298,3 @@ Scope, ordinary verification, completion, checks and sync SHALL persist bounded 
 #### Scenario: Modified Amp generation
 - **WHEN** owned generation encounters a modified Amp wrapper or stale directory containing one
 - **THEN** staging and ownership checks preserve it as a conflict before any generator overwrite or directory deletion
-
-#### Scenario: Intermediate results stay local to the caller
-- **WHEN** an explicit transient affected or module check runs a subset, falls back to full or returns a failure or skip
-- **THEN** the caller receives its result and the worktree workflow-outcomes queue remains unchanged
-
-#### Scenario: Ordinary verification notifications
-- **WHEN** an ordinary hooks verify executes a configured command
-- **THEN** it persists the bounded verification outcome for the existing local notification consumers
-
-### Requirement: Повторне використання між прив’язаними сесіями
-
-Звичайний hooks verify MUST повторно використати свіжий успіх у тому самому репозиторії, робочому дереві й зміні лише після перевірки поточної прив’язки, режиму, канонічного набору Files, причини звуження та ідентичності налаштованої й фактичної команд.
-
-#### Scenario: Два агенти з однаковим запитом
-- **WHEN** два коректно прив’язані агенти у різних сесіях запитують однакову перевірку без зміни входів, навіть з іншим порядком Files
-- **THEN** тестова команда виконується один раз, а другий виклик повертає reused і той самий доказ без повторного виводу, сповіщення чи приватного доказу
-
-#### Scenario: Невірна прив’язка
-- **WHEN** сесія, агент, зміна або передане завдання не відповідає прив’язці, зокрема після очікування блокування
-- **THEN** виклик відхилено без видачі доказу і запуску команди
-
-#### Scenario: Інший запит
-- **WHEN** змінено робоче дерево, зміну, Files, режим, причину, базову команду або аргументи фактичної команди
-- **THEN** коректно прив’язаний явний запит з командою виконує власну перевірку
-- **AND** narrowed ніколи не задовольняє full
-
-#### Scenario: Одночасні однакові звернення
-- **WHEN** другий виклик чекає, поки перший завершує успішну перевірку
-- **THEN** після отримання блокування другий повторно читає входи й використовує успіх лише за незмінних умов
-
-### Requirement: Повнота знімка перевірки
-
-Відбиток MUST розрізняти HEAD, індекс, вміст і склад робочих файлів, оголошені ігноровані входи, маніфести, lock-файли, встановлені залежності, ефективні налаштування, інструменти й середовище тестового процесу. Невизначений стан MUST виключати повторне використання.
-
-#### Scenario: Зміна одного входу
-- **WHEN** окремо змінено HEAD без зміни файлів, індекс, відстежуваний, новий або оголошений ігнорований файл, маніфест, lock-файл, вміст встановленого пакета при сталому lock-файлі, опцію перевірки або виконуваний файл через PATH
-- **THEN** наступний явний запит за стабільного нового стану запускає тестову команду знову
-
-#### Scenario: Зміна середовища
-- **WHEN** успадковану змінну поза environmentNames додано з порожнім значенням, змінено або вилучено
-- **THEN** кожна зміна скидає попередній успіх, а запис і звіт не розкривають значень середовища, команд або виводу
-
-#### Scenario: Неповний чи мінливий знімок
-- **WHEN** Git завершується помилкою, файл або залежність недоступні, між читаннями додається шлях чи під час виконання змінюється конфігурація
-- **THEN** невизначений або нестабільний результат не дає свіжого PASS навіть за коду 0
-
-### Requirement: Придатність первинного доказу
-
-Виконавець і споживачі MUST зараховувати лише цілісний первинний доказ підтримуваного формату з успішним завершенням процесу, кодом 0, без сигналу, помилки чи тайм-ауту, з дозволеним повторним використанням і однаковими стабільними відбитками до, після та на момент запиту.
-
-#### Scenario: Хибна ознака успіху
-- **WHEN** запис позначено full або narrowed, але він неповний, відкликаний, має інший вихідний відбиток, сигнал, тайм-аут, ненульовий код чи неузгоджений обсяг
-- **THEN** повторного використання немає, а наступна явна перевірка з командою оновлює відповідний ключ без дублювання через зміну формату
-
-#### Scenario: Резервна копія та неуспішні результати
-- **WHEN** наявна лише резервна копія успіху, пошкоджений первинний запис, пропуск, невиконана перевірка, невдача або прийнята попередня невдача
-- **THEN** жоден з них не стає повторно використаним успіхом
-- **AND** порожня команда зберігає чинну семантику пропуску
-
-#### Scenario: Подія редагування
-- **WHEN** політика або worker сигналізує про запис файлу
-- **THEN** перевірка актуальності не запускає тести й не дозволяє використати застарілий ключ через latest чи навпаки
-- **AND** після зміни лише позначки завдання чи handoff успіх лишається придатним, а підтвердження завершення потребує актуальних необроблених дайджестів
-- **AND** зміна тексту завдання або коду скидає успіх

@@ -118,40 +118,6 @@ test('parseDeltaSpec reads the RENAMED section as FROM/TO pairs', () => {
   assert.deepEqual(parseDeltaSpec('## ADDED Requirements\n\n### Requirement: X\n\nbody\n').RENAMED, []);
 });
 
-test('gate-check --review requires tasks even when task contract lint is advisory or disabled', () => {
-  withProject('aok-review-tasks-', (dir) => {
-    const change = makeChange(dir, 'add-auth', { authDelta: `## ADDED Requirements\n\n${REQ('New Req', 'New.')}` });
-    const tasks = join(change, 'tasks.md');
-    rmSync(tasks);
-    for (const [mode, content] of [['warn', null], ['strict', '  \n'], ['off', '## Tasks\nPending.\n'], ['off', '- [ ]  \n']]) {
-      writeFileSync(join(dir, '.agents/orchestrator.yaml'), `pipeline:\n  task_contract: ${mode}\n`);
-      if (content !== null) writeFileSync(tasks, content);
-      const report = gateCheckReview(dir, 'add-auth');
-      assert.equal(report.status, 1, JSON.stringify({ mode, content, report }));
-      assert.equal(report.pass, false);
-      assert.ok(report.errors.some(e => e.includes('tasks.md')), JSON.stringify(report));
-    }
-    writeFileSync(tasks, '- [x] Legacy task without contract fields\r\n');
-    writeFileSync(join(dir, '.agents/orchestrator.yaml'), 'pipeline:\n  task_contract: warn\n');
-    assert.deepEqual(gateCheckReview(dir, 'add-auth'), { status: 0, pass: true, errors: [] });
-  });
-});
-
-test('gate-check --review rejects blank plan sections, a blank design and missing delta specs', () => {
-  withProject('aok-review-artifacts-', (dir) => {
-    const change = makeChange(dir, 'add-auth', { authDelta: `## ADDED Requirements\n\n${REQ('New Req', 'New.')}` });
-    writeFileSync(join(change, 'proposal.md'), '## Non-goals\n  \n## Acceptance criteria\n');
-    writeFileSync(join(change, 'design.md'), '  \n');
-    rmSync(join(change, 'specs'), { recursive: true });
-    const report = gateCheckReview(dir, 'add-auth');
-    assert.equal(report.status, 1);
-    assert.equal(report.pass, false);
-    for (const issue of ['Non-goals', 'Acceptance criteria', 'design.md', 'specs']) {
-      assert.ok(report.errors.some(e => e.includes(issue)), JSON.stringify(report));
-    }
-  });
-});
-
 test('gate-check --review passes when MODIFIED/REMOVED headings match the main spec', () => {
   withProject('aok-heading-ok-', (dir) => {
     makeChange(dir, 'add-auth', {

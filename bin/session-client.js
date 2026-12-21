@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, statSync } from 'fs';
+import { closeSync, existsSync, openSync, readFileSync, readdirSync, readlinkSync, readSync, statSync } from 'fs';
 import { join } from 'path';
 import { homedir as osHomedir } from 'os';
 import { execFileSync } from 'child_process';
@@ -188,8 +188,10 @@ export function readAmpSessionHint(options = {}) {
   };
 }
 
-function codexHome(env, homedir) {
-  return trim(env.CODEX_HOME) || join(homedir || env.HOME || osHomedir(), '.codex');
+function codexSessionsDir(env, homedir) {
+  const root = trim(env.CODEX_HOME);
+  if (root) return join(root, 'sessions');
+  return join(homedir || env.HOME || osHomedir(), '.codex', 'sessions');
 }
 
 function listRolloutFiles(dir, found = []) {
@@ -255,74 +257,6 @@ function readRolloutSessionMeta(filePath) {
   }
 }
 
-// A long-lived thread can switch models. Read backwards to the last complete
-// turn context without loading the conversation or parsing tool outputs.
-function latestTurnModel(file) {
-  const fd = openSync(file, 'r');
-  try {
-    let offset = fstatSync(fd).size;
-    let tail = Buffer.alloc(0);
-    while (offset > 0) {
-      const chunk = Buffer.alloc(Math.min(offset, 128 * 1024));
-      offset -= chunk.length;
-      if (readSync(fd, chunk, 0, chunk.length, offset) !== chunk.length) break;
-      const data = Buffer.concat([chunk, tail]);
-      let end = data.length;
-      while (end > 0) {
-        const start = data.lastIndexOf(10, end - 1);
-        if (start < 0 && offset > 0) break;
-        const line = data.subarray(start + 1, end);
-        if (line.includes('"turn_context"')) {
-          try {
-            const row = JSON.parse(line.toString('utf8'));
-            if (row.type === 'turn_context') return row.payload?.model;
-          } catch { /* A writer may still be appending the final line. */ }
-        }
-        end = start;
-      }
-      if (!offset) break;
-      // Bound the carry for very large embedded images and tool results.
-      tail = end > 4 * 1024 * 1024 ? Buffer.alloc(0) : data.subarray(0, end);
-    }
-  } finally {
-    closeSync(fd);
-  }
-}
-
-export function readCodexModel(env = process.env) {
-  const home = codexHome(env);
-  const thread = trim(env.CODEX_THREAD_ID) || trim(env.CODEX_SESSION_ID);
-  // A recent thread in this checkout may belong to a different chat or agent.
-  if (/^[a-zA-Z0-9_-]{1,128}$/.test(thread)) {
-    for (const file of listRolloutFiles(join(home, 'sessions'))) {
-      if (!file.endsWith('-' + thread + '.jsonl')) continue;
-      const meta = readRolloutSessionMeta(file);
-      if ((meta?.id ?? meta?.session_id) !== thread) continue;
-      try {
-        const model = latestTurnModel(file);
-        if (typeof model === 'string' && model.trim()) return { model: model.trim(), source: 'session' };
-      } catch { /* The session may have been moved or archived. */ }
-    }
-  }
-  try {
-    // Skip multiline instructions and stop before profiles and tool tables.
-    let multiline;
-    for (const line of readFileSync(join(home, 'config.toml'), 'utf8').split(/\r?\n/)) {
-      if (multiline) {
-        if (line.includes(multiline)) multiline = null;
-        continue;
-      }
-      if (/^\s*#/.test(line)) continue;
-      if (/^\s*\[/.test(line)) break;
-      const block = line.match(/^\s*[^=]+=\s*("""|''')/);
-      if (block && !line.slice(block[0].length).includes(block[1])) multiline = block[1];
-      const match = line.match(/^\s*(?:model|"model"|'model')\s*=\s*(["'])([^"']+)\1\s*(?:#.*)?$/);
-      if (match) return { model: match[2].trim(), source: 'config' };
-    }
-  } catch { /* A CLI with no user config may use an implicit default. */ }
-  return null;
-}
-
 function fileMtimeMs(filePath) {
   try {
     return statSync(filePath).mtimeMs;
@@ -338,7 +272,7 @@ function newestCodexRollout(options, requireFresh) {
   const project = trim(options.cwd);
   if (!project) return null;
   let best = null;
-  for (const filePath of listRolloutFiles(join(codexHome(env, options.homedir), 'sessions'))) {
+  for (const filePath of listRolloutFiles(codexSessionsDir(env, options.homedir))) {
     const payload = readRolloutSessionMeta(filePath);
     if (!payload || trim(payload.cwd) !== project) continue;
     const sessionId = trim(payload.session_id);

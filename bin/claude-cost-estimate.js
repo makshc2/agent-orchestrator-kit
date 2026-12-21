@@ -18,8 +18,7 @@ const RATES = {
 // fallback prices them at $0.3/M instead of the full input rate.
 const FALLBACK_RATES = { input: 3, cacheRead: 0.3, cacheWrite: 3, output: 15 };
 
-export function ratesForModel(model, { exact = false } = {}) {
-  if (exact) return typeof model === 'string' && Object.hasOwn(RATES, model) ? RATES[model] : null;
+export function ratesForModel(model) {
   const id = String(model || '').toLowerCase();
   return Object.entries(RATES)
     .sort(([a], [b]) => b.length - a.length)

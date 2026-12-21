@@ -18,8 +18,7 @@ const FALLBACK_INPUT_PER_M = 3;
 const FALLBACK_OUTPUT_PER_M = 15;
 const FALLBACK_TOTAL_PER_M = 3.5;
 
-export function ratesForModel(model, { exact = false } = {}) {
-  if (exact && (typeof model !== 'string' || !/^grok-4[.-][56](-fast)?$/.test(model))) return null;
+function ratesForModel(model) {
   const id = String(model || '').toLowerCase();
   if (!id) return null;
   let rates = null;

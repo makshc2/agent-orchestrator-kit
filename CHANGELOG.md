@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-21
+
+- Restore the standalone 0.26.0 orchestrator. Factory commands and their runtime are now maintained separately in agentik-factory.
+
 ## [0.28.1] - 2026-12-21
 
 ### Changed

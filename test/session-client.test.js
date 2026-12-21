@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { detectSessionClient, resolveRestoreClient, readAmpSessionHint, readCodexModel, parseAmpThreadList, isUsableTtyPath } from '../bin/session-client.js';
+import { detectSessionClient, resolveRestoreClient, readAmpSessionHint, parseAmpThreadList, isUsableTtyPath } from '../bin/session-client.js';
 import { collectSpend } from '../bin/spend-collect.js';
 
 test('detectSessionClient: Amp env beats Cursor env', () => {
@@ -293,42 +293,6 @@ function writeCodexRollout(sessionsRoot, { cwd, sessionId, timestamp, name = 'ro
   if (mtime != null) utimesSync(file, new Date(mtime), new Date(mtime));
   return file;
 }
-
-test('readCodexModel uses matching session metadata and the latest complete turn across long tool outputs', t => {
-  const { root, home, codexHome, cwd } = codexFixture('aok-codex-model-');
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const env = { HOME: home, CODEX_HOME: codexHome, CODEX_SESSION_ID: 'second', CODEX_THREAD_ID: 'first' };
-  const sessions = join(codexHome, 'sessions');
-  const context = model => JSON.stringify({ type: 'turn_context', payload: { model } }) + '\n';
-  const make = (id, name = id) => writeCodexRollout(sessions, { cwd, sessionId: id, name: 'rollout-' + name + '.jsonl' });
-  appendFileSync(make('mismatch', '0-first'), context('wrong-thread'));
-  const first = make('first');
-  appendFileSync(first, context('old') + context('gpt-6.3-astra'));
-  appendFileSync(first, JSON.stringify({ type: 'response_item', payload: { data: 'x'.repeat(270000), model: 'ignored' } })
-    + '\n{"type":"turn_context","payload":');
-  appendFileSync(make('second'), context('gpt-6.2-sol'));
-  assert.deepEqual(readCodexModel(env), { model: 'gpt-6.3-astra', source: 'session' });
-  delete env.CODEX_THREAD_ID;
-  assert.deepEqual(readCodexModel(env), { model: 'gpt-6.2-sol', source: 'session' });
-  delete env.CODEX_SESSION_ID;
-  assert.equal(readCodexModel(env), null);
-});
-
-test('readCodexModel reads the top-level user setting only, with CODEX_HOME taking precedence', t => {
-  const { root, home, codexHome } = codexFixture('aok-codex-config-');
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  mkdirSync(join(home, '.codex'));
-  writeFileSync(join(home, '.codex/config.toml'), '# model = "ignored"\n model = "gpt-6-luna" # comment\n');
-  assert.deepEqual(readCodexModel({ HOME: home }), { model: 'gpt-6-luna', source: 'config' });
-  const env = { HOME: home, CODEX_HOME: codexHome };
-  const file = join(codexHome, 'config.toml');
-  writeFileSync(file, "[profiles.unused]\nmodel = 'ignored'\n");
-  assert.equal(readCodexModel(env), null);
-  writeFileSync(file, "developer_instructions = '''\nmodel = 'ignored'\n'''\nmodel = 'gpt-6-sol'\n");
-  assert.deepEqual(readCodexModel(env), { model: 'gpt-6-sol', source: 'config' });
-  writeFileSync(file, "model='gpt-6.1-terra'\n[profiles.unused]\nmodel = 'ignored'\n");
-  assert.deepEqual(readCodexModel(env), { model: 'gpt-6.1-terra', source: 'config' });
-});
 
 function writeFreshAmpSession(dir, lastThreadId, updatedAt) {
   mkdirSync(dir, { recursive: true });

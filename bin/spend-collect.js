@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'fs';
 import { join, basename, sep } from 'path';
 import { homedir as osHomedir } from 'os';
@@ -11,16 +10,6 @@ import { describeOpenAiCostEstimate } from './openai-cost-estimate.js';
 import { ampAgentMode, matchAmpUsageModel, parseAmpUsageDetails } from './amp-usage.js';
 
 const PLATFORMS = ['cursor', 'claude', 'amp', 'codex'];
-
-function bindingKey(value) {
-  return typeof value === 'string' && value.trim()
-    ? createHash('sha256').update(value.trim()).digest('hex') : null;
-}
-
-function observeKey(keys, id, value) {
-  const key = bindingKey(value);
-  keys.set(id, keys.has(id) && keys.get(id) !== key ? null : key);
-}
 
 function numOrNull(value) {
   if (value == null || value === '') return null;
@@ -40,16 +29,12 @@ export function cursorSpendFingerprint(row) {
   if (input == null && output == null) return null;
   const model = String(row.model || row.modelId || '');
   const cache = numOrNull(row.cacheReadTokens) ?? 0;
-  const key = row.fingerprint ?? bindingKey(row.conversationId);
-  return `${key ?? ''}|${model}|${input ?? 0}|${output ?? 0}|${cache}`;
+  return `${model}|${input ?? 0}|${output ?? 0}|${cache}`;
 }
 
-function preferCursorSource(previous, next, recorded) {
+function preferCursorSource(previous, next) {
   if (!previous) return next;
   if (!next) return previous;
-  if (recorded && recorded.has(previous.id) !== recorded.has(next.id)) {
-    return recorded.has(previous.id) ? previous : next;
-  }
   if (next.event === 'stop' && previous.event !== 'stop') return next;
   if (previous.event === 'stop' && next.event !== 'stop') return previous;
   const prevAt = Date.parse(previous.at);
@@ -228,21 +213,11 @@ function isClaudeAssistant(row) {
   return false;
 }
 
-function collectClaude({ cwd, windowStart, windowEnd, existing, existingClaudeIds, claudeBlockedBy, env, homedir, notes }) {
+function collectClaude({ cwd, windowStart, windowEnd, existing, env, homedir, notes }) {
   const home = homedir || env.HOME || osHomedir();
   const encoded = encodeClaudeProjectDir(cwd);
   const projectDir = join(home, '.claude', 'projects', encoded);
   const sources = [];
-  if (claudeBlockedBy.length > 0) {
-    const denied = claudeBlockedBy.find(path => path === 'openspec/changes' || path === 'openspec/changes/archive');
-    if (denied) {
-      notes.push(`claude: skipped, EACCES listing ${denied}. Restore access and run metrics NAME --collect`);
-    } else {
-      notes.push('claude: skipped, unreadable metrics.json in ' + claudeBlockedBy.join(', ') + '; repair it and run metrics <change> --collect');
-    }
-    return sources;
-  }
-  const shared = new Set();
   if (!existsSync(projectDir)) {
     notes.push('claude: project folder missing');
     return sources;
@@ -267,7 +242,6 @@ function collectClaude({ cwd, windowStart, windowEnd, existing, existingClaudeId
       }
     } catch {}
   }
-  const keys = new Map();
   const bestById = new Map();
   for (const file of files) {
     let text;
@@ -290,11 +264,9 @@ function collectClaude({ cwd, windowStart, windowEnd, existing, existingClaudeId
       if (!usage || typeof usage !== 'object') continue;
       const id = message.id;
       if (id == null || id === '') continue;
-      observeKey(keys, String(id), row.sessionId);
       if (existing.has(String(id))) continue;
       if (row.cwd !== cwd && !String(row.cwd || '').startsWith(`${cwd}${sep}`)) continue;
       if (!inWindow(row.timestamp, windowStart, windowEnd)) continue;
-      if (existingClaudeIds.has(String(id))) { shared.add(String(id)); continue; }
       const cacheReadTokens = numOrNull(usage.cache_read_input_tokens ?? usage.cacheReadInputTokens);
       const cacheCreationTokens = numOrNull(usage.cache_creation_input_tokens ?? usage.cacheCreationInputTokens);
       const described = describeClaudeCostEstimate({
@@ -328,11 +300,7 @@ function collectClaude({ cwd, windowStart, windowEnd, existing, existingClaudeId
       }
     }
   }
-  if (shared.size) notes.push('claude: ' + shared.size + ' row(s) already counted by another change, skipped');
-  for (const [id, record] of bestById) {
-    if (keys.get(id)) record.fingerprint = keys.get(id);
-    sources.push(record);
-  }
+  sources.push(...bestById.values());
   return sources;
 }
 
@@ -757,8 +725,7 @@ export function enrichMetricsCursorEstimates(metrics, cwd) {
   return changed;
 }
 
-function collectCursor({ cwd, windowStart, windowEnd, existing, existingSourceTotals, existingSources, notes, env,
-  cursorConversationId, onCursorKeys }) {
+function collectCursor({ cwd, windowStart, windowEnd, existing, existingSources, notes, env, cursorConversationId }) {
   const filePath = join(cwd, CURSOR_USAGE_FILE_REL);
   if (!existsSync(filePath)) {
     notes.push('cursor: usage file missing (spend hook not installed or no turns recorded yet)');
@@ -781,7 +748,6 @@ function collectCursor({ cwd, windowStart, windowEnd, existing, existingSourceTo
   // several times with cumulative turn totals; keep the largest record per id.
   // Cursor sometimes omits generation_id, so stop + afterAgentResponse get two
   // ids for one turn — collapse those by token fingerprint.
-  const keys = new Map();
   const bestById = new Map();
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
@@ -794,23 +760,18 @@ function collectCursor({ cwd, windowStart, windowEnd, existing, existingSourceTo
     if (!row || typeof row !== 'object') continue;
     const id = row.id == null || row.id === '' ? null : String(row.id);
     if (!id) continue;
-    observeKey(keys, id, row.conversationId);
     if (filterId) {
       const rowConversationId = row.conversationId == null || row.conversationId === ''
         ? ''
         : String(row.conversationId).trim();
       if (rowConversationId !== filterId) continue;
     }
+    if (!inWindow(row.at, windowStart, windowEnd)) continue;
     const inputTokens = numOrNull(row.inputTokens);
     const outputTokens = numOrNull(row.outputTokens);
     if (inputTokens == null && outputTokens == null) continue;
-    // An earlier collection may have credited afterAgentResponse before
-    // its paired stop arrived with a different id, even in another window.
-    const previousTotal = numOrNull(existingSourceTotals[id]);
-    if (existing.has(id) && (previousTotal == null || (inputTokens ?? 0) + (outputTokens ?? 0) <= previousTotal)) {
-      existingFingerprints.add(cursorSpendFingerprint({ ...row, fingerprint: bindingKey(row.conversationId) }));
-    }
-    if (!inWindow(row.at, windowStart, windowEnd)) continue;
+    const fp = cursorSpendFingerprint(row);
+    if (fp && existingFingerprints.has(fp)) continue;
     const model = row.model || row.modelId;
     const cacheReadTokens = numOrNull(row.cacheReadTokens);
     const described = describeCursorCostEstimate({
@@ -839,13 +800,10 @@ function collectCursor({ cwd, windowStart, windowEnd, existing, existingSourceTo
       bestById.set(id, record);
     }
   }
-  onCursorKeys?.(keys);
   const bestByFingerprint = new Map();
   for (const record of bestById.values()) {
-    if (keys.get(record.id)) record.fingerprint = keys.get(record.id);
     const fp = cursorSpendFingerprint(record) || record.id;
-    if (existingFingerprints.has(fp)) continue;
-    bestByFingerprint.set(fp, preferCursorSource(bestByFingerprint.get(fp), record, existing));
+    bestByFingerprint.set(fp, preferCursorSource(bestByFingerprint.get(fp), record));
   }
   return [...bestByFingerprint.values()].map(stripCursorCollectMeta);
 }
@@ -897,43 +855,24 @@ function readJsonlObjects(filePath) {
   return rows;
 }
 
-function codexEventCounters(row) {
-  const info = row.payload.info;
-  const usage = info && typeof info === 'object' && info.total_token_usage && typeof info.total_token_usage === 'object'
-    ? info.total_token_usage
-    : {};
-  const inputTokens = numOrNull(usage.input_tokens);
-  const outputTokens = numOrNull(usage.output_tokens);
-  let totalTokens = numOrNull(usage.total_tokens);
-  if (totalTokens == null && (inputTokens != null || outputTokens != null)) totalTokens = (inputTokens ?? 0) + (outputTokens ?? 0);
-  return { totalTokens, inputTokens, outputTokens, cacheReadTokens: numOrNull(usage.cached_input_tokens) };
-}
-
 function codexSourceFromRollout(filePath, cwd, windowStart, windowEnd) {
   const rows = readJsonlObjects(filePath);
   if (!rows) return null;
-  let metaRow = null;
+  let meta = null;
   let model = null;
   let tokenEvent = null;
-  let peak = null;
   for (const row of rows) {
     if (row.type === 'session_meta' && row.payload && typeof row.payload === 'object') {
-      // A forked child repeats the parent id in a second row: the first row names the thread.
-      if (!metaRow) metaRow = row;
+      if (!meta) meta = row.payload;
     } else if (row.type === 'turn_context' && row.payload && typeof row.payload === 'object') {
       if (row.payload.model != null && row.payload.model !== '') model = String(row.payload.model);
     } else if (row.type === 'event_msg' && row.payload && row.payload.type === 'token_count') {
       tokenEvent = row;
-      const counters = codexEventCounters(row);
-      if (counters.totalTokens != null && (!peak || counters.totalTokens >= peak.totalTokens)) peak = counters;
     }
   }
-  const meta = metaRow && metaRow.payload;
   if (!meta || !pathsEqual(meta.cwd, cwd)) return null;
-  const sessionId = meta.session_id;
-  if (sessionId == null || sessionId === '') return null;
-  const threadKnown = meta.id != null && meta.id !== '';
-  const id = threadKnown ? String(meta.id) : sessionId;
+  const id = meta.session_id;
+  if (id == null || id === '') return null;
   if (!tokenEvent || !inWindow(tokenEvent.timestamp, windowStart, windowEnd)) return null;
   const info = tokenEvent.payload.info;
   const usage = info && typeof info === 'object' && info.total_token_usage && typeof info.total_token_usage === 'object'
@@ -963,10 +902,6 @@ function codexSourceFromRollout(filePath, cwd, windowStart, windowEnd) {
     costSource: described ? described.costSource : null,
   });
   if (explicitTotal != null) record.totalTokens = explicitTotal;
-  record.sessionId = String(sessionId);
-  record.threadKnown = threadKnown;
-  record.startedAt = metaRow.timestamp == null || metaRow.timestamp === '' ? null : metaRow.timestamp;
-  record.peak = peak;
   return record;
 }
 
@@ -983,21 +918,12 @@ function collectCodex({ cwd, windowStart, windowEnd, env, homedir, notes }) {
     notes.push('codex: cannot read sessions folder');
     return [];
   }
-  const sources = new Map();
-  const duplicates = new Set();
+  const sources = [];
   for (const filePath of files) {
     const record = codexSourceFromRollout(filePath, cwd, windowStart, windowEnd);
-    if (!record) continue;
-    const kept = sources.get(record.id);
-    if (kept) duplicates.add(record.id);
-    const total = numOrNull(record.totalTokens) ?? 0;
-    const keptTotal = kept ? numOrNull(kept.totalTokens) ?? 0 : null;
-    if (!kept || total > keptTotal || (total === keptTotal && parseTime(record.at) > parseTime(kept.at))) {
-      sources.set(record.id, record);
-    }
+    if (record) sources.push(record);
   }
-  for (const id of duplicates) notes.push(`codex: duplicate thread id ${id}, kept the largest counter`);
-  return [...sources.values()];
+  return sources;
 }
 
 function aggregate(sources) {
@@ -1057,14 +983,6 @@ export function collectSpend(options = {}) {
   const existingSourceTotals = options.existingSourceTotals && typeof options.existingSourceTotals === 'object'
     ? options.existingSourceTotals
     : {};
-  const existingClaudeIds = new Set(
-    Array.isArray(options.existingClaudeSourceIds)
-      ? options.existingClaudeSourceIds.map(String)
-      : options.existingClaudeSourceIds instanceof Set
-        ? [...options.existingClaudeSourceIds].map(String)
-        : [],
-  );
-  const claudeBlockedBy = Array.isArray(options.claudeBlockedBy) ? options.claudeBlockedBy.map(String) : [];
   const windowStart = options.windowStart;
   const windowEnd = options.windowEnd;
   const notes = [];
@@ -1078,10 +996,7 @@ export function collectSpend(options = {}) {
     windowStart,
     windowEnd,
     existing,
-    existingClaudeIds,
-    claudeBlockedBy,
     existingSources,
-    onCursorKeys: options.onCursorKeys,
     existingSourceTotals,
     env,
     homedir,
@@ -1138,7 +1053,6 @@ export function collectSpend(options = {}) {
     }
   }
   sources = sources.filter((source) => {
-    if (options.deferCodexProgress && source?.platform === 'codex') return true;
     if (!source || !existing.has(String(source.id))) return true;
     if (!Object.hasOwn(existingSourceTotals, source.id)) return false;
     return (numOrNull(source.totalTokens) ?? 0) > (numOrNull(existingSourceTotals[source.id]) ?? 0);

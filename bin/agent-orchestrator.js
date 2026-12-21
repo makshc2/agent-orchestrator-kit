@@ -1,32 +1,17 @@
 #!/usr/bin/env node
-import { Command, program } from 'commander';
+import { program } from 'commander';
 import pc from 'picocolors';
-import { readFileSync, readSync, lstatSync, existsSync, mkdirSync, copyFileSync, readdirSync, statSync, writeFileSync, rmSync, renameSync, chmodSync, realpathSync } from 'fs';
-import { isatty } from 'node:tty';
-import { join, dirname, basename, resolve, isAbsolute } from 'path';
-import { isDeepStrictEqual } from 'node:util';
+import { readFileSync, existsSync, mkdirSync, copyFileSync, readdirSync, statSync, writeFileSync, rmSync, renameSync, chmodSync, realpathSync } from 'fs';
+import { join, dirname, basename, resolve } from 'path';
 import { fileURLToPath } from 'url';
 import { execSync, execFileSync } from 'child_process';
-import { parseEnvFile, parseFigmaUrl, readFigmaToken } from './figma.js';
-import { reviewVerdicts } from './review-verdict.js';
-import {
-  INSTALLED_PREFIX as FACTORY_PREFIX, callInfo, factoryStoreIssue, holdFactory, intakeDone, operatorFor, statusReport, usageLine, validName,
-} from '../scripts/factory-status.mjs';
-import { codexLines, liveView, readLive } from '../scripts/factory-live.mjs';
-import { randomUUID } from 'node:crypto';
-import { attributeCodex, projectSourceIds, warnAttribution, withMetricsLock } from './codex-progress.js';
 import { collectSpend } from './spend-collect.js';
 import { describeClaudeCostEstimate } from './claude-cost-estimate.js';
 import { resolveRestoreClient, ampThreadIdFromEnv } from './session-client.js';
-import { changeIssues, validateProjectedSpecs } from './spec-preflight.js';
+import { validateProjectedSpecs } from './spec-preflight.js';
 import { collectRecoverySources } from './recovery-sources.js';
-import { CANONICAL_ROLE_TOKENS, readKnowledge, renderKnowledge, slug, validKnowledgePath } from './project-knowledge.js';
-import { storedLanguage } from '../scripts/factory-language.mjs';
-import { cliMessages } from '../scripts/factory-cli-messages.mjs';
-import { sessionMessages } from '../scripts/factory-session-messages.mjs';
 import { buildRecoveryBriefing } from './session-recovery.js';
 import { syncInstructionMirrors } from './instruction-mirrors.js';
-import { refreshRootInstructions } from './root-instructions.js';
 import {
   HOOK_CLIENTS,
   enableHooksClient,
@@ -126,7 +111,6 @@ const GITIGNORE_LINES = [
   '.agents/github.local.env',
   '.agents/gitlab.local.env',
   '.agents/spend/',
-  '.agents/factory/',
 ];
 
 const FIGMA_ENV_REL = join('.agents', 'figma.local.env');
@@ -315,7 +299,7 @@ function gitignoreLines(content) {
   return content.split('\n').map((l) => l.trim()).filter(Boolean);
 }
 
-function mergeGitignore(projectDir, lines, { silent = false } = {}) {
+function mergeGitignore(projectDir, lines) {
   const gitignorePath = join(projectDir, '.gitignore');
   const raw = existsSync(gitignorePath) ? readFileSync(gitignorePath, 'utf-8') : '';
   const existing = gitignoreLines(raw);
@@ -323,7 +307,34 @@ function mergeGitignore(projectDir, lines, { silent = false } = {}) {
   if (toAdd.length === 0) return;
   const prefix = raw.length > 0 && !raw.endsWith('\n') ? '\n' : '';
   writeFileSync(gitignorePath, raw + prefix + toAdd.join('\n') + '\n');
-  if (!silent) log.ok('.gitignore updated');
+  log.ok('.gitignore updated');
+}
+
+function parseEnvFile(filePath) {
+  if (!existsSync(filePath)) return {};
+  const values = {};
+  for (const line of readFileSync(filePath, 'utf-8').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq === -1) continue;
+    const key = trimmed.slice(0, eq).trim();
+    let value = trimmed.slice(eq + 1).trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'"))
+    ) {
+      value = value.slice(1, -1);
+    }
+    values[key] = value;
+  }
+  return values;
+}
+
+function readFigmaToken(projectDir) {
+  const envPath = join(projectDir, FIGMA_ENV_REL);
+  const values = parseEnvFile(envPath);
+  return values.FIGMA_ACCESS_TOKEN || values.FIGMA_API_KEY || '';
 }
 
 function isFigmaConfigured(projectDir) {
@@ -346,7 +357,6 @@ function ensureFigmaEnvFile(projectDir) {
 
   mkdirSync(dirname(dest), { recursive: true });
   copyFileSync(src, dest);
-  chmodSync(dest, 0o600);
   return { created: true, path: dest };
 }
 
@@ -368,7 +378,6 @@ function ensureFigmaMcpEntry(projectDir) {
     args: ['scripts/figma-mcp-launcher.cjs'],
   };
 
-  upsertCodexMcpServer(projectDir, 'figma', figmaServer);
   const cursorPath = join(projectDir, '.mcp.json');
   if (existsSync(cursorPath)) {
     try {
@@ -406,6 +415,11 @@ function ensureFigmaMcpEntry(projectDir) {
 
 function memoryServerConfig() {
   return { command: 'node', args: [MEMORY_LAUNCHER_REL.replace(/\\/g, '/')] };
+}
+
+function isMemoryLauncher(server) {
+  const args = server?.args || [];
+  return server?.command === 'node' && args.some((arg) => String(arg).includes('memory-mcp-launcher.cjs'));
 }
 
 function refreshMemoryManagedFiles(projectDir) {
@@ -711,72 +725,63 @@ function readJsonFile(filePath) {
   }
 }
 
-const MCP_JSON_CLIENTS = [
-  { file: '.cursor/mcp.json', key: 'mcpServers', example: MCP_EXAMPLE_REL, cursor: true },
-  { file: '.mcp.json', key: 'mcpServers', example: MCP_EXAMPLE_REL },
-  { file: '.amp/settings.json', key: 'amp.mcpServers', example: AMP_EXAMPLE_REL, amp: true },
-];
-const LEGACY_MEMORY = {
-  command: 'npx',
-  args: ['-y', '@modelcontextprotocol/server-memory'],
-  env: { MEMORY_FILE_PATH: '.cursor/memory.json' },
-};
-
-function isManagedLauncher(server, relative, amp) {
-  if (server?.command !== 'node' || Object.keys(server).length !== 2 ||
-      !Array.isArray(server.args) || server.args.length !== 1) return false;
-  const [arg] = server.args;
-  // An Amp project may have moved since the previous setup.
-  return arg === relative || (amp && typeof arg === 'string' && isAbsolute(arg) &&
-    arg.replace(/\\/g, '/').endsWith('/' + relative));
-}
-
-function mergeMcpJson(projectDir, setup) {
-  const configs = { memory: memoryServerConfig(), ...MCP_SERVER_CONFIGS };
-  for (const { file, key, example, amp, cursor } of MCP_JSON_CLIENTS) {
-    const path = join(projectDir, file);
-    const fresh = !existsSync(path);
-    const cfg = readJsonFile(fresh ? join(projectDir, example) : path);
-    const isMap = value => value && typeof value === 'object' && !Array.isArray(value);
-    if (!isMap(cfg) || (Object.hasOwn(cfg, key) && !isMap(cfg[key]))) {
-      log.warn(`${file} invalid JSON or server map — skipped`);
-      continue;
-    }
-    const servers = cfg[key] ??= {};
-    if (fresh) {
-      for (const name of OPTIONAL_MCP_SEED_STRIP) delete servers[name];
-    }
-    let changed = fresh;
-    for (const [name, server] of Object.entries(configs)) {
-      const present = Object.hasOwn(servers, name);
-      const required = name === 'memory' || setup?.vcs === name || (name === 'browser' && setup?.browser);
-      const remove = setup && (name === 'github' || name === 'gitlab') && !required;
-      if (!present && !required) continue;
-      const current = servers[name];
-      const [relative] = server.args;
-      const legacy = name === 'memory' && !cursor && isDeepStrictEqual(current, LEGACY_MEMORY);
-      if (present && !legacy && !isManagedLauncher(current, relative, amp)) {
-        log.warn(`${file} conflicting ${name} server — kept existing entry`);
-        continue;
-      }
-      if (remove) {
-        delete servers[name];
-      } else {
-        const desired = amp ? { command: 'node', args: [resolve(projectDir, relative)] } : server;
-        if (isDeepStrictEqual(current, desired)) continue;
-        servers[name] = desired;
-      }
+function stripMcpServers(filePath, serversKey, names) {
+  if (!existsSync(filePath) || !names.length) return;
+  const cfg = readJsonFile(filePath);
+  if (!cfg) return;
+  const servers = cfg[serversKey] || {};
+  let changed = false;
+  for (const name of names) {
+    if (servers[name]) {
+      delete servers[name];
       changed = true;
     }
-    if (changed) {
-      writeJsonFile(path, cfg);
-      log.ok(`${file} ${fresh ? 'created from example' : 'updated'}`);
-    }
   }
+  if (!changed) return;
+  cfg[serversKey] = servers;
+  writeJsonFile(filePath, cfg);
+}
+
+function seedLiveMcpFromExample(livePath, examplePath, serversKey, stripNames, label) {
+  if (existsSync(livePath) || !existsSync(examplePath)) return false;
+  copyFileSync(examplePath, livePath);
+  stripMcpServers(livePath, serversKey, stripNames);
+  log.ok(`${label} created from example`);
+  return true;
+}
+
+function upsertMcpServer(cfg, key, name, server, label) {
+  const servers = cfg[key] || {};
+  if (servers[name]) {
+    log.ok(`${label} already has ${name} server`);
+  } else {
+    servers[name] = server;
+    log.ok(`${label} ← added ${name} server`);
+  }
+  cfg[key] = servers;
+  return cfg;
+}
+
+function writeMcpServerEntry(filePath, serversKey, name, server, label) {
+  if (!existsSync(filePath)) return;
+  const cfg = readJsonFile(filePath);
+  if (!cfg) {
+    log.warn(`${label} present but invalid JSON — merge ${name} server manually from .agents/mcp.json.example`);
+    return;
+  }
+  writeJsonFile(filePath, upsertMcpServer(cfg, serversKey, name, server, label));
 }
 
 function liveMcpHasServer(projectDir, name) {
-  return MCP_JSON_CLIENTS.some(({ file, key }) => readJsonFile(join(projectDir, file))?.[key]?.[name]);
+  const cursor = readJsonFile(join(projectDir, '.mcp.json'));
+  const amp = readJsonFile(join(projectDir, '.amp', 'settings.json'));
+  return Boolean(cursor?.mcpServers?.[name] || amp?.['amp.mcpServers']?.[name]);
+}
+
+function undetectedVcsNames(kind) {
+  if (kind === 'github') return ['gitlab'];
+  if (kind === 'gitlab') return ['github'];
+  return ['github', 'gitlab'];
 }
 
 function parseMcpInventory(content) {
@@ -929,13 +934,32 @@ function runMcpSetup(projectDir, { vcs = '', browser = true } = {}) {
     }
   }
 
-  mergeMcpJson(projectDir, { vcs: selected.kind, browser });
+  const cursorPath = join(projectDir, '.mcp.json');
+  const ampPath = join(projectDir, '.amp', 'settings.json');
+  const cursorExample = join(projectDir, MCP_EXAMPLE_REL);
+  const ampExample = join(projectDir, AMP_EXAMPLE_REL);
+  const stripOnCreate = [...undetectedVcsNames(selected.kind), ...(browser ? [] : ['browser'])];
+  seedLiveMcpFromExample(cursorPath, cursorExample, 'mcpServers', stripOnCreate, '.mcp.json');
+  mkdirSync(join(projectDir, '.amp'), { recursive: true });
+  seedLiveMcpFromExample(ampPath, ampExample, 'amp.mcpServers', stripOnCreate, '.amp/settings.json');
 
   const namesToAdd = [];
   if (selected.kind === 'github' || selected.kind === 'gitlab') namesToAdd.push(selected.kind);
   if (browser) namesToAdd.push('browser');
   for (const name of namesToAdd) {
+    const server = MCP_SERVER_CONFIGS[name];
+    writeMcpServerEntry(cursorPath, 'mcpServers', name, server, '.mcp.json');
+    writeMcpServerEntry(ampPath, 'amp.mcpServers', name, server, '.amp/settings.json');
+  }
+  for (const name of namesToAdd) {
     upsertCodexMcpServer(projectDir, name, MCP_SERVER_CONFIGS[name]);
+  }
+
+  if (!existsSync(cursorPath)) {
+    log.warn('.mcp.json missing — copy from .agents/mcp.json.example then re-run mcp-setup');
+  }
+  if (!existsSync(ampPath)) {
+    log.warn('.amp/settings.json missing — copy from .agents/amp.settings.json.example then re-run mcp-setup');
   }
 
   log.info('Restart Cursor / Amp after saving tokens');
@@ -998,24 +1022,6 @@ function codexMcpTextIsSafe(text) {
   return !/MEMORY_FILE_PATH|ghp_|glpat-|figd_/.test(text);
 }
 
-// Dotted keys and inline tables can define a server without a [mcp_servers.name] header.
-function codexMcpDeclaration(text, name) {
-  let section = [];
-  for (const raw of text.split('\n')) {
-    const line = raw.trimStart();
-    const header = /^\[([^\]]+)\]\s*(?:#.*)?$/.exec(line);
-    const key = header?.[1] ?? /^([^#=]+)=/.exec(line)?.[1];
-    if (!key) continue;
-    const parts = key.split('.').map(part => part.trim().replace(/^(?:"(\w+)"|'(\w+)')$/, '$1$2'));
-    if (header) section = parts;
-    const path = header ? section : [...section, ...parts];
-    if (path[0] !== 'mcp_servers') continue;
-    if (!header && path.length === 1) return 'inline-map';
-    if (path[1] === name) return 'server';
-  }
-  return null;
-}
-
 function upsertCodexMcpServer(projectDir, name, server) {
   if (!/^[A-Za-z0-9_-]+$/.test(name)) {
     log.warn(`.codex/config.toml — skipped invalid server name ${name}`);
@@ -1033,10 +1039,7 @@ function upsertCodexMcpServer(projectDir, name, server) {
     }
   }
 
-  const bare = codexMcpServerText(name, server);
-  const rendered = name === 'browser'
-    ? bare + 'env_vars = ["PLAYWRIGHT_MCP_HEADLESS", "PLAYWRIGHT_MCP_ISOLATED", "PLAYWRIGHT_MCP_SANDBOX"]\n'
-    : bare;
+  const rendered = codexMcpServerText(name, server);
   if (!codexMcpTextIsSafe(rendered)) {
     log.warn(`${label} — refused to write ${name} server`);
     return false;
@@ -1052,22 +1055,9 @@ function upsertCodexMcpServer(projectDir, name, server) {
       ? `${label} ← updated ${name} server`
       : `${label} ← added ${name} server`;
 
-  if (!span || name === 'browser' || name === 'figma') {
-    // An apparently stock table can still have user-owned settings in a separate subtable.
-    const rest = span ? existing.slice(0, span.start) + existing.slice(span.end) : existing;
-    const declaration = codexMcpDeclaration(rest, name);
-    if (declaration === 'inline-map') {
-      log.warn(`${label} uses an inline mcp_servers map — merge ${name} manually`);
-      return false;
-    }
-    if (declaration || (span && existing.slice(span.start, span.end) !== bare)) {
-      log.ok(kept);
-      return false;
-    }
-  }
   if (span) {
     const current = existing.slice(span.start, span.end);
-    if (name !== 'browser' && (codexMcpTableUsesLauncher(current, server) || current === rendered)) {
+    if (codexMcpTableUsesLauncher(current, server) || current === rendered) {
       log.ok(kept);
       return false;
     }
@@ -1090,6 +1080,20 @@ function upsertCodexMcpServer(projectDir, name, server) {
   return true;
 }
 
+function upsertMemoryServer(cfg, key, label) {
+  const servers = cfg[key] || {};
+  const current = servers.memory;
+  if (isMemoryLauncher(current)) {
+    log.ok(`${label} already uses memory launcher`);
+    cfg[key] = servers;
+    return cfg;
+  }
+  servers.memory = memoryServerConfig();
+  cfg[key] = servers;
+  log.ok(`${label} ← memory launcher (absolute MEMORY_FILE_PATH)`);
+  return cfg;
+}
+
 function ensureMemoryMcpEntry(projectDir) {
   mkdirSync(join(projectDir, '.cursor'), { recursive: true });
   const memoryFile = join(projectDir, MEMORY_FILE_REL);
@@ -1098,7 +1102,31 @@ function ensureMemoryMcpEntry(projectDir) {
     log.ok('.cursor/memory.json created');
   }
 
-  mergeMcpJson(projectDir);
+  const examplePath = join(projectDir, MCP_EXAMPLE_REL);
+  const cursorPath = join(projectDir, '.mcp.json');
+  seedLiveMcpFromExample(cursorPath, examplePath, 'mcpServers', OPTIONAL_MCP_SEED_STRIP, '.mcp.json');
+  if (existsSync(cursorPath)) {
+    try {
+      const cfg = upsertMemoryServer(JSON.parse(readFileSync(cursorPath, 'utf-8')), 'mcpServers', '.mcp.json');
+      writeJsonFile(cursorPath, cfg);
+    } catch {
+      log.warn('.mcp.json present but invalid JSON — merge memory launcher from .agents/mcp.json.example');
+    }
+  }
+
+  mkdirSync(join(projectDir, '.amp'), { recursive: true });
+  const ampExample = join(projectDir, AMP_EXAMPLE_REL);
+  const ampPath = join(projectDir, '.amp', 'settings.json');
+  seedLiveMcpFromExample(ampPath, ampExample, 'amp.mcpServers', OPTIONAL_MCP_SEED_STRIP, '.amp/settings.json');
+  if (existsSync(ampPath)) {
+    try {
+      const cfg = upsertMemoryServer(JSON.parse(readFileSync(ampPath, 'utf-8')), 'amp.mcpServers', '.amp/settings.json');
+      writeJsonFile(ampPath, cfg);
+    } catch {
+      log.warn('.amp/settings.json present but invalid JSON — merge memory launcher manually');
+    }
+  }
+
   upsertCodexMcpServer(projectDir, 'memory', memoryServerConfig());
 }
 
@@ -1495,48 +1523,6 @@ function buildNextSessionPrompt(fields, agentLanguage, meta = {}) {
     .map((line) => `\n${line}`)
     .join('');
 
-  if (meta.messages) {
-    const m = meta.messages;
-    const handoff = `openspec/changes/${name}/handoff.md`;
-    const specialist = spawnName || '<phase-specialist>';
-    const fallback = mode => spawnFallback
-      ? `
-${mode === 'restore' ? m.both : m.failure}: \`session-handoff\` (${mode}, Amp: ${m.spawn} \`subagent-session-handoff\`).`
-      : '';
-    return `${cmd}
-
-${m.intro} \`${name}\` (\`project.agent_language: ${agentLanguage}\`). ${m.phase}
-
-## Role
-- Next role / phase subagent: \`${specialist}\`
-- Amp: ${m.spawn} \`${ampWrapper}\`.
-- Cursor / Claude: ${m.spawn} \`.cursor/agents/${specialist}.md\` / \`.claude/agents/${specialist}.md\`.
-- conductor: ${m.parent}
-
-## Start
-\`npx agent-orchestrator-kit handoff ${name} --restore\` (handoff.md, decisions.md, Attach)
-${m.restore} \`${handoff}\`.${fallback('restore')}
-${m.then} \`Handoff.next_command\`.
-
-## Context
-- Closed role: ${fields.closedRole || m.missing}
-- Change: ${inlineChangeLabel(fields.change, name)}
-- Done:
-${fields.done || m.missing}
-- Blocked:
-${fields.blocked || 'none'}
-- Attach:
-${fields.attach || `- \`openspec/changes/${name}/\``}
-- Subagents for this session:
-${fields.spawn || `- \`${specialist}\``}
-- Constraints:
-${fields.constraints || m.constraints}${extra}
-
-## HARD STOP
-${m.save} \`${handoff}\` → \`npx agent-orchestrator-kit handoff ${name}\` (exit 0) → ${m.exit} (\`/opsx:…\`)${fallback('persist')}
-${m.truth} \`.agents/rules/session-handoff.mdc\`.`;
-  }
-
   if (uk) {
     const restoreFallback = spawnFallback
       ? ' Заспавни `session-handoff` у режимі restore лише якщо недоступні і CLI, і handoff.md (Amp: isolated `subagent-session-handoff`).'
@@ -1699,7 +1685,7 @@ function localIsoDate(now = new Date()) {
 }
 
 const RESTORE_DECISIONS_LIMIT = 10;
-function printRecoveryBriefing(projectDir, changeName, fields, unpersisted, m) {
+function printRecoveryBriefing(projectDir, changeName, fields, unpersisted) {
   if (unpersisted.length === 0) return;
   try {
     const sources = collectRecoverySources(projectDir, changeName, {
@@ -1709,7 +1695,7 @@ function printRecoveryBriefing(projectDir, changeName, fields, unpersisted, m) {
       missingHandoffFields,
       parseDecisionsFileEntries,
     });
-    for (const line of buildRecoveryBriefing(sources, { changeName, messages: m })) console.log(line);
+    for (const line of buildRecoveryBriefing(sources, { changeName })) console.log(line);
   } catch (error) {
     log.warn(`recovery briefing failed: ${String(error.message || error).split('\n')[0]}`);
   }
@@ -1729,15 +1715,15 @@ function newestArtifactMtimeMs(dir, top = true) {
   return newest;
 }
 
-function printUnpersistedWarnings(warnings, m) {
+function printUnpersistedWarnings(warnings) {
   for (const warning of warnings) {
-    log.warn(m ? `UNPERSISTED SESSION — ${warning}. ${m.recover}` : `UNPERSISTED SESSION — ${warning}. Tell the user, and recover what you can from git history and the artifacts before continuing.`);
+    log.warn(`UNPERSISTED SESSION — ${warning}. Tell the user, and recover what you can from git history and the artifacts before continuing.`);
   }
 }
 
 // A previous /opsx:* session that skipped Session Exit leaves no trace the
 // next session would notice; restore is the one place every client passes.
-function collectUnpersistedSessionWarnings(changeDir, m) {
+function collectUnpersistedSessionWarnings(changeDir) {
   const warnings = [];
   if (!existsSync(changeDir)) return warnings;
   try {
@@ -1745,15 +1731,15 @@ function collectUnpersistedSessionWarnings(changeDir, m) {
     if (existsSync(metricsPath)) {
       const pending = JSON.parse(readFileSync(metricsPath, 'utf-8')).pending;
       if (pending && pending.startedAt) {
-        warnings.push(m ? `${pending.role || m.unknown} (${pending.startedAt}) — ${m.missing}: handoff <name>` : `previous session (${pending.role || 'unknown role'}, started ${pending.startedAt}) was never persisted: no \`handoff <name>\` run closed it. Its context may be missing from handoff.md / decisions.md`);
+        warnings.push(`previous session (${pending.role || 'unknown role'}, started ${pending.startedAt}) was never persisted: no \`handoff <name>\` run closed it. Its context may be missing from handoff.md / decisions.md`);
       }
     }
     const handoffPath = join(changeDir, 'handoff.md');
     const newest = newestArtifactMtimeMs(changeDir);
     if (!existsSync(handoffPath)) {
-      if (newest > 0) warnings.push(m ? `handoff.md: ${m.missing}` : 'change has artifacts but no handoff.md: the session that wrote them did not run Session Exit');
+      if (newest > 0) warnings.push('change has artifacts but no handoff.md: the session that wrote them did not run Session Exit');
     } else if (newest > statSync(handoffPath).mtimeMs + UNPERSISTED_MTIME_SLACK_MS) {
-      warnings.push(m ? m.stale : 'handoff.md is older than the change artifacts: the last session edited them without a Session Exit, so handoff.md may be stale');
+      warnings.push('handoff.md is older than the change artifacts: the last session edited them without a Session Exit, so handoff.md may be stale');
     }
   } catch {
     // The check is advisory; a malformed metrics.json must not block restore.
@@ -2046,30 +2032,11 @@ function loadMetricsFile(filePath, changeName, nowIso) {
   });
 }
 
-function metricsWriter(action, enabled = () => true) {
-  return (name, opts) => {
-    if (!enabled(opts)) return action(name, opts);
-    try {
-      return withMetricsLock(process.cwd(), () => action(name, opts));
-    } catch (error) {
-      if (error.code !== 'METRICS_BUSY') throw error;
-      console.error(error.message);
-      process.exitCode = 1;
-    }
-  };
-}
-
 function saveMetricsFile(filePath, metrics) {
   mkdirSync(dirname(filePath), { recursive: true });
   const out = normalizeMetricsV2({ ...metrics });
   delete out.timezone;
-  const temp = `${filePath}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(temp, `${JSON.stringify(out, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
-    renameSync(temp, filePath);
-  } finally {
-    rmSync(temp, { force: true });
-  }
+  writeFileSync(filePath, `${JSON.stringify(out, null, 2)}\n`);
 }
 
 function numOrNull(value) {
@@ -2082,6 +2049,8 @@ function addNullable(a, b) {
   if (a == null && b == null) return null;
   return (a ?? 0) + (b ?? 0);
 }
+
+const CANONICAL_ROLE_TOKENS = ['Explorer', 'Architect', 'Spec Reviewer', 'Implementer', 'Archiver', 'Design Intake'];
 
 function isCanonicalRole(role) {
   return CANONICAL_ROLE_TOKENS.includes(String(role || '').trim());
@@ -2228,11 +2197,11 @@ function leftoverGraceEnd(endedAt) {
 
 function sessionLeftoverEnd(session, pendingStartedAt) {
   const pending = isoOrNull(pendingStartedAt);
-  const grace = leftoverGraceEnd(session?.endedAt);
-  if (pending && (session?.threadId || !grace || parseFlexibleIso(pending) <= parseFlexibleIso(grace))) {
-    return { leftoverEnd: pending, exclusiveEnd: true };
-  }
-  return { leftoverEnd: grace, exclusiveEnd: false };
+  const grace = leftoverGraceEnd(session && session.endedAt);
+  if (session && session.threadId) return pending || grace;
+  if (!pending) return grace;
+  if (!grace) return pending;
+  return earlierTimestamp(pending, grace);
 }
 
 function leftoverTimestampInWindow(at, windowStart, leftoverEnd, exclusiveEnd) {
@@ -2389,12 +2358,17 @@ function mergeModelRows(current, incoming) {
   return [...merged.values()];
 }
 
-function compactCollectedDelta(session, sources) {
+function compactCollectedDelta(session, sources, priorTotals) {
   const adjusted = [];
+  const prior = priorTotals && typeof priorTotals === 'object' && !Array.isArray(priorTotals) ? priorTotals : null;
   for (const source of sources || []) {
     if (!source || source.id == null) continue;
-    // Codex was already reduced against the project history.
-    const previous = source.platform === 'codex' ? null : numOrNull(session.sourceTotals?.[source.id]);
+    const sessionPrevious = numOrNull(session.sourceTotals && session.sourceTotals[source.id]);
+    // A new persist session has empty sourceTotals. Codex ids are cumulative, so the
+    // previous total lives on an earlier session until this one stores the new total.
+    const previous = sessionPrevious == null && source.platform === 'codex'
+      ? numOrNull(prior && prior[source.id])
+      : sessionPrevious;
     const next = numOrNull(source.totalTokens);
     if (previous == null || next == null) {
       adjusted.push(source);
@@ -2408,9 +2382,49 @@ function compactCollectedDelta(session, sources) {
       const value = numOrNull(copy[field]);
       if (value != null) copy[field] = field.includes('Usd') ? roundUsd4(value * ratio) : Math.round(value * ratio);
     }
+    if (source.platform === 'codex') {
+      const cache = numOrNull(copy.cacheReadTokens);
+      if (cache != null) copy.cacheReadTokens = Math.round(cache * ratio);
+    }
     adjusted.push(copy);
   }
   return adjusted;
+}
+
+function sourcesForSessionSpend(session, incoming, delta) {
+  let hasCodex = false;
+  for (const source of incoming || []) {
+    if (source && source.platform === 'codex') {
+      hasCodex = true;
+      break;
+    }
+  }
+  if (!hasCodex) return incoming;
+  const scaledById = new Map();
+  for (const row of delta || []) {
+    if (row && row.platform === 'codex' && row.id != null) scaledById.set(String(row.id), row);
+  }
+  const totals = session && session.sourceTotals;
+  const out = [];
+  for (const source of incoming || []) {
+    if (!source || source.platform !== 'codex') {
+      out.push(source);
+      continue;
+    }
+    const id = String(source.id);
+    const had = Boolean(
+      totals
+      && typeof totals === 'object'
+      && (Object.hasOwn(totals, source.id) || Object.hasOwn(totals, id)),
+    );
+    if (had) {
+      out.push(source);
+      continue;
+    }
+    const scaled = scaledById.get(id);
+    if (scaled) out.push(scaled);
+  }
+  return out;
 }
 
 function rankSources(sources) {
@@ -2573,52 +2587,15 @@ function printCollectNotes(notes) {
   for (const note of notes || []) console.error(`metrics: ${note}`);
 }
 
-function accountedSources(metrics, session, sources = [], ampThreads, cwd = process.cwd()) {
-  // A cumulative update belongs to its original session only.
-  if (sources.some(row => row.platform === 'cursor')) {
-    const owned = new Set((metrics.sessions || []).filter(s => s !== session).flatMap(s => s.sourceIds || []));
-    sources = sources.filter(row => row.platform !== 'cursor'
-      || (!owned.has(row.id) && (!session.sourceBindings?.[row.id] || session.sourceBindings[row.id].platform === 'cursor')));
-  }
-  if (!sources.some(row => row.platform === 'codex')) return sources;
-  const amp = ampThreadTotals(ampThreads);
-  const hasUsage = [amp.inputTokens, amp.outputTokens, amp.totalTokens, amp.cacheReadTokens, amp.costUsd]
-    .some(value => value != null);
-  const platform = session.platform || primaryPlatformFromSources(sources);
-  if (hasUsage || (platform === 'amp' && amp.models.length)) {
-    console.error('metrics: deferred Codex collection because Amp usage takes priority');
-    return sources.filter(row => row.platform !== 'codex');
-  }
-  return attributeCodex(cwd, metrics, sources);
-}
-
 function runCollectSpend(metrics, windowStart, windowEnd, extra = {}) {
   let collected;
-  let invalidated = false;
   try {
-    const cwd = extra.cwd || process.cwd();
-    const wantsClaude = !Array.isArray(extra.platforms) || extra.platforms.length === 0 || extra.platforms.includes('claude');
-    const project = wantsClaude ? projectSourceIds(cwd) : { ids: new Set(), unreadable: [] };
     collected = collectSpend({
-      cwd,
+      cwd: extra.cwd || process.cwd(),
       windowStart,
       windowEnd,
-      deferCodexProgress: true,
       existingSourceIds: existingSourceIdSet(metrics),
       existingSourceTotals: existingSourceTotals(metrics),
-      // Revoke a disputed association even if the repeated total did not grow.
-      onCursorKeys(keys) {
-        for (const session of metrics.sessions || []) {
-          for (const [id, binding] of Object.entries(session.sourceBindings || {})) {
-            if (binding?.platform === 'cursor' && keys.has(id) && keys.get(id) !== binding.fingerprint) {
-              delete session.sourceBindings[id];
-              invalidated = true;
-            }
-          }
-        }
-      },
-      existingClaudeSourceIds: project.ids,
-      claudeBlockedBy: project.unreadable,
       env: extra.env || process.env,
       homedir: extra.homedir || process.env.HOME,
       platforms: extra.platforms,
@@ -2645,7 +2622,6 @@ function runCollectSpend(metrics, windowStart, windowEnd, extra = {}) {
     };
   }
   printCollectNotes(collected.notes);
-  if (invalidated) collected.invalidated = true;
   return collected;
 }
 
@@ -2716,57 +2692,38 @@ function attachLeftoverSources(metrics, session, leftoverEnd, extra = {}) {
       return true;
     });
   }
-  const ampThreads = Array.isArray(extra.ampThreads) ? extra.ampThreads : collected.ampThreads;
-  incoming = accountedSources(metrics, session, incoming, ampThreads, extra.cwd);
   if (!incoming.length) return 0;
+  const priorSourceTotals = existingSourceTotals(metrics);
   const beforeIds = new Set(session.sourceIds || []);
   if (sessionSpendIsFrozen(session)) {
-    recordSourceBindings(session, incoming);
-    const delta = compactCollectedDelta(session, incoming);
+    const delta = compactCollectedDelta(session, incoming, priorSourceTotals);
     session.sourceIds = [...new Set([...(session.sourceIds || []), ...incoming.map((source) => String(source.id))])];
     session.sourceTotals = { ...(session.sourceTotals || {}) };
-    for (const source of incoming) session.sourceTotals[source.id] = Math.max(numOrNull(session.sourceTotals[source.id]) ?? 0, numOrNull(source.cumulativeTotal ?? source.totalTokens) ?? 0);
-    recordCodexSourceSessions(session, incoming);
+    for (const source of incoming) session.sourceTotals[source.id] = Math.max(numOrNull(session.sourceTotals[source.id]) ?? 0, numOrNull(source.totalTokens) ?? 0);
     session.byModel = mergeModelRows(session.byModel, compactModelRows(delta));
     const uniqueModels = uniqueSourceModels(session.byModel);
     if (uniqueModels.length > 1) session.models = uniqueModels;
   } else {
     const priorCost = numOrNull(session.costUsd);
     const priorSource = session.spendSource;
-    applyCollectedSessionFields(session, incoming, session.model, {}, { ampThreads });
+    applyCollectedSessionFields(session, incoming, session.model, {}, {
+      ampThreads: Array.isArray(extra.ampThreads) ? extra.ampThreads : collected.ampThreads,
+      priorSourceTotals,
+    });
     resyncLeftoverSessionSpend(session, priorCost, priorSource);
   }
   return incoming.filter((source) => !beforeIds.has(String(source.id))).length;
 }
 
-function recordSourceBindings(session, sources) {
-  const existing = new Set(session.sourceIds);
-  for (const { id, platform, fingerprint } of sources) {
-    if (platform !== 'cursor' && platform !== 'claude') continue;
-    if (!existing.has(id) && fingerprint) {
-      session.sourceBindings = { ...session.sourceBindings, [id]: { platform, fingerprint } };
-    }
-  }
-}
-
-// Marks a Codex key as a thread and keeps its session_id for grouping.
-function recordCodexSourceSessions(session, sources) {
-  for (const source of sources) {
-    if (source.platform !== 'codex' || source.threadKnown !== true) continue;
-    session.sourceSessions = { ...(session.sourceSessions || {}), [source.id]: source.sessionId };
-  }
-}
-
 function applyCollectedSessionFields(session, sources, resolvedModel, opts, extra = {}) {
   const incoming = sources || [];
-  recordSourceBindings(session, incoming);
-  const delta = compactCollectedDelta(session, incoming);
+  const delta = compactCollectedDelta(session, incoming, extra.priorSourceTotals);
+  const spendSources = sourcesForSessionSpend(session, incoming, delta);
   session.sourceIds = [...new Set([...(session.sourceIds || []), ...incoming.map((source) => String(source.id))])];
   session.sourceTotals = { ...(session.sourceTotals || {}) };
   for (const source of incoming) {
-    session.sourceTotals[source.id] = Math.max(numOrNull(session.sourceTotals[source.id]) ?? 0, numOrNull(source.cumulativeTotal ?? source.totalTokens) ?? 0);
+    session.sourceTotals[source.id] = Math.max(numOrNull(session.sourceTotals[source.id]) ?? 0, numOrNull(source.totalTokens) ?? 0);
   }
-  recordCodexSourceSessions(session, incoming);
   session.byModel = mergeModelRows(session.byModel, compactModelRows(delta));
   const uniqueModels = uniqueSourceModels(session.byModel);
   const fromAmp = ampThreadTotals(extra.ampThreads);
@@ -2783,7 +2740,7 @@ function applyCollectedSessionFields(session, sources, resolvedModel, opts, extr
       || null;
   }
   if (!session.platform) session.platform = primaryPlatformFromSources(incoming) || null;
-  const spend = resolveSessionSpend(opts, incoming, extra);
+  const spend = resolveSessionSpend(opts, spendSources, extra);
   session.inputTokens = spend.inputTokens;
   session.outputTokens = spend.outputTokens;
   session.totalTokens = spend.totalTokens;
@@ -2864,20 +2821,15 @@ function metricsBackfillFile(filePath, changeName) {
     ampCli: lastPlatform === 'amp',
     cursorConversationId: lastPlatform === 'cursor' ? last.threadId : undefined,
   });
-  const overlaps = metrics.codexOverlaps?.length ?? 0;
-  const progress = JSON.stringify(metrics.codexProgress);
-  const incoming = accountedSources(metrics, last, collected.sources, collected.ampThreads);
-  if (!incoming.length) {
-    // A zero-credit transition base has no contribution but must survive.
-    if (collected.invalidated || metrics.codexOverlaps?.length > overlaps || JSON.stringify(metrics.codexProgress) !== progress) saveMetricsFile(filePath, metrics);
-    return { filePath, added: 0 };
-  }
+  const incoming = collected.sources || [];
+  if (!incoming.length) return { filePath, added: 0 };
+  const priorSourceTotals = existingSourceTotals(metrics);
   if (sessionSpendIsFrozen(last)) {
-    applyCollectedSessionFields(last, incoming, last.model, { inputTokens: last.inputTokens, outputTokens: last.outputTokens, totalTokens: last.totalTokens, costUsd: last.costUsd, ampCredits: last.ampCredits }, { ampThreads: collected.ampThreads });
+    applyCollectedSessionFields(last, incoming, last.model, { inputTokens: last.inputTokens, outputTokens: last.outputTokens, totalTokens: last.totalTokens, costUsd: last.costUsd, ampCredits: last.ampCredits }, { ampThreads: collected.ampThreads, priorSourceTotals });
   } else {
     const priorCost = numOrNull(last.costUsd);
     const priorSource = last.spendSource;
-    applyCollectedSessionFields(last, incoming, last.model, {}, { ampThreads: collected.ampThreads });
+    applyCollectedSessionFields(last, incoming, last.model, {}, { ampThreads: collected.ampThreads, priorSourceTotals });
     resyncLeftoverSessionSpend(last, priorCost, priorSource);
   }
   metrics.updatedAt = nowIso;
@@ -3087,9 +3039,9 @@ function metricsRecordSessionEnd(projectDir, fields, opts = {}) {
   const nowIso = nowUtcIso();
   const metrics = loadMetricsFile(filePath, fields.changeName, nowIso);
   const lastClosed = (metrics.sessions || [])[(metrics.sessions || []).length - 1];
-  const { leftoverEnd, exclusiveEnd } = sessionLeftoverEnd(lastClosed, metrics.pending?.startedAt);
+  const leftoverEnd = sessionLeftoverEnd(lastClosed, metrics.pending && metrics.pending.startedAt);
   attachLeftoverSources(metrics, lastClosed, leftoverEnd, {
-    exclusiveEnd,
+    exclusiveEnd: Boolean(metrics.pending && metrics.pending.startedAt),
     collect: opts.collect === true,
   });
   const explicitStartedAt = isoOrNull(opts.startedAt);
@@ -3154,8 +3106,10 @@ function metricsRecordSessionEnd(projectDir, fields, opts = {}) {
     cacheCreationTokens: null,
     spendSource: 'unreported',
   };
-  const incoming = accountedSources(metrics, session, collected.sources, collected.ampThreads);
-  applyCollectedSessionFields(session, incoming, resolvedModel, opts, collected);
+  applyCollectedSessionFields(session, collected.sources || [], resolvedModel, opts, {
+    ...collected,
+    priorSourceTotals: existingSourceTotals(metrics),
+  });
   annotateSessionInvariants(session, metrics);
   metrics.sessions.push(session);
   metrics.pending = null;
@@ -3223,8 +3177,10 @@ function metricsFinalizeArchive(targetDir, changeName, opts = {}) {
     cacheCreationTokens: null,
     spendSource: 'unreported',
   };
-  const incoming = accountedSources(metrics, session, collected.sources, collected.ampThreads);
-  applyCollectedSessionFields(session, incoming, resolvedModel, opts, collected);
+  applyCollectedSessionFields(session, collected.sources || [], resolvedModel, opts, {
+    ...collected,
+    priorSourceTotals: existingSourceTotals(metrics),
+  });
   metrics.archivedAt = nowIso;
   annotateSessionInvariants(session, metrics, { print: false });
   metrics.sessions.push(session);
@@ -3257,9 +3213,9 @@ function metricsPrepareArchiveStart(changeRoot, changeName, client = {}, extra =
     };
   }
   const previous = lastNonArchiverSession(metrics.sessions);
-  const { leftoverEnd, exclusiveEnd } = sessionLeftoverEnd(previous, metrics.pending?.startedAt);
+  const leftoverEnd = sessionLeftoverEnd(previous, metrics.pending && metrics.pending.startedAt);
   attachLeftoverSources(metrics, previous, leftoverEnd, {
-    exclusiveEnd,
+    exclusiveEnd: true,
     collect: extra.collect === true,
   });
   metrics.updatedAt = nowIso;
@@ -3416,10 +3372,23 @@ function resolveMetricsFile(projectDir, changeName) {
   return { filePath: activePath, archived: false, missing: true };
 }
 
+function parseFigmaUrl(url) {
+  try {
+    const parsed = new URL(url);
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    const designIdx = parts.findIndex((p) => p === 'design' || p === 'file' || p === 'proto');
+    const fileKey = designIdx >= 0 ? parts[designIdx + 1] : '';
+    const nodeParam = parsed.searchParams.get('node-id') || '';
+    const nodeId = nodeParam ? nodeParam.replace(/-/g, ':') : '';
+    return { fileKey, nodeId };
+  } catch {
+    return { fileKey: '', nodeId: '' };
+  }
+}
+
 async function figmaApiGet(token, path) {
   const response = await fetch(`https://api.figma.com/v1${path}`, {
     headers: { 'X-Figma-Token': token },
-    redirect: 'error',
   });
   const text = await response.text();
   let data;
@@ -3429,7 +3398,9 @@ async function figmaApiGet(token, path) {
     data = null;
   }
   if (!response.ok) {
-    throw new Error('HTTP ' + response.status + ' — check Figma access, file and node IDs');
+    const message =
+      (data && (data.err || data.message)) || response.statusText || `HTTP ${response.status}`;
+    throw new Error(String(message));
   }
   if (!data) {
     throw new Error('Figma API returned non-JSON response');
@@ -3499,11 +3470,16 @@ function parseTasksProgress(changeDir) {
   return { total, done };
 }
 
+// Shared by the verdict reader (`status`, `archive` take the first match) and
+// by `gate-check --review-md`, which counts the matches: a second one is an error.
+const REVIEW_VERDICT_LINE = /^(?:#{1,6}\s*)?\*{0,2}Verdict:\*{0,2}\s*(.+?)\s*$/m;
+
 function parseReviewVerdict(changeDir) {
   const reviewPath = join(changeDir, 'review.md');
   if (!existsSync(reviewPath)) return null;
   const content = readFileSync(reviewPath, 'utf-8');
-  return reviewVerdicts(content)[0]?.value ?? 'unknown';
+  const match = content.match(REVIEW_VERDICT_LINE);
+  return match ? match[1].replace(/\*+\s*$/, '').trim() : 'unknown';
 }
 
 function parseDesignBrief(changeDir) {
@@ -3667,7 +3643,7 @@ function artifactBudgetMode(projectDir) {
 function parseTaskContracts(content) {
   const tasks = [];
   let current = null;
-  for (const line of content.split(/\r?\n/)) {
+  for (const line of content.split('\n')) {
     const taskMatch = line.match(/^\s*- \[[ xX]\]\s+(.*)$/);
     if (taskMatch) {
       current = { title: taskMatch[1].trim(), files: null, do: null, doneWhen: null };
@@ -3688,8 +3664,9 @@ function parseTaskContracts(content) {
   return tasks;
 }
 
-function lintTaskContracts(projectDir, tasks) {
+function lintTaskContracts(projectDir, tasksPath) {
   const errors = [];
+  const tasks = parseTaskContracts(readFileSync(tasksPath, 'utf-8'));
   for (const task of tasks) {
     const label = `task "${task.title.slice(0, 60)}"`;
     if (!task.files) errors.push(`${label}: missing Files:`);
@@ -3711,23 +3688,16 @@ function lintTaskContracts(projectDir, tasks) {
   return errors;
 }
 
-function runTasksLint(projectDir, name, { quiet = false, requireTasks = false } = {}) {
+function runTasksLint(projectDir, name, { quiet = false } = {}) {
   const mode = taskContractMode(projectDir);
   const report = { mode, errors: [], warnings: [] };
-  if (mode === 'off' && !requireTasks) return report;
-  const tasksPath = join(projectDir, 'openspec', 'changes', name, 'tasks.md');
-  if (!statSync(tasksPath, { throwIfNoEntry: false })?.isFile()) {
-    if (requireTasks) report.errors.push('tasks.md not found');
-    else report.warnings.push(`tasks.md not found: ${tasksPath}`);
-    return report;
-  }
-  const tasks = parseTaskContracts(readFileSync(tasksPath, 'utf-8'));
-  if (requireTasks && !tasks.some(task => task.title)) {
-    report.errors.push('tasks.md: expected at least one checkbox task with a title');
-    return report;
-  }
   if (mode === 'off') return report;
-  const findings = lintTaskContracts(projectDir, tasks);
+  const tasksPath = join(projectDir, 'openspec', 'changes', name, 'tasks.md');
+  if (!existsSync(tasksPath)) {
+    report.warnings.push(`tasks.md not found: ${tasksPath}`);
+    return report;
+  }
+  const findings = lintTaskContracts(projectDir, tasksPath);
   if (mode === 'strict') report.errors = findings;
   else report.warnings = [...report.warnings, ...findings];
   if (!quiet) {
@@ -3769,11 +3739,6 @@ function artifactBudgetFindings(changeDir) {
   return findings;
 }
 
-function openspecFailureLine(output) {
-  const line = String(output || '').split(/\r?\n/).map((item) => item.trim()).find((item) => item && !/^npm notice\b/i.test(item));
-  return line || 'non-zero exit';
-}
-
 function runTier1Review(projectDir, name) {
   const errors = [];
   let changeValid = true;
@@ -3793,12 +3758,11 @@ function runTier1Review(projectDir, name) {
     });
   } catch (e) {
     changeValid = false;
-    const detail = openspecFailureLine(`${e.stdout || ''}${e.stderr || ''}`);
+    const detail = `${e.stdout || ''}${e.stderr || ''}`.trim().split('\n')[0] || 'non-zero exit';
     errors.push(`openspec validate --strict failed: ${detail}`);
-    errors.push(...changeIssues(projectDir, name));
   }
 
-  const lint = runTasksLint(projectDir, name, { quiet: true, requireTasks: true });
+  const lint = runTasksLint(projectDir, name, { quiet: true });
   errors.push(...lint.errors);
 
   const budgetMode = artifactBudgetMode(projectDir);
@@ -3806,24 +3770,15 @@ function runTier1Review(projectDir, name) {
   if (budgetMode === 'strict') errors.push(...budgetFindings);
 
   const proposalPath = join(changeDir, 'proposal.md');
-  if (!statSync(proposalPath, { throwIfNoEntry: false })?.isFile()) {
+  if (!existsSync(proposalPath)) {
     errors.push('proposal.md not found');
   } else {
-    const lines = readFileSync(proposalPath, 'utf-8').split(/\r?\n/);
-    for (const section of ['Non-goals', 'Acceptance criteria']) {
-      const body = reviewSectionBody(lines, section, 2);
-      if (body === null) errors.push(`proposal.md: missing "${section}" section`);
-      else if (!body.some(line => line.trim())) errors.push(`proposal.md: empty "${section}" section`);
-    }
-  }
-
-  const designPath = join(changeDir, 'design.md');
-  if (existsSync(designPath) && (!statSync(designPath).isFile() || !readFileSync(designPath, 'utf-8').trim())) {
-    errors.push('design.md: expected a non-empty file');
+    const proposal = readFileSync(proposalPath, 'utf-8');
+    if (!/^#{2,}\s*Non-goals\b/im.test(proposal)) errors.push('proposal.md: missing "Non-goals" section');
+    if (!/^#{2,}\s*Acceptance criteria\b/im.test(proposal)) errors.push('proposal.md: missing "Acceptance criteria" section');
   }
 
   const deltaSpecs = listDeltaSpecFiles(changeDir);
-  if (!deltaSpecs.length) errors.push('specs: expected at least one delta spec');
   for (const deltaPath of deltaSpecs) {
     const rel = deltaPath.replace(`${projectDir}/`, '');
     const sections = parseDeltaSpec(readFileSync(deltaPath, 'utf-8'));
@@ -3850,12 +3805,12 @@ function runTier1Review(projectDir, name) {
 
 // --- review.md schema gate (gate-check --review-md) ---
 
-// Body lines of the first section whose heading starts with `name` (by default any level,
+// Body lines of the first section whose heading starts with `name` (any level,
 // case-insensitive, so `## Checklist summary` is a Checklist section), up to
 // the next heading of the same or a higher level. Null when there is no such
 // heading.
-function reviewSectionBody(lines, name, minLevel = 1) {
-  const heading = new RegExp(`^(#{${minLevel},6})\\s*${name}\\b`, 'i');
+function reviewSectionBody(lines, name) {
+  const heading = new RegExp(`^(#{1,6})\\s*${name}\\b`, 'i');
   const start = lines.findIndex((line) => heading.test(line));
   if (start === -1) return null;
   const level = lines[start].match(heading)[1].length;
@@ -3879,14 +3834,15 @@ function checkReviewMd(changeDir) {
   const errors = [];
 
   let verdict = null;
-  const verdictLines = reviewVerdicts(content);
+  const verdictLines = [...content.matchAll(new RegExp(REVIEW_VERDICT_LINE.source, 'gm'))];
   if (verdictLines.length === 0) {
     errors.push('review.md: no Verdict line');
   } else {
     if (verdictLines.length > 1) errors.push(`review.md: ${verdictLines.length} Verdict lines (exactly one required)`);
-    const { value } = verdictLines[0];
-    verdict = verdictLines[0].verdict;
-    if (!verdict) errors.push(`review.md: Verdict "${value}" is neither APPROVE nor REQUEST CHANGES`);
+    const value = verdictLines[0][1].replace(/\*+\s*$/, '').trim();
+    if (/^APPROVE/i.test(value)) verdict = 'APPROVE';
+    else if (/^REQUEST CHANGES/i.test(value)) verdict = 'REQUEST CHANGES';
+    else errors.push(`review.md: Verdict "${value}" is neither APPROVE nor REQUEST CHANGES`);
   }
 
   if (/^\*\*Source:\*\* gate-check\s*$/m.test(content) && reviewSectionBody(lines, 'Checklist') === null) {
@@ -4652,18 +4608,6 @@ function generateOpsxSkills(projectDir) {
   }
 }
 
-// Root AGENTS.md and CLAUDE.md are project-owned and written once by `init`. Refresh only the
-// managed Factory-first block and the version banner, so older installs start with Factory.
-function applyRootInstructions(projectDir) {
-  const changed = refreshRootInstructions(projectDir, KIT_VERSION);
-  for (const file of changed) log.ok(`${file} (Factory-first block, version banner)`);
-  const claudeCopy = join(projectDir, '.claude', 'CLAUDE.md');
-  if (changed.includes('CLAUDE.md') && existsSync(claudeCopy)) {
-    copyFileSync(join(projectDir, 'CLAUDE.md'), claudeCopy);
-    log.ok('.claude/CLAUDE.md');
-  }
-}
-
 function applyInstructionMirrors(projectDir) {
   const result = syncInstructionMirrors(projectDir);
   if (result.changed.length > 0) {
@@ -4671,6 +4615,20 @@ function applyInstructionMirrors(projectDir) {
   }
   if (result.skipped.length > 0 && !(result.skipped.length === 1 && result.skipped[0] === 'target')) {
     log.warn('mirror blocks skipped: ' + result.skipped.join(', ') + ' (run `update` to reinstall the skill and rules that carry the markers and sources)');
+  }
+}
+
+function syncAmp(projectDir) {
+  log.info('Amp Code reads .agents/ natively — subagents exposed via skill wrappers');
+  mkdirSync(join(projectDir, '.amp'), { recursive: true });
+  const ampExample = join(projectDir, AMP_EXAMPLE_REL);
+  const ampDest = join(projectDir, '.amp', 'settings.json');
+  if (seedLiveMcpFromExample(ampDest, ampExample, 'amp.mcpServers', OPTIONAL_MCP_SEED_STRIP, '.amp/settings.json')) {
+    // seeded
+  } else if (existsSync(ampDest)) {
+    log.ok('.amp/settings.json already present');
+  } else {
+    log.warn('.amp/settings.json missing — copy from .agents/amp.settings.json.example');
   }
 }
 
@@ -4820,7 +4778,6 @@ program
     }
 
     applyInstructionMirrors(projectDir);
-    applyRootInstructions(projectDir);
     generateAmpSubagentSkills(projectDir);
     generateOpsxSkills(projectDir);
     generateCodexAgents(projectDir);
@@ -4900,7 +4857,6 @@ program
     const syncCodex = ['codex', 'all'].includes(opts.target);
 
     applyInstructionMirrors(projectDir);
-    applyRootInstructions(projectDir);
     generateAmpSubagentSkills(projectDir);
     generateOpsxSkills(projectDir);
 
@@ -4938,7 +4894,7 @@ program
     }
 
     if (syncAmpTarget) {
-      log.info('Amp Code reads .agents/ natively — subagents exposed via skill wrappers');
+      syncAmp(projectDir);
     }
 
     if (syncCodex) {
@@ -5166,7 +5122,7 @@ program
   .option('--total-tokens <n>', 'Total tokens spent in the Archiver session (default: input + output)')
   .option('--cost-usd <usd>', 'Cost of the Archiver session in USD')
   .option('--collect', 'Collect all spend adapters (default: locked Cursor/Amp/Claude client only)', false)
-  .action(metricsWriter((name, opts) => {
+  .action((name, opts) => {
     const projectDir = process.cwd();
     const fail = (msg) => {
       console.error(msg);
@@ -5194,7 +5150,7 @@ program
       });
       status = JSON.parse(out);
     } catch (e) {
-      const detail = openspecFailureLine(`${e.stderr || ''}${e.stdout || ''}${e.message || ''}`);
+      const detail = `${(e.stderr || e.stdout || e.message || '')}`.trim().split('\n')[0];
       return fail(`could not resolve change "${name}" via openspec status: ${detail}`);
     }
 
@@ -5375,7 +5331,7 @@ program
       for (const line of renderMetricsSummary(archivedMetrics)) console.log(line);
     } catch {}
     log.ok(`archived ${name}`);
-  }));
+  });
 
 program
   .command('hooks-setup')
@@ -5551,7 +5507,6 @@ hooksCommand
   .option('--agent <id>', 'native subagent id')
   .option('--narrow-command <command>', 'narrow verifier command; requires --reason')
   .option('--reason <text>', 'why the verifier command is narrowed')
-  .option('--json', 'print a safe receipt for a fresh successful verification')
   .action(async (opts) => {
     if (opts.narrowCommand && !opts.reason) {
       log.err('--reason is required with --narrow-command');
@@ -5559,344 +5514,55 @@ hooksCommand
       return;
     }
     const projectDir = process.cwd();
-    const { takeProofPipe } = await import('./hooks/workflow/learning-proof.js');
-    const proof = takeProofPipe(projectDir, opts.session);
     const result = await runVerification({
       projectDir,
       ids: scopeIds(projectDir),
       changeId: opts.change,
       sessionId: opts.session,
-      proof,
       agentId: opts.agent ?? null,
       narrowCommand: opts.narrowCommand ?? null,
       reason: opts.reason ?? null,
     });
-    // Say which files moved while the verifier ran: the private Factory failure log is the one place that names them.
-    // Only a project that already keeps a Factory store gets the file, so a plain project gains no untracked input.
-    if (result.drift?.length && existsSync(join(projectDir, '.agents/factory'))) {
-      const { logFailure } = await import('../scripts/factory-failure-log.mjs');
-      logFailure(projectDir, opts.change, { phase: 'verify', reason: 'CONCURRENT_CHANGE', paths: result.drift });
-    }
     if (!result.ok) {
       log.err(result.reason || 'verification failed');
       process.exitCode = 1;
-      return;
-    }
-    if (opts.json) {
-      const { record, key, reused } = result;
-      const success = record?.reusable === true && ['full', 'narrowed'].includes(record.status)
-        && key === record.key && record.evidenceId;
-      console.log(JSON.stringify(success
-        ? { change: opts.change, key, evidenceId: record.evidenceId, scope: record.status, reused }
-        : null));
       return;
     }
     log.ok(`verification ${result.record?.status ?? 'done'}`);
     if (result.record?.reason) log.info(result.record.reason);
   });
 
-// Keep the report path independent of intake and private state creation.
-async function printEvidence(opts) {
-  const projectDir = process.cwd();
-  try {
-    let input;
-    if (opts.input) {
-      let text;
-      try {
-        text = readFileSync(resolve(projectDir, opts.input), 'utf8');
-      } catch {
-        throw new ReportInputError('cannot read --input file');
-      }
-      try {
-        input = JSON.parse(text);
-      } catch {
-        throw new ReportInputError('--input is not valid JSON');
-      }
-    }
-    const report = await buildReport({ projectDir, ids: scopeIds(projectDir), changeId: opts.change, input });
-    process.stdout.write(opts.json ? renderJson(report) : renderMarkdown(report, {
-      summarizeChecks: opts.summarizeChecks,
-      messages: opts.summarizeChecks ? cliMessages[storedLanguage(projectDir, opts.change)] : undefined,
-    }));
-  } catch (error) {
-    const m = opts.summarizeChecks && !opts.json && cliMessages[storedLanguage(projectDir, opts.change)];
-    const message = error instanceof ReportInputError ? error.message : 'report failed';
-    if (opts.summarizeChecks && opts.json && error instanceof ReportInputError && error.code === 'NO_ACTIVE_CHANGE') {
-      process.stdout.write(JSON.stringify({ error: error.code }) + '\n');
-    }
-    process.stderr.write(m && m !== cliMessages.en
-      ? `Factory report: ${opts.input && error instanceof ReportInputError ? m.input : m.report}\n`
-      : `hooks report: ${message}\n`);
-    process.exitCode = 1;
-  }
-}
-
-function evidenceOptions(command) {
-  return command
-    .option('--input <file>', 'reviewer-authored v1 JSON with links and findings (keep it outside the worktree)')
-    .option('--json', 'version 1 JSON instead of Markdown');
-}
-
-evidenceOptions(hooksCommand
+hooksCommand
   .command('report')
   .description('Read-only PR evidence report for an active change (Markdown, or version 1 JSON with --json); never runs checks or writes state')
-  .requiredOption('--change <name>', 'active OpenSpec change'))
-  .action(printEvidence);
-
-function prepareFactoryStore(cwd) {
-  const store = '.agents/factory/';
-  const issue = factoryStoreIssue(cwd);
-  if (issue === 'STATE_LINKED') throw Error('Factory state and ignore paths must not be symbolic links');
-  if (issue === 'STATE_TRACKED') throw Error('Factory state must not be tracked by Git');
-  if (issue === 'NO_GIT') throw Error('Factory needs a Git repository');
-  mergeGitignore(cwd, [store], { silent: true });
-  try {
-    execFileSync('git', ['check-ignore', '--quiet', '--', store], { cwd, encoding: 'utf8', stdio: 'pipe' });
-  } catch {
-    throw Error('Git must ignore .agents/factory/ before Factory can save private state');
-  }
-}
-
-// Commander shares one output configuration, so the usage line is limited to Factory commands other than report.
-program.configureOutput({
-  outputError: (text, write) => write(process.argv[2] === 'factory' && process.argv[3] !== 'report' ? text + usageLine() + '\n' : text),
-});
-const factoryCommand = program.command('factory').description('Run the local Factory workflow in this project');
-factoryCommand.command('prompt [description]').allowExcessArguments(false)
-  .description('Choose automatic or guided Factory setup, preview USD costs and confirm before launch')
-  .option('--json', 'read one chat request from stdin and print the next question, preview or result as JSON')
-  .option('--progress', 'stream automatic Standard and Strict transitions to stderr with --json')
-  .option('--review-baseline <directory>', 'match pre-existing setup and unrelated OpenSpec files before resuming a paused automatic code review')
-  .option('--adaptive', 'continue an exhausted automatic review with explicit feedback and the same USD ceiling on stdin')
-  .option('--continue <name>', 'continue a confirmed Standard or Strict task after specification review')
-  .option('--resume-synthesis', 'preview or confirm synthesis from saved analyses with --continue NAME --json')
-  .option('--raise-ceiling <usd>', 'raise the USD ceiling of a paused task (an amount or unlimited) with --continue NAME')
-  .option('--unmeasured-cost <usd>', 'record your USD estimate of the call that reported no cost and continue a paused task with --continue NAME')
-  .action(async (description, opts) => {
-    const { promptCommand } = await import('../scripts/factory-prompt.mjs');
+  .requiredOption('--change <name>', 'active OpenSpec change')
+  .option('--input <file>', 'reviewer-authored v1 JSON with links and findings (keep it outside the worktree)')
+  .option('--json', 'version 1 JSON instead of Markdown')
+  .action(async (opts) => {
+    const projectDir = process.cwd();
     try {
-      await promptCommand(description, opts, { cwd: process.cwd(), prepareStore: prepareFactoryStore });
-    } catch (error) {
-      console.error(error instanceof SyntaxError ? 'Invalid Factory JSON' : error.message);
-      process.exitCode = 1;
-    }
-  });
-factoryCommand.command('providers [order]').allowExcessArguments(false)
-  .description('Check CLI logins or set the allowed providers for new prompts, in priority order (e.g. codex,claude)')
-  .option('--reset', 'restore automatic provider selection')
-  .option('--json', 'print provider status as JSON')
-  .action(async (order, opts) => {
-    const { providerOrder, providerAvailability } = await import('../scripts/factory-auth.mjs');
-    try {
-      if (opts.reset && order !== undefined) throw Error('Use an order or --reset');
-      if (opts.reset || order !== undefined) providerOrder(opts.reset ? null : order.split(',').map(v => v.trim()));
-      const { order: priority, checks } = providerAvailability(process.cwd(), 'en');
-      if (opts.json) console.log(JSON.stringify({ order: priority, checks }));
-      else {
-        console.log('Priority · ' + (priority?.join(' → ') ?? 'auto'));
-        for (const [name, status] of Object.entries(checks)) console.log(name + ' · ' + status);
-        console.log('Login status does not verify model access or quota.');
-      }
-    } catch (error) {
-      console.error(error instanceof SyntaxError ? 'Invalid Factory providers file' : error.message);
-      process.exitCode = 1;
-    }
-  });
-factoryCommand.command('ceiling [usd]').allowExcessArguments(false)
-  .description('Show or set the user default USD ceiling per new task (default $10; unlimited sets no ceiling)')
-  .action(async usd => {
-    const { ceiling, dollars } = await import('../scripts/factory-usd.mjs');
-    try {
-      console.log(dollars(ceiling(usd)));
-    } catch (error) {
-      console.error(error instanceof SyntaxError ? 'Invalid Factory JSON' : error.message);
-      process.exitCode = 1;
-    }
-  });
-// Every refusal ends with the line that states running or stopped, the phase and the required action.
-function refuse(name, message) {
-  const m = cliMessages[storedLanguage(process.cwd(), name)];
-  const key = ['json', 'strict', 'locked', 'budgetLocked', 'identity', 'invalid', 'low', 'quick', 'reviewed', 'analysis'].find(key => cliMessages.en[key] === message);
-  console.error(m && m !== cliMessages.en ? m[key] ?? m.failure : message);
-  console.error(operatorFor(process.cwd(), name, { prefix: FACTORY_PREFIX }).line);
-  process.exitCode = 1;
-}
-
-async function runWorkflow(...args) {
-  try {
-    const { workflow } = await import('../scripts/factory-workflow.mjs');
-    const result = workflow(args, {
-      cwd: process.cwd(), prepareStore: prepareFactoryStore, commandPrefix: FACTORY_PREFIX,
-    });
-    console.log(JSON.stringify(result));
-    if (result.learningSuggestion || result.learningWarning) (await import('./factory-learning.js')).printLearning(result);
-    console.error(result.operator.line);
-    if (result.failed) process.exitCode = 1;
-  } catch (error) {
-    // JSON.parse diagnostics can include private ticket or checkpoint text.
-    refuse(args[1], error instanceof SyntaxError ? 'Invalid Factory JSON' : error.message);
-  }
-}
-
-factoryCommand.command('intake <name> <file>').allowExcessArguments(false)
-  .description('Route a JSON ticket to Quick, Standard or Strict')
-  .action((name, file) => runWorkflow('intake', name, file));
-factoryCommand.command('triage <name> <file>').allowExcessArguments(false)
-  .description('Show the recommended Quick, Standard or Strict mode with reasons without saving state')
-  .action((name, file) => runWorkflow('triage', name, file));
-factoryCommand.command('start <name>').allowExcessArguments(false)
-  .description('Check the approved plan before implementation')
-  .action(name => runWorkflow('start', name));
-factoryCommand.command('verify <name>').allowExcessArguments(false)
-  .description('Run configured checks before completing the last task')
-  .option('--reviewed', 'confirm independent code review for Strict')
-  .action((name, opts) => runWorkflow('verify', name, ...(opts.reviewed ? ['--reviewed'] : [])));
-factoryCommand.command('resume <name>').allowExcessArguments(false)
-  .description('Recover progress and check evidence freshness without running checks')
-  .action(name => runWorkflow('resume', name));
-factoryCommand.command('budget-check <name>').allowExcessArguments(false)
-  .description('Check one run against the task budget history rules without changing state (JSON)')
-  .action(async name => {
-    if (!validName(name)) return refuse(name, 'Invalid name');
-    const { budgetCheck } = await import('../scripts/factory-task-budget.mjs');
-    console.log(JSON.stringify(budgetCheck(process.cwd(), name)));
-  });
-evidenceOptions(factoryCommand.command('report <name>').allowExcessArguments(false)
-  .description('Read PR evidence without running checks or changing state'))
-  .action((name, opts) => printEvidence({ ...opts, change: name, summarizeChecks: true }));
-const statusEstimate = report => report.quickCall?.codexEstimate ?? report.agents?.codexEstimate;
-
-function liveFor(name, report) {
-  let call = 'unknown';
-  try {
-    call = callInfo(process.cwd(), name).state;
-  } catch {
-    call = 'unknown';
-  }
-  return renderLive(name, report, { call, live: readLive(process.cwd(), name), now: Date.now() });
-}
-
-function renderLive(name, report, { live, call, now }) {
-  return liveView({ live, run: report.agents, call, now, name,
-    language: report.workflow?.language, taskBudget: report.taskBudget, codexEstimate: statusEstimate(report) });
-}
-
-function liveSignature(data) {
-  const { call, check, budget } = data;
-  return JSON.stringify([data.state, data.running, data.taskBudget, data.codexEstimate,
-    call && [call.role, call.action, call.tokens], check !== null && check !== undefined,
-    budget && [budget.tokens.remaining, budget.tokens.state, budget.costMicros.remaining, budget.costMicros.state, budget.repairs.remaining]]);
-}
-
-factoryCommand.command('status [name]').allowExcessArguments(false)
-  .description('Show read-only status. With --json omit the name to select the only active task')
-  .option('--json', 'machine-readable status')
-  .option('--live', 'add the live call view: role, executor, duration, tokens and budget')
-  .action(async (name, opts) => {
-    if (name === undefined && opts.json) {
-      const { implicitStatus } = await import('../scripts/factory-discovery.mjs');
-      const result = implicitStatus(process.cwd(), opts.live ? renderLive : undefined);
-      if (result.error) process.exitCode = 1;
-      console.log(JSON.stringify(result));
-      return;
-    }
-    if (!validName(name)) return refuse(name, 'Invalid name');
-    const report = statusReport(process.cwd(), name, { prefix: FACTORY_PREFIX });
-    if (!opts.live) {
-      console.log(opts.json ? JSON.stringify(report) : [report.operator.line, ...codexLines(statusEstimate(report), report.workflow?.language)].join('\n'));
-      return;
-    }
-    const view = liveFor(name, report);
-    if (opts.json) console.log(JSON.stringify({ ...report, live: view.data }));
-    else console.log([report.operator.line, ...view.lines].join('\n'));
-  });
-factoryCommand.command('watch <name>').allowExcessArguments(false)
-  .description('Follow an in-flight Factory call by polling status until no call is proven to be running')
-  .option('--interval <seconds>', 'polling interval', '2')
-  .option('--timeout <seconds>', 'stop watching after this long', '3600')
-  .option('--live', 'also print the live call view when its state changes')
-  .action(async (name, opts) => {
-    const interval = Number(opts.interval);
-    const timeout = Number(opts.timeout);
-    if (!validName(name) || !(interval > 0 && interval <= 3600) || !(timeout > 0 && timeout <= 86400)) {
-      return refuse(name, 'Invalid name, interval or timeout');
-    }
-    const deadline = Date.now() + timeout * 1000;
-    let last;
-    let lastLive;
-    for (;;) {
-      const status = operatorFor(process.cwd(), name, { prefix: FACTORY_PREFIX });
-      if (status.line !== last) console.log(last = status.line);
-      if (opts.live) {
-        const view = liveFor(name, statusReport(process.cwd(), name, { prefix: FACTORY_PREFIX }));
-        const signature = liveSignature(view.data);
-        if (signature !== lastLive) {
-          lastLive = signature;
-          for (const line of view.lines) console.log(line);
+      let input;
+      if (opts.input) {
+        let text;
+        try {
+          text = readFileSync(resolve(projectDir, opts.input), 'utf8');
+        } catch {
+          throw new ReportInputError('cannot read --input file');
+        }
+        try {
+          input = JSON.parse(text);
+        } catch {
+          throw new ReportInputError('--input is not valid JSON');
         }
       }
-      if (status.running !== true) return;
-      if (Date.now() >= deadline) {
-        console.error(cliMessages[storedLanguage(process.cwd(), name) ?? 'en'].timeout);
-        process.exitCode = 1;
-        return;
-      }
-      await new Promise(done => setTimeout(done, interval * 1000));
+      const report = await buildReport({ projectDir, ids: scopeIds(projectDir), changeId: opts.change, input });
+      process.stdout.write(opts.json ? renderJson(report) : renderMarkdown(report));
+    } catch (error) {
+      const message = error instanceof ReportInputError ? error.message : 'report failed';
+      process.stderr.write(`hooks report: ${message}\n`);
+      process.exitCode = 1;
     }
   });
-factoryCommand.command('run <name>').allowExcessArguments(false)
-  .description('Run Architect, Implementer and Reviewer for Standard or Strict with one adapter or a provider map')
-  .option('--adapter <file>', 'trusted adapter module (.mjs)')
-  .option('--providers <file>', 'trusted role-to-provider map (JSON)')
-  .option('--raise-tokens <total>', 'increase the total token limit after a recoverable budget stop')
-  .requiredOption('--limits <file>', 'limits JSON')
-  .addHelpText('after', 'For new task budgets, calculated token and time targets are advisory by default. Explicit caps still apply.')
-  .action(async (name, opts, command) => {
-    const m = cliMessages[storedLanguage(process.cwd(), name) ?? 'en'];
-    if (Boolean(opts.adapter) === Boolean(opts.providers) || opts.adapter === '' || opts.providers === '') {
-      command.error('error: ' + m.adapter);
-    }
-    if (opts.raiseTokens !== undefined && (!/^[1-9]\d*$/.test(opts.raiseTokens) || !Number.isSafeInteger(Number(opts.raiseTokens)))) {
-      command.error('error: ' + m.raise);
-    }
-    const cwd = process.cwd();
-    const { refusedRun, runAgents } = await import('../scripts/factory-agents.mjs');
-    const { workflow } = await import('../scripts/factory-workflow.mjs');
-    let output;
-    try {
-      output = runAgents(['run', name, resolve(cwd, opts.providers ?? opts.adapter), resolve(cwd, opts.limits)], {
-        cwd, commandPrefix: FACTORY_PREFIX, providers: opts.providers !== undefined,
-        raiseTokens: opts.raiseTokens === undefined ? undefined : Number(opts.raiseTokens),
-        start: (args, options) => workflow(args, { ...options, prepareStore: prepareFactoryStore, commandPrefix: FACTORY_PREFIX }),
-      });
-    } catch {
-      // Adapter and checkpoint diagnostics can include private text.
-      output = refusedRun(cwd, name, FACTORY_PREFIX);
-    }
-    const { launchReport } = await import('../scripts/factory-usd.mjs');
-    console.log(JSON.stringify(launchReport(output, cwd, name)));
-    if (output.learningSuggestion || output.learningWarning) (await import('./factory-learning.js')).printLearning(output);
-    console.error(output.operator.line);
-    const accepted = opts.raiseTokens === undefined ? ['review', 'verify'] : ['review', 'verify', 'Implementer', 'Reviewer'];
-    if (!accepted.includes(output.phase)) process.exitCode = 1;
-  });
-for (const kind of ['pause', 'stop']) {
-  factoryCommand.command(kind + ' <name>').allowExcessArguments(false)
-    .description('Record an operator ' + kind + ': no further launch until resume; the in-flight call is not interrupted')
-    .action(name => {
-      const cwd = process.cwd();
-      try {
-        if (!validName(name)) throw Error('Invalid name');
-        if (!intakeDone(cwd, name)) throw Error('Run intake first');
-        prepareFactoryStore(cwd);
-        const held = holdFactory(cwd, name, kind, { prefix: FACTORY_PREFIX });
-        console.log(JSON.stringify(held));
-        console.error(held.operator.line);
-      } catch (error) {
-        refuse(name, error.message);
-      }
-    });
-}
 
 hooksCommand
   .command('complete')
@@ -5971,7 +5637,7 @@ program
       log.warn('Figma token: missing — open .agents/figma.local.env and set FIGMA_ACCESS_TOKEN locally (do not paste into chat)');
     }
 
-    log.info('Restart Codex / Cursor / Amp for MCP after saving the token');
+    log.info('Restart Cursor / Amp after saving the token');
     log.info('Check: npx agent-orchestrator-kit figma-status');
   });
 
@@ -6094,278 +5760,6 @@ program
     log.info('Restart Cursor / Amp after this change');
   });
 
-function restoreKnowledge(projectDir, changeDir, nextRole) {
-  const role = canonicalRole((nextRole || '').replace(/^(spec-architect|spec-reviewer|code-writer)\b/i,
-    (alias) => alias.replace('-', ' ')));
-  if (!CANONICAL_ROLE_TOKENS.includes(role)) return '';
-  const entries = readKnowledge(projectDir, CANONICAL_ROLE_TOKENS);
-  if (!entries?.length) return '';
-
-  let tasks;
-  try {
-    tasks = readFileSync(join(changeDir, 'tasks.md'), 'utf8');
-  } catch {
-    return '';
-  }
-  let open = false;
-  for (const line of tasks.split(/\r?\n/)) {
-    if (!open) {
-      open = /^\s*- \[ \]\s+/.test(line);
-      continue;
-    }
-    if (/^\s*(?:- \[|#)/.test(line)) break;
-    const files = /^\s*Files:\s*(.*)$/.exec(line);
-    if (!files) continue;
-    const paths = files[1].split(',').map((path) => path.trim().replace(/^new file:\s*/i, ''));
-    return paths.every(validKnowledgePath) ? renderKnowledge(entries, role, paths) : '';
-  }
-  return '';
-}
-
-const knowledgeUsageError = 'Invalid knowledge arguments.';
-
-// A standalone command keeps the fixed diagnostics local to knowledge.
-const knowledgeCommand = new Command('knowledge')
-  .description('Show advisory project knowledge for a role and one or more paths')
-  .configureOutput({ outputError: () => console.error(knowledgeUsageError) })
-  .allowExcessArguments(false)
-  .requiredOption('--role <canonical-name>', CANONICAL_ROLE_TOKENS.join(' | '), (role, previous) => previous === undefined ? role : '')
-  .requiredOption('--path <relative-path>', 'Project-relative path (repeatable)', (path, paths) => [...paths, path], [])
-  .action(({ role, path: paths }) => {
-    if (!CANONICAL_ROLE_TOKENS.includes(role) || !paths.length || !paths.every(validKnowledgePath)) {
-      console.error(knowledgeUsageError);
-      process.exitCode = 1;
-      return;
-    }
-    const entries = readKnowledge(process.cwd(), CANONICAL_ROLE_TOKENS);
-    if (!entries) {
-      console.error('Invalid project knowledge registry.');
-      process.exitCode = 1;
-      return;
-    }
-    const advice = renderKnowledge(entries, role, paths);
-    if (advice) console.log(advice);
-  });
-
-program.addCommand(knowledgeCommand);
-
-// Only the explicit protected commands below can access the maintainer ledger.
-// Handlers take ledger options as a parameter for tests; the CLI passes none, so the fixed ledger root and real uid apply.
-const learningResult = (status, stdout = '', stderr = '') => ({ status, stdout, stderr });
-
-function learningProjectError(command, project) {
-  if (project === undefined) return `learning ${command} requires --project <slug>.`;
-  if (!slug(project)) return 'learning project must be a lowercase slug';
-  return null;
-}
-
-function learningInput(limit, stdin, oneLine = false) {
-  let data;
-  if (stdin !== undefined) data = Buffer.from(stdin);
-  else {
-    if (isatty(0)) throw Error('Provide JSON on stdin');
-    const bytes = Buffer.alloc(limit + 1);
-    let size = 0;
-    while (size < bytes.length) {
-      const n = readSync(0, bytes, size, bytes.length - size);
-      if (!n) break;
-      size += n;
-    }
-    data = bytes.subarray(0, size);
-  }
-  if (!data.length || data.length > limit) throw Error('Invalid input size');
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(data);
-  if (oneLine && /[\r\n]/.test(text.replace(/\r?\n$/, ''))) throw Error('Expected a single correction');
-  return JSON.parse(text);
-}
-
-async function learningCorrection(change, { json }, { cwd = process.cwd(), stdin } = {}) {
-  const { recordCorrection, printLearning } = await import('./factory-learning.js');
-  try {
-    const result = recordCorrection(cwd, change, learningInput(4096, stdin, true));
-    if (json) return learningResult(0, JSON.stringify(result));
-    const lines = [result.recorded ? 'Recorded the correction.' : 'Already recorded this pattern in this change.'];
-    printLearning(result, line => lines.push(line));
-    return learningResult(0, lines.join('\n'));
-  } catch {
-    return learningResult(1, '', 'Correction refused. Check the Standard or Strict workflow, input and private cache.');
-  }
-}
-
-async function learningAnswer(change, { json }, { cwd = process.cwd(), stdin } = {}) {
-  const { answerLearning } = await import('./factory-learning.js');
-  try {
-    const result = answerLearning(cwd, change, learningInput(4096, stdin));
-    if (json) return learningResult(0, JSON.stringify(result));
-    return learningResult(0, 'Recorded ' + result.recorded + ', dropped ' + result.dropped + ', still asked ' + result.pending + '.');
-  } catch {
-    return learningResult(1, '', 'Answer refused. Nothing was changed. Check the finished Standard or Strict task, its held candidates and the answers.');
-  }
-}
-
-async function learningExport(cwd = process.cwd()) {
-  const { readLearningCache } = await import('./learning-store.js');
-  const { observations } = readLearningCache(cwd);
-  return learningResult(0, JSON.stringify({ version: 1, observations }));
-}
-
-async function learningScan({ project, json = false, evidenceStdin = false } = {}, { cwd = process.cwd(), ledger, stdin } = {}) {
-  if (evidenceStdin && project === undefined) return learningResult(1, '', 'Evidence transfer requires a protected scan with --project.');
-  if (project !== undefined && !slug(project)) return learningResult(1, '', 'learning project must be a lowercase slug');
-  const { loadLearningInputs, scanLearning } = await import('./learning.js');
-  const { formatLearningDraft } = await import('./factory-learning.js');
-  const evidence = evidenceStdin ? learningInput(65536, stdin) : undefined;
-  const inputs = loadLearningInputs(cwd, CANONICAL_ROLE_TOKENS, { project, evidence });
-  if (inputs.error) return learningResult(1, '', `Invalid learning input: ${inputs.error}`);
-  let state = { active: [], decided: [] };
-  if (project !== undefined) {
-    const { protectedState } = await import('./learning-ledger.js');
-    const result = protectedState(project, ledger);
-    if (!result.ok) return learningResult(1, '', `Learning ledger unavailable: ${result.error}`);
-    state = result;
-  }
-  const mode = project === undefined ? 'draft-only' : 'protected';
-  const drafts = scanLearning(inputs.incidents, inputs.knowledge, state);
-  const { evidenceDigest } = inputs;
-  if (json) return learningResult(0, JSON.stringify({ mode, drafts, evidenceDigest }, null, 2));
-  const header = mode === 'draft-only'
-    ? 'Draft-only scan: compared with pending drafts and the registry, not with ledger decisions.'
-    : `Protected scan for ${project}: compared with pending drafts, active advice and the registry.`;
-  const revision = evidenceDigest ? '\nEvidence digest — ' + evidenceDigest : '';
-  const body = drafts.length ? drafts.map(formatLearningDraft).join('\n\n') : 'No learning drafts.';
-  return learningResult(0, `${header}${revision}\n\n${body}`);
-}
-
-async function learningList({ project, json = false } = {}, { ledger } = {}) {
-  const invalid = learningProjectError('list', project);
-  if (invalid) return learningResult(1, '', invalid);
-  const { listLedger } = await import('./learning-ledger.js');
-  const result = listLedger(project, ledger);
-  if (!result.ok) return learningResult(1, '', `Learning ledger unavailable: ${result.error}`);
-  const { history, active } = result;
-  if (json) return learningResult(0, JSON.stringify({ project, history, active }, null, 2));
-  const lines = ['History:'];
-  if (!history.length) lines.push('  none');
-  for (const event of history) {
-    const acks = event.acknowledgements.length ? ` ack ${event.acknowledgements.join(',')}` : '';
-    lines.push(`  ${event.seq} ${event.action} ${event.digest} uid ${event.uid} ${event.time}${acks} — ${event.rationale}`);
-  }
-  lines.push('Active advice:');
-  if (!active.length) lines.push('  none');
-  for (const draft of active) lines.push(`  ${draft.digest} ${draft.role} ${draft.path} — ${draft.rule}`);
-  return learningResult(0, lines.join('\n'));
-}
-
-async function learningDecide(action, digest, { project, reason, ack = [], evidenceStdin = false, evidenceDigest } = {},
-  { cwd = process.cwd(), ledger, now, stdin } = {}) {
-  const invalid = learningProjectError('decide', project);
-  if (invalid) return learningResult(1, '', invalid);
-  if ((evidenceStdin || evidenceDigest !== undefined) && !['approve', 'reject'].includes(action)) {
-    return learningResult(1, '', 'Evidence is only used for approve or reject.');
-  }
-  const evidence = evidenceStdin ? learningInput(65536, stdin) : undefined;
-  const { decide } = await import('./learning-ledger.js');
-  const result = decide(action, digest, reason, ack, {
-    ...ledger, project, projectRoot: cwd, roles: CANONICAL_ROLE_TOKENS, evidence, evidenceDigest, ...(now ? { now } : {}),
-  });
-  if (!result.ok) return learningResult(1, '', `Learning decision refused: ${result.error}`);
-  return learningResult(0, `Recorded ${result.event.action} of ${result.event.digest} as event ${result.event.seq} for ${project}.`);
-}
-
-async function emitLearning(work) {
-  try {
-    const { status, stdout, stderr } = await work();
-    if (stdout) console.log(stdout);
-    if (stderr) console.error(stderr);
-    if (status) process.exitCode = status;
-  } catch {
-    console.error('Learning command failed.');
-    process.exitCode = 1;
-  }
-}
-
-const learningCommand = new Command('learning')
-  .description('Inspect project learning suggestions and record protected maintainer decisions');
-learningCommand
-  .command('record-correction <change>').allowExcessArguments(false)
-  .description('Record one explicit user correction as a seven-field JSON object on stdin')
-  .option('--json', 'Print JSON')
-  .action((change, opts) => emitLearning(() => learningCorrection(change, opts)));
-learningCommand
-  .command('answer <change>').allowExcessArguments(false)
-  .description('Record the answers to the learning questions of a finished task as JSON on stdin')
-  .option('--json', 'Print JSON')
-  .action((change, opts) => emitLearning(() => learningAnswer(change, opts)));
-learningCommand
-  .command('export').allowExcessArguments(false)
-  .description('Export local observations for human review and transfer to a trusted checkout')
-  .requiredOption('--json', 'Emit a bounded evidence snapshot')
-  .action(() => emitLearning(() => learningExport()));
-learningCommand
-  .command('scan')
-  .description('Group local and curated incidents into drafts (draft-only without --project)')
-  .option('--evidence-stdin', 'Use reviewed JSON from stdin in place of local observations with --project')
-  .option('--project <slug>', 'Compare with the protected ledger of this project')
-  .option('--json', 'Print JSON')
-  .action((opts) => emitLearning(() => learningScan(opts)));
-learningCommand
-  .command('list')
-  .description('Show decision history and active advice from the protected ledger')
-  .option('--project <slug>', 'Project ledger slug (required)')
-  .option('--json', 'Print JSON')
-  .action((opts) => emitLearning(() => learningList(opts)));
-learningCommand
-  .command('decide <action> <digest>')
-  .description('Record approve | reject | disable for an exact draft revision')
-  .option('--project <slug>', 'Project ledger slug (required)')
-  .option('--reason <text>', 'Decision rationale (required, 1-240 characters)')
-  .option('--evidence-stdin', 'Use the same reviewed evidence JSON on stdin as in the protected scan')
-  .option('--evidence-digest <hash>', 'Full evidence digest from the protected scan for approve or reject')
-  .option('--ack <id>', 'Acknowledge an overlapping registry entry (repeatable)', (id, ids) => [...ids, id], [])
-  .action((action, digest, opts) => emitLearning(() => learningDecide(action, digest, opts)));
-
-program.addCommand(learningCommand);
-
-// Rule modules load only for `rules`; `rules check` itself never loads the learning ledger.
-async function emitRules(handler, ...args) {
-  try {
-    const rules = await import('./rules.js');
-    const { status, stdout, stderr } = await rules[handler](...args);
-    if (stdout) console.log(stdout);
-    if (stderr) console.error(stderr);
-    if (status) process.exitCode = status;
-  } catch {
-    console.error('Rules command failed.');
-    process.exitCode = 2;
-  }
-}
-
-const rulesCommand = new Command('rules')
-  .description('Observe, enforce and check registered rule bindings for approved learning advice');
-rulesCommand
-  .command('observe <digest>')
-  .description('Bind active advice to a registered check in observe mode from a complete sample (maintainer clone)')
-  .option('--project <slug>', 'Project slug (required)')
-  .option('--check <id>', 'Registered check id (required)')
-  .option('--base <sha>', 'Full base commit SHA to sample against HEAD (required)')
-  .action((digest, opts) => emitRules('rulesObserve', digest, opts));
-rulesCommand
-  .command('enforce <digest>')
-  .description('Promote an observed binding with this exact check id to enforce')
-  .option('--project <slug>', 'Project slug (required)')
-  .option('--check <id>', 'Registered check id (required)')
-  .action((digest, opts) => emitRules('rulesEnforce', digest, opts));
-rulesCommand
-  .command('check')
-  .description('Evaluate bound checks on staged changes or base..HEAD (exit 1 only for enforced findings)')
-  .option('--project <slug>', 'Project slug (required)')
-  .option('--staged', 'Compare HEAD to the index')
-  .option('--base <sha>', 'Compare a full base commit SHA to HEAD')
-  .option('--json', 'Print JSON')
-  .action((opts) => emitRules('rulesCheck', opts));
-
-program.addCommand(rulesCommand);
-
 program
   .command('handoff [change-name]')
   .description('Persist or restore session handoff: write handoff.md, upsert Memory JSON, print the expanded next-thread prompt')
@@ -6396,7 +5790,7 @@ program
   .option('--cost-usd <usd>', 'Cost of this session in USD')
   .option('--no-metrics', 'Skip recording this session into metrics.json')
   .option('--collect', 'Additionally collect local spend adapters', false)
-  .action(metricsWriter((changeName, opts) => {
+  .action((changeName, opts) => {
     const projectDir = process.cwd();
     const resolved = resolveHandoffChange(projectDir, changeName);
     if (!resolved) {
@@ -6412,10 +5806,7 @@ program
 
     const name = resolved;
     const orchestratorMeta = readOrchestratorMeta(projectDir);
-    const language = storedLanguage(projectDir, name);
-    const agentLanguage = language ?? orchestratorMeta.agentLanguage;
-    const m = sessionMessages[language];
-    orchestratorMeta.messages = m;
+    const { agentLanguage } = orchestratorMeta;
     const changeDir = join(projectDir, 'openspec', 'changes', name);
 
     if (opts.restore) {
@@ -6432,32 +5823,32 @@ program
       const memoryItems = loadMemoryItems(memoryPath).filter(
         (item) => item.type === 'entity' && String(item.name || '').includes(name),
       );
-      const unpersisted = collectUnpersistedSessionWarnings(changeDir, m);
+      const unpersisted = collectUnpersistedSessionWarnings(changeDir);
       if (!fields && memoryItems.length === 0) {
-        printUnpersistedWarnings(unpersisted, m);
-        printRecoveryBriefing(projectDir, name, fields, unpersisted, m);
+        printUnpersistedWarnings(unpersisted);
+        printRecoveryBriefing(projectDir, name, fields, unpersisted);
         if (handoffReadError) {
-          log.warn(m ? `handoff.md: ${m.unreadable}. ${m.memory}` : `handoff.md unreadable (${handoffReadError}) — using Memory JSON only`);
+          log.warn(`handoff.md unreadable (${handoffReadError}) — using Memory JSON only`);
         }
-        log.err(m ? `${name}: ${m.missing} — handoff.md / Memory` : `No handoff.md or Memory entities for ${name}`);
-        log.info(m ? filePath : `Expected: ${filePath}`);
+        log.err(`No handoff.md or Memory entities for ${name}`);
+        log.info(`Expected: ${filePath}`);
         process.exitCode = 1;
         return;
       }
       if (fields) {
         log.ok(`handoff.md: ${filePath}`);
-        console.log(`next_command: ${fields.nextCommand || `(${m?.missing ?? 'missing'})`}`);
-        console.log(`next_role: ${fields.nextRole || `(${m?.missing ?? 'missing'})`}`);
-        console.log(`closed_role: ${fields.closedRole || `(${m?.missing ?? 'missing'})`}`);
+        console.log(`next_command: ${fields.nextCommand || '(missing)'}`);
+        console.log(`next_role: ${fields.nextRole || '(missing)'}`);
+        console.log(`closed_role: ${fields.closedRole || '(missing)'}`);
         console.log('');
         console.log(fields.done || '');
         console.log('');
         console.log('attach:');
         console.log(fields.attach || '');
       } else if (handoffReadError) {
-        log.warn(m ? `handoff.md: ${m.unreadable}. ${m.memory}` : `handoff.md unreadable (${handoffReadError}) — using Memory JSON only`);
+        log.warn(`handoff.md unreadable (${handoffReadError}) — using Memory JSON only`);
       } else {
-        log.warn(m ? `handoff.md: ${m.missing}. ${m.memory}` : 'handoff.md missing — using Memory JSON only');
+        log.warn('handoff.md missing — using Memory JSON only');
       }
       const decisionsPath = decisionsFilePath(projectDir, name);
       if (existsSync(decisionsPath)) {
@@ -6466,7 +5857,7 @@ program
           entries = parseDecisionsFileEntries(readFileSync(decisionsPath, 'utf-8'));
         } catch (error) {
           const reason = String(error.message || error).split('\n')[0].slice(0, 80);
-          log.warn(m ? `decisions.md: ${m.unreadable}` : `decisions.md unreadable (${reason})`);
+          log.warn(`decisions.md unreadable (${reason})`);
         }
         if (entries) {
           log.ok(`decisions.md: ${decisionsPath}`);
@@ -6478,7 +5869,7 @@ program
             console.log(`- ${entry.date} ${entry.text}`);
           }
           if (older > 0) {
-            console.log(`(${older} ${m?.older ?? 'older entries in'} openspec/changes/${name}/decisions.md)`);
+            console.log(`(${older} older entries in openspec/changes/${name}/decisions.md)`);
           }
         }
       } else {
@@ -6489,8 +5880,8 @@ program
       } else {
         log.warn(`Memory JSON empty or missing at ${memoryPath}`);
       }
-      printUnpersistedWarnings(unpersisted, m);
-      printRecoveryBriefing(projectDir, name, fields, unpersisted, m);
+      printUnpersistedWarnings(unpersisted);
+      printRecoveryBriefing(projectDir, name, fields, unpersisted);
       if (opts.metrics !== false && existsSync(changeDir)) {
         const client = resolveRestoreClient({
           env: process.env,
@@ -6501,12 +5892,10 @@ program
         const metricsPath = metricsRecordSessionStart(projectDir, name, fields ? fields.nextRole : '', client);
         const clientLabel = client.platform
           ? `${client.platform}${client.threadId ? ` ${client.threadId}` : ''} (${client.source})`
-          : m ? `${m.missing} — --platform` : 'unknown — pass --platform';
-        log.ok(`metrics: ${m?.recorded ?? 'session start recorded'} (${metricsPath.replace(`${projectDir}/`, '')})`);
-        log.info(`metrics: ${m?.client ?? 'client'} ${clientLabel}`);
+          : 'unknown — pass --platform';
+        log.ok(`metrics: session start recorded (${metricsPath.replace(`${projectDir}/`, '')})`);
+        log.info(`metrics: client ${clientLabel}`);
       }
-      const advice = restoreKnowledge(projectDir, changeDir, fields?.nextRole);
-      if (advice) console.log(advice);
       return;
     }
 
@@ -6556,8 +5945,8 @@ program
     const fields = fieldsFromSections(name, sections, extra);
     const missing = missingHandoffFields(fields);
     if (missing.length) {
-      log.err(m ? `handoff.md — ${m.missing}: ${missing.join(', ')}` : `handoff.md incomplete — missing: ${missing.join(', ')}`);
-      log.err(m ? `${m.save} handoff.md / --closed-role, --done/--summary, --next-command` : 'Write the file sections or pass --closed-role, --done/--summary, and --next-command');
+      log.err(`handoff.md incomplete — missing: ${missing.join(', ')}`);
+      log.err('Write the file sections or pass --closed-role, --done/--summary, and --next-command');
       process.exitCode = 1;
       return;
     }
@@ -6626,13 +6015,13 @@ program
 
     console.error(
       pc.dim(
-        m ? (greenApply ? m.merge : m.copy) : greenApply
+        greenApply
           ? 'Run the line below in a terminal after the PR is merged — no new chat needed (/opsx:archive is the fallback).'
           : 'Copy the prompt below into the next chat as one fenced block. Do not include this line.',
       ),
     );
     process.stdout.write(`${prompt}\n`);
-  }, opts => opts.metrics !== false));
+  });
 
 program
   .command('checkpoint [change-name]')
@@ -6741,7 +6130,7 @@ program
   .option('--summary-json', 'Print compact aggregate JSON for dashboards', false)
   .option('--migrate', 'Rewrite metrics.json using the current schema without recomputing numbers', false)
   .option('--collect', 'Backfill the last session from local spend adapters without adding a new session', false)
-  .action(metricsWriter((changeName, opts) => {
+  .action((changeName, opts) => {
     const projectDir = process.cwd();
     let name = changeName;
     let collectedAlready = false;
@@ -6783,7 +6172,7 @@ program
         process.exitCode = 1;
         return;
       }
-      if (!opts.json && !opts.summaryJson) log.ok(`collect: ${result.added} new source(s) on last session`);
+      if (!opts.json) log.ok(`collect: ${result.added} new source(s) on last session`);
     }
 
     const { filePath, archived, missing } = resolveMetricsFile(projectDir, name);
@@ -6796,7 +6185,6 @@ program
     }
 
     const metrics = loadMetricsFile(filePath, name, nowUtcIso());
-    warnAttribution(projectDir, metrics, filePath);
     if (opts.migrate) {
       saveMetricsFile(filePath, metrics);
       if (!opts.json && !opts.summaryJson) {
@@ -6828,7 +6216,7 @@ program
     log.title(`metrics  ${name}${archived ? '  (archived)' : ''}`);
     console.log(`file:      ${filePath.replace(`${projectDir}/`, '')}`);
     for (const line of renderMetricsSummary(metrics)) console.log(line);
-  }, opts => opts.collect || opts.migrate));
+  });
 
 function isDirectCliRun() {
   const entry = process.argv[1];
@@ -6881,7 +6269,4 @@ export {
   parseOpsxCommandSource,
   OPSX_SKILL_PREFIX,
   EXPLICIT_SKILL_POLICY,
-  learningScan,
-  learningList,
-  learningDecide,
 };

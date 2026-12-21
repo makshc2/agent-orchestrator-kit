@@ -6,7 +6,7 @@
 
 ### Requirement: Conductor must delegate specialist work
 
-Делегування conductor-а SHALL бути диференційованим за фазою. Для `/opsx:propose` і `/opsx:review` батьківська сесія MUST запускати відповідного спеціаліста (`spec-architect`, `spec-reviewer`) і MUST NOT сама писати артефакти чи вердикт. Для `/opsx:apply` батьківська сесія MAY писати код і тести сама, керуючись `tasks.md` і `apply-notes.md`; спавн `code-writer`/`test-writer` дозволений для паралельних незалежних тасків або на явний запит користувача;
+Делегування conductor-а SHALL бути диференційованим за фазою. Для `/opsx:propose` і `/opsx:review` батьківська сесія MUST запускати відповідного спеціаліста (`spec-architect`, `spec-reviewer`) і MUST NOT сама писати артефакти чи вердикт. Для `/opsx:apply` батьківська сесія MAY писати код і тести сама, керуючись `tasks.md` і `apply-notes.md`; спавн `code-writer`/`test-writer` дозволений для паралельних незалежних тасків або на явний запит користувача; `design-implementer` лишається обов'язковим для тасків із design-brief/Figma сигналом. Для archive спавн phase-субагентів заборонений — фаза виконується CLI-командою `agent-orchestrator-kit archive`, за замовчуванням людиною з терміналу (або opt-in CI); `/opsx:archive` — fallback, у якому батьківська сесія лише викликає цю CLI-команду, показує stdout, а на exit ≠ 0 друкує відмову зі stderr і зупиняється.
 
 #### Scenario: Apply пише код у батькові по готовому плану
 
@@ -28,10 +28,6 @@
 - **AND** на exit ≠ 0 MUST надрукувати відмову зі stderr і зупинитись
 - **AND** MUST NOT спавнити `spec-archiver` чи виконувати merge/move вручну
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** `design-implementer` лишається обов'язковим для тасків із design-brief/Figma сигналом. Для archive спавн phase-субагентів заборонений — фаза виконується CLI-командою `agent-orchestrator-kit archive`, за замовчуванням людиною з терміналу (або opt-in CI); `/opsx:archive` — fallback, у якому батьківська сесія лише викликає цю CLI-команду, показує stdout, а на exit ≠ 0 друкує відмову зі stderr і зупиняється.
 ### Requirement: Exclusive routing table in always-apply and commands
 
 Kit SHALL постачати таблицю маршрутизації «фаза × сигнал → субагент» в `templates/.agents/rules/agent-orchestration.mdc` (`alwaysApply: true`), у skill `agent-orchestration` і в кожній команді `templates/.agents/commands/opsx-*.md`. Кожен субагент MUST мати в `description` позитивний тригер (`ALWAYS use for` / `Use proactively`) і негативний (`Do NOT use for`). Виняток: для fallback/optional-субагентів (`session-handoff`, `spec-archiver`, `code-reviewer`) достатньо `Use ...` з умовою запуску.
@@ -88,7 +84,7 @@ Kit SHALL постачати в `templates/.agents/subagents/` агентів: `
 
 ### Requirement: spec-reviewer виконує вичерпний скан і схему review.md
 
-Інструкція `templates/.agents/subagents/spec-reviewer.md` (джерело generated Amp wrapper) MUST вимагати: не зупинятись на першому blocking; завершити повний чекліст Tier 2 і повний скан артефактів до вердикту; на REQUEST CHANGES і на повторному review писати секції Checklist, Findings (Blocker / Major / Minor), Required Before Apply, Previous findings; косметику не класти в Required Before Apply. Заголовок `Previous findings` ALWAYS присутній після будь-якого Tier 2 проходу.
+Інструкція `templates/.agents/subagents/spec-reviewer.md` (джерело generated Amp wrapper) MUST вимагати: не зупинятись на першому blocking; завершити повний чекліст Tier 2 і повний скан артефактів до вердикту; на REQUEST CHANGES і на повторному review писати секції Checklist, Findings (Blocker / Major / Minor), Required Before Apply, Previous findings; косметику не класти в Required Before Apply. Заголовок `Previous findings` ALWAYS присутній після будь-якого Tier 2 проходу. Якщо попереднього `review.md` не було — тіло є літеральним рядком `none — first review cycle`. Якщо був — кожен попередній пункт Required Before Apply як `resolved` | `unresolved` плюс однорядкове evidence. Спеціаліст MUST прочитати існуючий `review.md` перед overwrite. Один ✗ SHALL давати REQUEST CHANGES з повним списком blocking цього проходу. Same-class rescan — лише LLM-only класи (інший таск, чий `Do:` не виконується без design.md; інша design-поведінка без вимоги в delta; інший drift proposal↔tasks; інший згаданий заголовок/шлях, якого немає). Класи Tier 1 NEVER входять у same-class rescan Tier 2.
 
 #### Scenario: Шаблон spec-reviewer забороняє зупинку на першому blocking
 
@@ -98,13 +94,9 @@ Kit SHALL постачати в `templates/.agents/subagents/` агентів: `
 - **AND** вимагає прочитати існуючий `review.md` перед overwrite
 - **AND** вимагає повний скан proposal, design, tasks, delta specs і згаданих шляхів до запису вердикту
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** Якщо попереднього `review.md` не було — тіло є літеральним рядком `none — first review cycle`. Якщо був — кожен попередній пункт Required Before Apply як `resolved` | `unresolved` плюс однорядкове evidence. Спеціаліст MUST прочитати існуючий `review.md` перед overwrite. Один ✗ SHALL давати REQUEST CHANGES з повним списком blocking цього проходу. Same-class rescan — лише LLM-only класи (інший таск, чий `Do:` не виконується без design.md; інша design-поведінка без вимоги в delta; інший drift proposal↔tasks; інший згаданий заголовок/шлях, якого немає). Класи Tier 1 NEVER входять у same-class rescan Tier 2.
 ### Requirement: Parent вставляє чекліст Tier 2 у spawn spec-reviewer
 
-Команда `/opsx:review` MUST передати ізольованому `spec-reviewer` повний чекліст Tier 2 у spawn-промпті, не покладатись на те, що субагент сам прочитає тіло `opsx-review.md`. Коли `.agents/orchestrator.yaml` має `project.stack: vue3`, промпт MUST містити пункти Vue 3 з того чекліста (`<script setup>` + Composition API, Pinia setup stores, Axios, конкретні шляхи `src/`, без стороннього UI-рефакторингу). Перед спавном conductor MUST зафіксувати, чи існував `review.md`,
+Команда `/opsx:review` MUST передати ізольованому `spec-reviewer` повний чекліст Tier 2 у spawn-промпті, не покладатись на те, що субагент сам прочитає тіло `opsx-review.md`. Коли `.agents/orchestrator.yaml` має `project.stack: vue3`, промпт MUST містити пункти Vue 3 з того чекліста (`<script setup>` + Composition API, Pinia setup stores, Axios, конкретні шляхи `src/`, без стороннього UI-рефакторингу). Перед спавном conductor MUST зафіксувати, чи існував `review.md`, і передати цей факт плюс шлях до файла в spawn-промпт. Наявна вимога «спавнити spec-reviewer лише після проходження Tier 1» лишається чинною. Прийнятий виняток з вимоги main spec «parent MUST NOT сама писати вердикт»: коли `gate-check --review` падає, parent сам пише `review.md` з рядком `**Source:** gate-check` і без `## Checklist`, не спавнить `spec-reviewer`.
 
 #### Scenario: Vue 3 пункти потрапляють в ізольований промпт
 
@@ -121,13 +113,9 @@ Kit SHALL постачати в `templates/.agents/subagents/` агентів: `
 - **THEN** spawn-промпт усе одно містить повний не-Vue чекліст Tier 2 (consistency, main specs, scope, task self-sufficiency)
 - **AND** пункти Vue 3 MAY бути відсутні
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** і передати цей факт плюс шлях до файла в spawn-промпт. Наявна вимога «спавнити spec-reviewer лише після проходження Tier 1» лишається чинною. Прийнятий виняток з вимоги main spec «parent MUST NOT сама писати вердикт»: коли `gate-check --review` падає, parent сам пише `review.md` з рядком `**Source:** gate-check` і без `## Checklist`, не спавнить `spec-reviewer`.
 ### Requirement: Повторний propose після REQUEST CHANGES бере повний punch list
 
-Інструкції `templates/.agents/commands/opsx-propose.md` і `templates/.agents/skills/openspec-propose/SKILL.md` MUST вимагати: якщо існує `review.md` з `Verdict: REQUEST CHANGES`, conductor MUST передати в spawn-промпт `spec-architect` шлях до `review.md`, вердикт і список Required Before Apply і MUST перевірити, що звіт закриває кожен пункт; parent MUST NOT сам редагувати proposal/design/specs/tasks.
+Інструкції `templates/.agents/commands/opsx-propose.md` і `templates/.agents/skills/openspec-propose/SKILL.md` MUST вимагати: якщо існує `review.md` з `Verdict: REQUEST CHANGES`, conductor MUST передати в spawn-промпт `spec-architect` шлях до `review.md`, вердикт і список Required Before Apply і MUST перевірити, що звіт закриває кожен пункт; parent MUST NOT сам редагувати proposal/design/specs/tasks. Інструкція `templates/.agents/subagents/spec-architect.md` MUST вимагати: architect MUST прочитати `review.md`, виправити кожен пункт Required Before Apply і повторно просканувати той самий клас дефекту в усіх артефактах change; MUST NOT зупинятись після виправлення лише перелічених рядків. Клас для propose-side rescan — ті самі LLM-only приклади, що й для Tier 2: інший таск, чий `Do:` не виконується без design.md; інша design-поведінка без вимоги в delta; інший drift proposal↔tasks; інший згаданий заголовок/шлях, якого немає. Класи Tier 1 NEVER входять у цей rescan. Виняток: якщо `review.md` містить рядок `**Source:** gate-check` і немає `## Checklist` (немає семантичного T2 списку), structure-only propose дозволений і MAY виправляти лише помилки gate-check. Контракт тасків Files/Do/Done-when лишається чинним; ця вимога сама не змінює спеку `task-contract` — правила якості Done-when і обов’язкових заголовків proposal задають окремі вимоги `task-contract`.
 
 #### Scenario: T2 punch list не можна закрити частковим фіксом
 
@@ -146,17 +134,13 @@ Kit SHALL постачати в `templates/.agents/subagents/` агентів: `
 - **THEN** інструкція дозволяє виправити лише перелічені структурні помилки gate-check
 - **AND** MUST NOT вимагати семантичний same-class rescan на цьому проході
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** Інструкція `templates/.agents/subagents/spec-architect.md` MUST вимагати: architect MUST прочитати `review.md`, виправити кожен пункт Required Before Apply і повторно просканувати той самий клас дефекту в усіх артефактах change; MUST NOT зупинятись після виправлення лише перелічених рядків. Клас для propose-side rescan — ті самі LLM-only приклади, що й для Tier 2: інший таск, чий `Do:` не виконується без design.md; інша design-поведінка без вимоги в delta; інший drift proposal↔tasks; інший згаданий заголовок/шлях, якого немає. Класи Tier 1 NEVER входять у цей rescan. Виняток: якщо `review.md` містить рядок `**Source:** gate-check` і немає `## Checklist` (немає семантичного T2 списку), structure-only propose дозволений і MAY виправляти лише помилки gate-check. Контракт тасків Files/Do/Done-when лишається чинним; ця вимога сама не змінює спеку `task-contract` — правила якості Done-when і обов’язкових заголовків proposal задають окремі вимоги `task-contract`.
 ### Requirement: openspec-guide маршрутизує REQUEST CHANGES на propose
 
 Субагент `templates/.agents/subagents/openspec-guide.md` MUST визначати next command так:
-
 - є `proposal.md`, немає `review.md` → guide запускає read-only Tier 1 `npx agent-orchestrator-kit gate-check --review <name>`: exit 0 → `/opsx:review <name>`; exit ≠ 0 → `/opsx:propose <name>` з цитатою помилок gate-check (провалений propose pre-gate, зокрема після сесії, закритої з `## Blocked`);
-
 - `review.md` містить `Verdict: REQUEST CHANGES` → `/opsx:propose <name>`;
+- `review.md` містить `Verdict: APPROVE` і в `tasks.md` є незакриті `- [ ]` → `/opsx:apply <name>`.
+Інструкція MUST NOT мапити будь-який non-APPROVE `review.md` знову на `/opsx:review`. У кроці 4 файла змінюється лише пункт «`proposal.md` exists but no `review.md`»; пункт з `Verdict: APPROVE` і незакритими `- [ ]` у `tasks.md` лишається єдиною гілкою, що веде на `/opsx:apply <name>`.
 
 #### Scenario: GUIDE більше не відправляє RC на повторний review
 
@@ -187,14 +171,9 @@ Kit SHALL постачати в `templates/.agents/subagents/` агентів: `
 - **WHEN** викликається `openspec-guide` для next command
 - **THEN** точна наступна команда є `/opsx:apply <name>`
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** - `review.md` містить `Verdict: APPROVE` і в `tasks.md` є незакриті `- [ ]` → `/opsx:apply <name>`.
-- **AND** Інструкція MUST NOT мапити будь-який non-APPROVE `review.md` знову на `/opsx:review`. У кроці 4 файла змінюється лише пункт «`proposal.md` exists but no `review.md`»; пункт з `Verdict: APPROVE` і незакритими `- [ ]` у `tasks.md` лишається єдиною гілкою, що веде на `/opsx:apply <name>`.
 ### Requirement: Conductor не дублює розвідку спеціаліста
 
-У `/opsx:propose` parent-conductor MUST NOT досліджувати репозиторій (grep/cat/sed по `bin/`, `src/`, специфікаціях чи чужих changes) ні до, ні після спавну `spec-architect`: розвідка належить спеціалісту. Conductor SHALL читати лише decision brief (за шляхом), `status` кіта і `handoff --restore`, а на re-propose, коли існує `review.md` з `Verdict: REQUEST CHANGES` (Tier 1 чи Tier 2), ще й цей `review.md`; SHALL заспавнити `spec-architect` щонайбільше за 5 викликів інструментів,
+У `/opsx:propose` parent-conductor MUST NOT досліджувати репозиторій (grep/cat/sed по `bin/`, `src/`, специфікаціях чи чужих changes) ні до, ні після спавну `spec-architect`: розвідка належить спеціалісту. Conductor SHALL читати лише decision brief (за шляхом), `status` кіта і `handoff --restore`, а на re-propose, коли існує `review.md` з `Verdict: REQUEST CHANGES` (Tier 1 чи Tier 2), ще й цей `review.md`; SHALL заспавнити `spec-architect` щонайбільше за 5 викликів інструментів, включно з цим читанням, і SHALL передати в spawn-prompt шлях до brief (або дослівний опис користувача, якщо brief-файлу немає) і назву change, а на re-propose ще й шлях до `review.md`, його вердикт і список Required Before Apply, а не вставлений зміст чи дайджест власної розвідки. Після звіту conductor SHALL зробити щонайбільше 3 виклики (один shell-виклик: `openspec status`, перелік заявлених шляхів артефактів і `gate-check --review <name>`; потім persist сесії) і за зеленого гейта MUST NOT перечитувати артефакти; червоний гейт додає лише один re-spawn і один повторний `gate-check --review`. Попередження `artifact budget` conductor MUST передати користувачу в підсумку. Ця вимога доповнює «Conductor must delegate specialist work» і «Повторний propose після REQUEST CHANGES бере повний punch list» і не змінює їх: на re-propose conductor і далі MUST перевірити за звітом, що кожен пункт закрито, і MUST NOT сам редагувати proposal/design/specs/tasks.
 
 #### Scenario: Зелений гейт без перечитування
 
@@ -230,13 +209,9 @@ Kit SHALL постачати в `templates/.agents/subagents/` агентів: `
 - **WHEN** conductor спавнить `spec-architect`
 - **THEN** він передає опис дослівно, а розвідку виконує `spec-architect`
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** включно з цим читанням, і SHALL передати в spawn-prompt шлях до brief (або дослівний опис користувача, якщо brief-файлу немає) і назву change, а на re-propose ще й шлях до `review.md`, його вердикт і список Required Before Apply, а не вставлений зміст чи дайджест власної розвідки. Після звіту conductor SHALL зробити щонайбільше 3 виклики (один shell-виклик: `openspec status`, перелік заявлених шляхів артефактів і `gate-check --review <name>`; потім persist сесії) і за зеленого гейта MUST NOT перечитувати артефакти; червоний гейт додає лише один re-spawn і один повторний `gate-check --review`. Попередження `artifact budget` conductor MUST передати користувачу в підсумку. Ця вимога доповнює «Conductor must delegate specialist work» і «Повторний propose після REQUEST CHANGES бере повний punch list» і не змінює їх: на re-propose conductor і далі MUST перевірити за звітом, що кожен пункт закрито, і MUST NOT сам редагувати proposal/design/specs/tasks.
 ### Requirement: Спеціалісти читають вузько
 
-`spec-architect` SHALL читати main specs за заголовками вимог (`grep -n '^### Requirement:'`) і лише ті вимоги, яких торкається delta або з якими вона може конфліктувати, а не цілий великий spec. `spec-reviewer` SHALL читати повністю main spec кожної capability, якої торкається delta (`openspec/specs/<capability>/spec.md`), а решту main specs відбирати за заголовками вимог і читати кожну вимогу, з якою delta може конфліктувати; у разі сумніву він SHALL прочитати вимогу, бо конфлікт із main spec,
+`spec-architect` SHALL читати main specs за заголовками вимог (`grep -n '^### Requirement:'`) і лише ті вимоги, яких торкається delta або з якими вона може конфліктувати, а не цілий великий spec. `spec-reviewer` SHALL читати повністю main spec кожної capability, якої торкається delta (`openspec/specs/<capability>/spec.md`), а решту main specs відбирати за заголовками вимог і читати кожну вимогу, з якою delta може конфліктувати; у разі сумніву він SHALL прочитати вимогу, бо конфлікт із main spec, пропущений у рев'ю, далі не ловить жоден гейт. Для обох спеціалістів: інші файли репозиторію понад 20 KB SHALL читатись діапазонами (якір ± 40 рядків); файли самого change (`openspec/changes/<name>/`: усі артефакти і наявний `review.md`) SHALL читатись повністю, один раз, бо цього вимагають вичерпний скан Tier 2 і повторний propose; спеціаліст MUST NOT перечитувати файл, уже прочитаний у сесії, і SHALL об'єднувати незалежні читання в один виклик. Виняток для `spec-reviewer`: він MAY перечитати файл, коли його текст уже не в контексті або знахідка залежить від точного формулювання. `spec-architect` MUST NOT приховувати повідомлення `artifact budget`: у режимі `warn` він SHALL перелічити його в `**Risks:**` із пропозицією нарізки на зрізи, у режимі `strict` SHALL повернути `**Status:** blocked` з тією ж пропозицією в `**Risks:**` (єдиний виняток із кроку 6 інструкції architect: виправляти кожну помилку gate-check).
 
 #### Scenario: Architect читає main spec за заголовками
 
@@ -270,10 +245,6 @@ Kit SHALL постачати в `templates/.agents/subagents/` агентів: `
 - **WHEN** `spec-architect` складає звіт
 - **THEN** `**Status:**` є `blocked`, а `**Risks:**` містить пропозицію розбити change на зрізи
 
-#### Scenario: Решта норми
-
-- **WHEN** застосовується ця вимога
-- **THEN** пропущений у рев'ю, далі не ловить жоден гейт. Для обох спеціалістів: інші файли репозиторію понад 20 KB SHALL читатись діапазонами (якір ± 40 рядків); файли самого change (`openspec/changes/<name>/`: усі артефакти і наявний `review.md`) SHALL читатись повністю, один раз, бо цього вимагають вичерпний скан Tier 2 і повторний propose; спеціаліст MUST NOT перечитувати файл, уже прочитаний у сесії, і SHALL об'єднувати незалежні читання в один виклик. Виняток для `spec-reviewer`: він MAY перечитати файл, коли його текст уже не в контексті або знахідка залежить від точного формулювання. `spec-architect` MUST NOT приховувати повідомлення `artifact budget`: у режимі `warn` він SHALL перелічити його в `**Risks:**` із пропозицією нарізки на зрізи, у режимі `strict` SHALL повернути `**Status:** blocked` з тією ж пропозицією в `**Risks:**` (єдиний виняток із кроку 6 інструкції architect: виправляти кожну помилку gate-check).
 ### Requirement: Specialists own their artifact build steps
 
 `spec-architect.md` SHALL contain the artifact build loop (`openspec new change`, `openspec status --change <name> --json`, `openspec instructions <id> --change <name> --json`, write to `resolvedOutputPath`) and `design-intake.md` SHALL contain the source ladder, capture rules, `design-brief.md` template and confidence markers. `opsx-propose.md`, `openspec-propose/SKILL.md` and `opsx-design.md` MUST point to the specialist instead of repeating those steps.

@@ -1,5 +1,4 @@
 import { test } from 'node:test';
-import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync, utimesSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -416,45 +415,6 @@ test('cursor without a hook usage file returns empty sources and a note', () => 
   rmSync(root, { recursive: true, force: true });
 });
 
-test('Claude project ids skip only Claude rows', () => {
-  const root = mkdtempSync(join(tmpdir(), 'aok-collect-claude-project-ids-'));
-  try {
-    const cwd = join(root, 'work');
-    const home = join(root, 'home');
-    const at = '2026-08-29T12:00:00.000Z';
-    mkdirSync(join(cwd, '.agents', 'spend'), { recursive: true });
-    writeClaudeJsonl(home, cwd, [{
-      type: 'assistant', cwd, timestamp: at,
-      message: { id: 'msg-1', role: 'assistant', model: 'claude-opus-4-7', usage: { input_tokens: 10, output_tokens: 5 } },
-    }]);
-    writeFileSync(join(cwd, '.agents', 'spend', 'cursor-usage.jsonl'), JSON.stringify({
-      id: 'msg-1', event: 'stop', model: 'cursor-grok-4.6-high-fast', inputTokens: 5, outputTokens: 5, at,
-    }) + '\n');
-    const collect = extra => collectSpend({
-      cwd,
-      env: { HOME: home, AMP_DATA_DIR: join(root, 'amp'), XDG_CONFIG_HOME: join(root, 'xdg') },
-      homedir: home,
-      windowStart: '2026-08-29T11:00:00.000Z',
-      windowEnd: '2026-08-29T13:00:00.000Z',
-      existingSourceIds: [],
-      ...extra,
-    });
-
-    const skipped = collect({ existingClaudeSourceIds: ['msg-1'] });
-    assert.equal(skipped.sources.filter((src) => src.platform === 'claude').length, 0);
-    const cursor = skipped.sources.filter((src) => src.platform === 'cursor');
-    assert.equal(cursor.length, 1);
-    assert.equal(cursor[0].id, 'msg-1');
-
-    const blocked = collect({ claudeBlockedBy: ['broken'] });
-    assert.equal(blocked.sources.filter((src) => src.platform === 'claude').length, 0);
-    assert.ok(blocked.notes.some((note) => note.includes('claude: skipped') && note.includes('broken')));
-    assert.equal(blocked.sources.filter((src) => src.platform === 'cursor').length, 1);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test('cursor hook jsonl: window, dedup, max record per repeated id, no-token rows skipped', () => {
   const root = mkdtempSync(join(tmpdir(), 'aok-collect-cursor-hook-'));
   const cwd = join(root, 'work');
@@ -721,91 +681,6 @@ test('cursor spend hook script records usage and stays silent without token fiel
   assert.equal(all[2].id, all[1].id);
   rmSync(root, { recursive: true, force: true });
 });
-
-const fingerprint = key => createHash('sha256').update(key).digest('hex');
-
-test('Claude binds a new message once from JSONL and ignores later increases even with a different key', t => {
-  const cwd = mkdtempSync(join(tmpdir(), 'aok-claude-keys-'));
-  t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const home = join(cwd, 'home');
-  const row = (id, sessionId, input_tokens = 5) => ({
-    type: 'assistant', timestamp: '2026-10-02T10:00:01Z', cwd, sessionId,
-    message: { id, role: 'assistant', model: 'claude-haiku-4-5', usage: { input_tokens, output_tokens: 2 } },
-  });
-  writeClaudeJsonl(home, cwd, [
-    row('a', ' private-α '), row('b', null), row('c', 'one'), row('c', 'two'), row('d', 123),
-  ]);
-  const session = { platform: 'claude', endedAt: '2026-10-02T10:00:00Z', totalTokens: 50, spendSource: 'flag' };
-  const metrics = { version: 2, sessions: [session] };
-  const collect = () => attachLeftoverSources(metrics, session, '2026-10-02T10:01:00Z', { cwd, homedir: home, env: {} });
-  assert.equal(collect(), 4);
-  assert.deepEqual(session.sourceBindings, { a: { platform: 'claude', fingerprint: fingerprint('private-α') } });
-  assert.deepEqual(session.sourceTotals, { a: 7, b: 7, c: 7, d: 7 });
-  assert.equal(session.sources, undefined);
-  assert.equal(session.totalTokens, 50);
-  assert.equal(session.spendSource, 'flag');
-  const before = structuredClone(metrics);
-  writeClaudeJsonl(home, cwd, [row('a', 'other', 70), row('b', 'late', 80)]);
-  assert.equal(collect(), 0);
-  assert.deepEqual(metrics, before);
-});
-
-for (const target of ['cli', 'hook', 'template']) {
-  test('Cursor ' + target + ' separates equal conversations, credits growth once and rejects a disputed key', t => {
-    const cwd = mkdtempSync(join(tmpdir(), 'aok-cursor-keys-'));
-    t.after(() => rmSync(cwd, { recursive: true, force: true }));
-    const dir = join(cwd, 'openspec/changes/demo');
-    const file = join(dir, 'metrics.json');
-    const spend = join(cwd, '.agents/spend');
-    mkdirSync(dir, { recursive: true });
-    mkdirSync(spend, { recursive: true });
-    const endedAt = '2026-10-02T10:00:00Z';
-    const first = { endedAt, platform: 'cursor', sourceIds: ['earlier'], sourceTotals: { earlier: 2 },
-      totalTokens: 2, spendSource: 'flag' };
-    const session = { endedAt, platform: 'cursor', totalTokens: 99, spendSource: 'flag' };
-    const metrics = { version: 2, change: 'demo', sessions: [first, session] };
-    writeFileSync(file, JSON.stringify(metrics));
-    const row = (id, conversationId, inputTokens = 5) => ({
-      id, conversationId, model: 'grok-4.6', at: '2026-10-02T10:00:10Z', inputTokens, outputTokens: 2,
-    });
-    const rows = [{ ...row('a', ' α '), event: 'afterAgentResponse' }, row('b', 'β'), row('earlier', 'old', 15),
-      row('c', null, 2), row('d', 'one', 3), row('d', 'two', 4)];
-    const collect = () => {
-      writeFileSync(join(spend, 'cursor-usage.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n');
-      if (target === 'cli') {
-        attachLeftoverSources(metrics, session, '2026-10-02T10:01:00Z', { cwd, env: {} });
-        return structuredClone(session);
-      }
-      const script = new URL((target === 'hook' ? '../' : '../templates/') + 'scripts/cursor-spend-collect.cjs', import.meta.url);
-      execFileSync(process.execPath, [script.pathname], { cwd, input: '{}\n' });
-      return JSON.parse(readFileSync(file)).sessions.at(-1);
-    };
-    const before = collect();
-    assert.deepEqual(before.sourceBindings, {
-      a: { platform: 'cursor', fingerprint: fingerprint('α') },
-      b: { platform: 'cursor', fingerprint: fingerprint('β') },
-    });
-    assert.deepEqual(before.sourceTotals, { a: 7, b: 7, c: 4, d: 6 });
-    rows.push({ ...row('another-id', 'α'), event: 'stop' });
-    assert.deepEqual(collect(), before);
-    rows.push(row('a', 'α', 9));
-    rows.push({ ...row('paired-growth', 'α', 9), event: 'stop' });
-    const grown = collect();
-    assert.deepEqual(grown.sourceBindings, before.sourceBindings);
-    assert.deepEqual(grown.sourceTotals, { a: 11, b: 7, c: 4, d: 6 });
-    assert.equal(grown.byModel[0].totalTokens, 28);
-    assert.equal(grown.sourceIds.length, 4);
-    assert.equal(grown.totalTokens, 99);
-    assert.equal(grown.spendSource, 'flag');
-    assert.equal(grown.sources, undefined);
-    assert.deepEqual(collect(), grown);
-    rows.push(row('a', 'different', 9));
-    const disputed = collect();
-    assert.deepEqual(disputed.sourceBindings, { b: before.sourceBindings.b });
-    assert.deepEqual(disputed.sourceTotals, grown.sourceTotals);
-    assert.doesNotMatch(JSON.stringify(disputed), /α|β|different/);
-  });
-}
 
 test('cursor spend hook leftover attaches after stop without a separate collect', () => {
   const root = mkdtempSync(join(tmpdir(), 'aok-hook-leftover-'));
@@ -1249,7 +1124,7 @@ function codexTokenCount(timestamp, usage, lastOutput = 13) {
   };
 }
 
-function collectCodexFixture(root, cwd, codexHome, options = {}) {
+function collectCodexFixture(root, cwd, codexHome) {
   const home = join(root, 'home');
   return collectSpend({
     cwd,
@@ -1263,7 +1138,6 @@ function collectCodexFixture(root, cwd, codexHome, options = {}) {
     platforms: ['codex'],
     windowStart: '2026-08-29T11:00:00.000Z',
     windowEnd: '2026-08-29T13:00:00.000Z',
-    ...options,
   });
 }
 
@@ -1300,9 +1174,6 @@ test('codex rollout cumulative total uses the last token_count', () => {
     assert.equal(result.sources.length, 1);
     const source = result.sources[0];
     assert.equal(source.id, 'sess-1');
-    const prior = { existingSourceIds: ['sess-1'], existingSourceTotals: { 'sess-1': 200 } };
-    assert.deepEqual(collectCodexFixture(root, cwd, codexHome, prior).sources, []);
-    assert.deepEqual(collectCodexFixture(root, cwd, codexHome, { ...prior, deferCodexProgress: true }).sources, [source]);
     assert.equal(source.platform, 'codex');
     assert.equal(source.model, 'gpt-5.4');
     assert.equal(source.inputTokens, 100);
@@ -1434,88 +1305,6 @@ test('codex rollout combined charge prices uncached input and cached input separ
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-// One rollout per thread: the first session_meta row carries payload.id, a forked
-// child repeats the id of its parent in a second row.
-function writeCodexThread(codexHome, cwd, { name, sessionId = 'sess-shared', id, forkedFrom, totals }) {
-  const folder = join(codexHome, 'sessions', '2026', '12', '08');
-  mkdirSync(folder, { recursive: true });
-  const meta = (threadId) => ({
-    timestamp: '2026-08-29T11:30:00.000Z',
-    type: 'session_meta',
-    payload: { cwd, session_id: sessionId, ...(threadId == null ? {} : { id: threadId }) },
-  });
-  const lines = [
-    meta(id),
-    ...(forkedFrom ? [meta(forkedFrom)] : []),
-    { type: 'turn_context', payload: { model: 'gpt-5.4' } },
-    ...totals.map((total, index) => codexTokenCount(`2026-08-29T12:0${index}:00.000Z`, {
-      input_tokens: total - 10,
-      output_tokens: 10,
-      total_tokens: total,
-    })),
-  ];
-  writeFileSync(join(folder, name), `${lines.map((row) => JSON.stringify(row)).join('\n')}\n`);
-}
-
-function codexThreadFixture(prefix, threads) {
-  const root = mkdtempSync(join(tmpdir(), prefix));
-  try {
-    const cwd = join(root, 'proj');
-    const codexHome = join(root, 'codex-home');
-    mkdirSync(cwd, { recursive: true });
-    mkdirSync(join(root, 'home'), { recursive: true });
-    for (const thread of threads) writeCodexThread(codexHome, cwd, thread);
-    const result = collectCodexFixture(root, cwd, codexHome);
-    result.sources.sort((a, b) => a.id.localeCompare(b.id));
-    return result;
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-}
-
-test('collectCodex keys a source by the first session_meta payload.id', () => {
-  const { sources } = codexThreadFixture('aok-codex-thread-', [
-    { name: 'rollout-1.jsonl', id: 'sess-shared', totals: [100] },
-    { name: 'rollout-2.jsonl', id: 'child-a', totals: [40] },
-    { name: 'rollout-3.jsonl', id: 'child-b', forkedFrom: 'sess-shared', totals: [70] },
-  ]);
-  assert.deepEqual(sources.map((source) => [source.id, source.sessionId, source.threadKnown, source.totalTokens]), [
-    ['child-a', 'sess-shared', true, 40],
-    ['child-b', 'sess-shared', true, 70],
-    ['sess-shared', 'sess-shared', true, 100],
-  ]);
-  assert.equal(sources[0].startedAt, '2026-08-29T11:30:00.000Z');
-});
-
-test('collectCodex falls back to session_id without payload.id', () => {
-  const { sources, notes } = codexThreadFixture('aok-codex-legacy-key-', [
-    { name: 'rollout-1.jsonl', sessionId: 'sess-old', totals: [100] },
-  ]);
-  assert.deepEqual(sources.map((source) => [source.id, source.sessionId, source.threadKnown]), [
-    ['sess-old', 'sess-old', false],
-  ]);
-  assert.deepEqual(notes, []);
-});
-
-test('collectCodex collapses duplicate thread ids', () => {
-  const { sources, notes } = codexThreadFixture('aok-codex-duplicate-', [
-    { name: 'rollout-1.jsonl', id: 'child-a', totals: [40] },
-    { name: 'rollout-2.jsonl', id: 'child-a', totals: [70] },
-  ]);
-  assert.deepEqual(sources.map((source) => [source.id, source.totalTokens]), [['child-a', 70]]);
-  assert.deepEqual(notes, ['codex: duplicate thread id child-a, kept the largest counter']);
-});
-
-test('collectCodex exposes the peak counter of a rollout', () => {
-  const { sources } = codexThreadFixture('aok-codex-peak-', [
-    { name: 'rollout-1.jsonl', id: 'sess-shared', totals: [100, 90] },
-  ]);
-  assert.equal(sources.length, 1);
-  assert.equal(sources[0].totalTokens, 90);
-  assert.equal(sources[0].at, '2026-08-29T12:01:00.000Z');
-  assert.deepEqual(sources[0].peak, { totalTokens: 100, inputTokens: 90, outputTokens: 10, cacheReadTokens: null });
 });
 
 test('codex rollout token_count timestamp before the window excludes the file even when mtime is inside', () => {

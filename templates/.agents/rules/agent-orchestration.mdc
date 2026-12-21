@@ -1,13 +1,14 @@
 ---
-description: Agent orchestration
+description: Agent orchestration roles and pipeline rules
 alwaysApply: true
 ---
 
-New coding tasks use `.agents/commands/factory-prompt.md`.
-In ongoing or restored Standard/Strict chats, only the parent uses `.agents/commands/factory-prompt.md#ongoing-corrections` for user corrections (`npx agent-orchestrator-kit learning record-correction`) and suggestions. Skip Quick and delegated roles. Never restart intake or infer approval.
+# Agent Orchestration Rules
 
-Read `.agents/orchestrator.yaml`, skill `agent-orchestration` and sibling rules `session-handoff`, `cli-via-npm` (npx only).
-Explore read-only. Design brief+assets only. Apply needs Approve if `require_spec_review`. Small changes use `/opsx:quick <name>` (propose+light review+apply).
+Spec-driven pipeline. Read `.agents/orchestrator.yaml`. Details: skill `agent-orchestration`. Handoff: `.agents/rules/session-handoff.mdc`. CLI: `npx` only (`.agents/rules/cli-via-npm.mdc`).
+
+## Commands
+`/opsx:explore` read-only · `/opsx:design <name>` brief+assets only · `/opsx:propose <name>` change artifacts · `/opsx:review <name>` review.md · `/opsx:apply <name>` code (blocked without Approve when `require_spec_review`) · `/opsx:quick <name>` small change: propose+light review+apply · `/opsx:archive`
 
 The parent `/opsx:*` session is the **conductor**. Delegation is differentiated by phase: propose/review MUST spawn their specialist; apply is parent-driven with optional subagents; archive is a CLI call with phase subagents forbidden. Only the parent marks `tasks.md`. `spec-reviewer` ≠ `code-reviewer`.
 

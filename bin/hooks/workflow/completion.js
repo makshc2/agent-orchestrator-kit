@@ -1,9 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { isDeepStrictEqual } from 'node:util';
 
 import { resolveBinding } from '../binding.js';
-import { createStore, listPrimaryRecords } from '../store.js';
-import { readVerifierConfig, validSuccess } from './evidence.js';
+import { createStore } from '../store.js';
 import { fingerprint } from './fingerprint.js';
 import { enqueueJob, withLease } from './jobs.js';
 import { readOutcomes, recordOutcome } from './outcomes.js';
@@ -49,15 +47,12 @@ function budgetStore(ctx, sessionId) {
 }
 
 async function snapshot(projectDir, changeId) {
-  const verifier = readVerifierConfig(projectDir);
-  if (!verifier.ok) return { unstable: true };
-  const fp = await fingerprint(projectDir, changeId, verifier.options);
+  const fp = await fingerprint(projectDir, changeId, {});
   return {
     inputDigest: fp.digest,
     tasksDigest: fp.tasksDigest,
     handoffDigest: fp.handoffDigest,
-    baseDigest: verifier.baseDigest,
-    unstable: fp.unstable === true || !isDeepStrictEqual(verifier, readVerifierConfig(projectDir)),
+    unstable: fp.unstable === true,
   };
 }
 
@@ -66,30 +61,8 @@ async function outcomeSequence(projectDir, ids, changeId) {
   return entries.filter((entry) => entry.policy === 'verification' || entry.reason === 'substantive').length;
 }
 
-export async function markEvidenceStale(projectDir, ids, changeId) {
-  const store = changeStore(projectDir, ids, changeId);
-  await store?.transact('verification-evidence', 'latest', (prior) => ({
-    ...prior, status: 'stale', reusable: false,
-  }), { recover: false });
-}
-
-async function completionEvidence(projectDir, ids, changeId, snap) {
-  const entries = await listPrimaryRecords({
-    projectDir, scope: { ...ids, changeId }, namespace: 'verification-evidence', includeLatest: true,
-  });
-  const latest = entries.find((entry) => entry.ok && entry.key === 'latest')?.value;
-  if (latest?.status !== 'full' && latest?.status !== 'stale') return latest;
-  const primary = entries.find((entry) => entry.ok && entry.key !== 'latest' && entry.key === latest.key)?.value;
-  const expected = latest.status === 'stale' ? { ...primary, status: 'stale', reusable: false } : primary;
-  if (!primary || snap.unstable || !isDeepStrictEqual(latest, expected) || !validSuccess(primary, {
-    key: latest.key, ids, changeId, digest: snap.inputDigest, baseDigest: snap.baseDigest,
-  })) return { status: 'stale' };
-  return primary;
-}
-
 function evidenceReason(evidence, snap) {
   if (!evidence) return 'evidence-missing';
-  if (evidence.status === 'stale') return 'stale-evidence';
   if (evidence.status === 'skipped-no-command') return 'skipped';
   if (evidence.status === 'narrowed' || evidence.scope?.narrowed === true) return 'narrowed';
   if (evidence.status === 'timeout') return 'timeout';
@@ -152,7 +125,7 @@ export async function registerCompletionIntent({
       validation: null,
       seenEvents: [],
     };
-    const evidence = await completionEvidence(projectDir, ids, change, snap);
+    const evidence = await store.read('verification-evidence', 'latest');
     let receipt = prior.receipt ?? null;
     if (confirmHandoff) {
       receipt = {
@@ -209,10 +182,9 @@ export async function validateCompletion({
   if (typeof between === 'function') await between();
   const post = await snapshot(projectDir, change);
   const sequence = await outcomeSequence(projectDir, ids, change);
-  const evidence = await completionEvidence(projectDir, ids, change, post);
+  const evidence = await store.read('verification-evidence', 'latest');
   let result = judge({ snap: pre, receipt: state?.receipt ?? null, sequence, evidence });
   const moved = pre.unstable || post.unstable
-    || pre.baseDigest !== post.baseDigest
     || pre.inputDigest !== post.inputDigest
     || pre.tasksDigest !== post.tasksDigest
     || pre.handoffDigest !== post.handoffDigest;

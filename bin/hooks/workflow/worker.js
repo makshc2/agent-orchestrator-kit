@@ -6,11 +6,11 @@ import { fileURLToPath } from 'node:url';
 
 import { readHooksConfig } from '../adapters/shared.js';
 import { resolveBinding } from '../binding.js';
-import { markEvidenceStale, validateCompletion } from './completion.js';
+import { validateCompletion } from './completion.js';
 import { loadChecksConfig, runScopedChecks } from './checks.js';
 import { enqueueJob, readQueue, setLeaseWakeup, withLease } from './jobs.js';
 import { recordOutcome } from './outcomes.js';
-import { worktreeStore } from './stores.js';
+import { changeStore, worktreeStore } from './stores.js';
 
 const STARTUP_MS = 5000;
 const DRAIN_LIMIT = 16;
@@ -142,7 +142,10 @@ async function bindingFor(projectDir, ids, job) {
 }
 
 async function invalidateEvidence(projectDir, ids, job) {
-  await markEvidenceStale(projectDir, ids, job.changeId);
+  const store = changeStore(projectDir, ids, job.changeId);
+  if (store) {
+    await store.transact('verification-evidence', 'latest', (prior) => (prior ? { ...prior, reusable: false, status: 'invalidated' } : prior));
+  }
   return recordOutcome({
     projectDir,
     ids,
