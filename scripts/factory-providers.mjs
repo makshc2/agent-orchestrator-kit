@@ -1,3 +1,4 @@
+import { failureDiagnostic } from './factory-provider-diagnostic.mjs';
 import { spawnProvider } from './factory-timeout.mjs';
 import { createHash } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
@@ -334,42 +335,6 @@ function withExcerpt(error, child) {
   return excerpt === undefined ? error : Object.defineProperty(error, 'excerpt', { value: excerpt, enumerable: false });
 }
 
-// Provider output can include prompts, credentials and paths. Only return
-// fixed categories and the OS exit status, never a matched substring.
-function failureDiagnostic(child) {
-  const exitCode = child?.status ?? null;
-  const code = child?.error?.code;
-  if (['ENOENT', 'EACCES', 'ETIMEDOUT', 'ENOBUFS'].includes(code)) return { reason: code, exitCode };
-  if (child?.signal) return { reason: 'SIGNAL', exitCode };
-  let reply;
-  try { reply = JSON.parse(child?.stdout); } catch { /* CLI may only emit stderr */ }
-  if (exitCode === 0 && reply?.is_error === false && typeof reply.result === 'string'
-      && !reply.permission_denials?.length && /^[^{]+\{\s*"summary"\s*:/.test(reply.result.trimStart())) {
-    return { reason: 'TEXT_BEFORE_JSON', exitCode };
-  }
-  const failed = reply?.is_error === true || exitCode !== 0;
-  const messages = [child?.stderr, failed && reply?.result, reply?.error?.message, reply?.error,
-    ...(Array.isArray(reply?.errors) ? reply.errors.slice(0, 4) : [])];
-  const text = messages.filter(value => typeof value === 'string').map(value => value.slice(0, 4096)).join('\n');
-  const categories = [
-    [/workspace trust required|workspace is not trusted/i, 'WORKSPACE_TRUST'],
-    [/unknown option|unrecognized (?:option|argument)|invalid (?:option|argument)/i, 'CLI_ARGUMENTS'],
-    [/not logged in|authentication (?:failed|required)|invalid api key|unauthorized|please (?:log|sign) in|\b401\b/i, 'AUTH'],
-    [/insufficient (?:credits|quota)|credit balance|billing|payment required/i, 'BILLING'],
-    [/rate.limit|usage limit|hit your limit|\b429\b/i, 'RATE_LIMIT'],
-    [/model (?:not found|is not available)|access to (?:this|the) model/i, 'MODEL_ACCESS'],
-    [/forbidden|permission denied|access denied|\b403\b/i, 'ACCESS_DENIED'],
-    [/connection (?:error|failed|refused)|ECONN|ENOTFOUND|EAI_AGAIN|fetch failed|certificate|timed? ?out/i, 'NETWORK'],
-  ];
-  const match = categories.find(([pattern]) => pattern.test(text));
-  const reason = reply?.permission_denials?.length ? 'PERMISSION_DENIED'
-    : match?.[1] ?? (reply?.is_error === true ? 'PROVIDER_ERROR' : exitCode === 0 ? 'INVALID_RESPONSE' : 'PROCESS_FAILED');
-  // Tool names come from a fixed vocabulary; paths and inputs can be private and are never kept.
-  const deniedTools = [...new Set((Array.isArray(reply?.permission_denials) ? reply.permission_denials : [])
-    .map(denial => denial?.tool_name).filter(name => typeof name === 'string' && /^[A-Za-z_]{1,32}$/.test(name)))].slice(0, 6);
-  return { reason, exitCode, ...(reason === 'PERMISSION_DENIED' && deniedTools.length && { deniedTools }) };
-}
-
 function dispatch(route, request, { cwd = process.cwd(), timeout, env = process.env, reviewEvidence }, analysis) {
   let child;
   let invalidResponse;
@@ -382,7 +347,7 @@ function dispatch(route, request, { cwd = process.cwd(), timeout, env = process.
     invalidResponse = route.provider === 'codex' && child.status === CODEX_RESPONSE_EXIT;
     if (child.error || (child.status !== 0 && !invalidResponse)) throw Error('Process failed');
   } catch (error) {
-    throw withExcerpt(Object.assign(Error('Provider launch failed'), { code: 'PROVIDER_LAUNCH', diagnostic: failureDiagnostic(child ?? { error }) }), child);
+    throw withExcerpt(Object.assign(Error('Provider launch failed'), { code: 'PROVIDER_LAUNCH', diagnostic: child?.diagnostic ?? failureDiagnostic(child ?? { error }) }), child);
   }
 
   try {

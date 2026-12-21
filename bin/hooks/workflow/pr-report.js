@@ -52,7 +52,7 @@ export function resolveActiveChange(projectDir, name) {
   } catch {
     isDir = false;
   }
-  if (!isDir) fail(`no active change named ${name}`);
+  if (!isDir) throw Object.assign(new ReportInputError(`no active change named ${name}`), { code: 'NO_ACTIVE_CHANGE' });
   return changeDir;
 }
 

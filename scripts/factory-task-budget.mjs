@@ -84,17 +84,24 @@ export function allowance(limits, run, role) {
   return remaining;
 }
 
-export function analysisShare(remaining, limits) {
+export const analysisTarget = available => Math.floor(available / 4);
+
+export function analysisAllocation(remaining, limits, run) {
   if (!remaining) return null;
   const share = { repairs: remaining.repairs };
   for (const key of meters) {
     if (remaining[key] === undefined) continue;
     const available = key === 'costMicros' && limits.initialCostMicros
       ? Math.min(remaining[key], limits.initialCostMicros) : remaining[key];
-    share[key] = Math.floor(available / 4);
+    share[key] = analysisTarget(available);
     if (!share[key]) return null;
   }
-  return share;
+  // Each parallel worker still receives its forecast. Automatic tasks account
+  // for all three replies against the approved balance before any synthesis.
+  // Direct runs keep their hard per-worker caps, as do explicit token limits.
+  const caps = isBudgetOnly(run) && limits.initialCostMicros
+    ? { ...share, costMicros: remaining.costMicros } : share;
+  return { share, caps };
 }
 
 export function analysisConsent(intake, limits) {
@@ -138,8 +145,8 @@ export function validateAnalysis(run, intake) {
     && equal(run.analysis.slots, [1, 2, 3]));
 }
 
-function validateBatch(charge, share, run) {
-  requireValid(share && Array.isArray(charge.items) && charge.items.length === 3);
+function validateBatch(charge, caps, run) {
+  requireValid(caps && Array.isArray(charge.items) && charge.items.length === 3);
   const totals = { tokens: 0, costMicros: 0 };
   let complete = true;
   for (const [index, item] of charge.items.entries()) {
@@ -154,7 +161,7 @@ function validateBatch(charge, share, run) {
     for (const key of meters) {
       const value = item[key];
       requireValid(value === null || count(value));
-      if (item.outcome === 'ok' && share[key] !== undefined) requireValid(value !== null && value <= share[key]);
+      if (item.outcome === 'ok' && caps[key] !== undefined) requireValid(value !== null && value <= caps[key]);
       const sum = totals[key] === null || value === null ? null : totals[key] + value;
       if (sum !== null && !count(sum)) complete = false;
       totals[key] = count(sum) ? sum : null;
@@ -168,8 +175,11 @@ export function analysisReport(run) {
   if (!run?.analysis) return undefined;
   const [batch, synthesis] = run.taskBudget.charges;
   const slots = batch?.items ?? run.analysis.slots.map(slot => ({ slot, outcome: run.byRole.Architect.attempts ? 'pending' : 'skipped' }));
+  const initial = run.taskBudget.originalLimits?.initialCostMicros;
+  const target = isBudgetOnly(run) && initial ? analysisTarget(initial) : null;
   const publicSlots = slots.map(({ slot, outcome, tokens, costMicros, invalidReason }) => ({ slot, outcome,
     ...(tokens !== undefined && { tokens }), ...(costMicros !== undefined && { costMicros }),
+    ...(target !== null && costMicros > target && { overTargetMicros: costMicros - target }),
     ...(invalidReason !== undefined && { invalidReason }) }));
   return { slots: publicSlots, synthesis: synthesis
     ? { outcome: synthesis.outcome, tokens: synthesis.tokens, costMicros: synthesis.costMicros }
@@ -329,7 +339,7 @@ function checkPhase(run, byRole, limits) {
   if (a === 0) {
     requireValid(run.phase === 'budget' && run.planningRepairs === 0 && run.repairs === 0);
     if (run.analysis) requireValid(!i && !r && !run.budgetResume && !run.plan
-      && !analysisShare(allowance(limits, run, 'Architect'), limits));
+      && !analysisAllocation(allowance(limits, run, 'Architect'), limits, run));
     return;
   }
   if (run.analysis && a === 1) {
@@ -469,7 +479,7 @@ export function validateCharges(run, snapshot) {
     const charge = charges[index];
     const extra = run.analysis && index < 2 ? [index === 0 ? 'items' : 'outcome'] : [];
     requireValid(exact(charge, ['role', ...meters, 'timeMs', ...extra]) && charge.role === role && count(charge.timeMs));
-    if (run.analysis && index === 0) validateBatch(charge, analysisShare(remaining, limits), run);
+    if (run.analysis && index === 0) validateBatch(charge, analysisAllocation(remaining, limits, run)?.caps, run);
     if (run.analysis && index === 1) {
       requireValid(charge.outcome === 'ok' || (charge.outcome === 'invalid' && last
         && ['planning-blocked', 'uncertain', 'budget'].includes(run.phase) && !run.budgetResume));

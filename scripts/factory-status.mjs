@@ -1,6 +1,7 @@
 import { isBudgetOnly, retryCounts, STALL_THRESHOLD } from './factory-retries.mjs';
 import { ceilingReport, isUnlimited } from './factory-ceiling.mjs';
 import { checkProgress, currentApproval } from './factory-cycle.mjs';
+import { hasActiveChange, quickReady } from './factory.mjs';
 import { statusMessages } from './factory-status-messages.mjs';
 import { storedLanguage } from './factory-language.mjs';
 import { execFileSync } from 'node:child_process';
@@ -124,7 +125,7 @@ function catalog(workflow) {
 // Pure: maps saved state to what the operator must know. It never reads or writes anything.
 export function operatorStatus({
   name, prefix = INSTALLED_PREFIX, workflow = null, agents = null, hold = null, call = 'unknown', open = false, pid = null, reason, agentsNext,
-  refused, obstacle = null, providers = false,
+  refused, obstacle = null, providers = false, activeChange = true,
 } = {}) {
   const c = commands(name, prefix, record(workflow) ? workflow.tier : undefined, agents ? agents.providers === true : providers);
   const m = catalog(workflow);
@@ -194,7 +195,8 @@ export function operatorStatus({
     unstable: ['Project check evidence is uncertain. Inspect before retrying.', 'Результат перевірки непевний. Перевірте його перед продовженням.'],
   })[agents.stopReason];
   const stalledCode = stop && agents.stopReason === 'stalled' && agents.automation?.budgetOnly === true;
-  const stallMessage = agents?.checkStall?.repeats === STALL_THRESHOLD ? m.checkStalled : m.codeStalled;
+  const stallMessage = agents?.checkStall?.repeats === STALL_THRESHOLD ? m.checkStalled
+    : agents?.verifyStall?.repeats === STALL_THRESHOLD ? m.verifyStalled : m.codeStalled;
   const row = stalledCode ? fill(stallMessage, c.run) : Array.isArray(stop) ? stop[m === statusMessages.uk ? 1 : 0] : priorStop ? (m === statusMessages.uk
     ? 'Спроби виправлення вичерпано. Зауваження рев’юера не збережено. Потрібне незалежне рев’ю коду.'
     : 'Repair allowance exhausted. No review feedback was retained. Independent code review required.')
@@ -244,6 +246,12 @@ export function operatorStatus({
           + (c.english ? 'If one is running in another terminal, wait; if none is, ' : m.waitCheck) + stale,
     };
   }
+  // A refused continuation leaves the old checkpoint intact. Explain this refusal
+  // before suggesting the action that previously led to it.
+  if (!hold && (reason === 'BINDING_CHANGED' || reason === 'PLAN_CHANGED')) {
+    return { running: false, phase, finished, required: true,
+      operatorAction: reason === 'BINDING_CHANGED' ? m.bindingChanged : m.planChanged };
+  }
   // Deep planning is already paid for when only the spec review reply was lost: that one call may be asked again.
   const reviewRetry = useAgents && unacceptedSpecReview(agents);
   if (workflow?.prompt?.analysisDecision?.answer === 'yes' && workflow.phase === 'proposal' && !reviewRetry
@@ -264,8 +272,11 @@ export function operatorStatus({
     return {
       running: false, phase, required: true,
       finished: returned ? m.quick : m.quickStop,
-      operatorAction: (returned ? m.checks : m.reconcile) + c.report,
+      operatorAction: activeChange ? (returned ? m.checks : m.reconcile) + c.report : m.quickMissing,
     };
+  }
+  if (key === 'human-pr' && workflow.quickCall && workflow.quickCall.phase !== 'quick' && !hold) {
+    return { running: false, phase, required: true, finished, operatorAction: m.reconcile + c.report + '. ' + row };
   }
   const callResult = c.providers ? m.absent : m.lost;
   const reasonText = useAgents && RESUMABLE.includes(key) && typeof agentsNext === 'string' && agentsNext
@@ -472,7 +483,12 @@ export function markRunning(cwd, name, command, prefix = INSTALLED_PREFIX) {
 export function effectivePhase(cwd, name, workflow, agents) {
   // Status is read-only. Withdraw stale readiness here even before a resume
   // reconciles the persisted workflow with the full verification report.
-  if (workflow?.prompt?.cycle === 1 && workflow.phase === 'human-pr') {
+  if (workflow?.phase !== 'human-pr') return;
+  if (workflow.tier === 'Quick') {
+    try {
+      if (!quickReady(cwd, name)) workflow.phase = 'quick';
+    } catch { workflow.phase = 'quick'; }
+  } else if (workflow.prompt?.cycle === 1) {
     try {
       checkProgress(join(cwd, 'openspec/changes', name), true);
       if (!currentApproval(cwd, name, agents, workflow.run)) workflow.phase = 'inspect';
@@ -490,7 +506,7 @@ function snapshot(cwd, name) {
   const blocked = obstacle(cwd, name, m !== statusMessages.en);
   const { state, open, pid } = callInfo(cwd, name);
   return {
-    workflow, agents,
+    workflow, agents, activeChange: !workflow?.quickCall || hasActiveChange(cwd, name),
     // A hold behind an obstacle is not read; the obstacle alone decides the line.
     hold: blocked === null ? readHold(cwd, name) : null, call: state, open, pid, obstacle: blocked,
   };

@@ -79,7 +79,7 @@ export const STALL_THRESHOLD = 3;
 
 // A code review whose reply could not be used is charged, recorded here (the implementation round, once per call)
 // and asked again. Such a call is not a review round: every count that compares reviews with implementations
-// leaves it out. At most 3 per round and 6 per task, only in the automatic cycle without a Codex phase schedule.
+// leaves it out. Older capped runs allow at most 3 per round and 6 per task, without a Codex phase schedule.
 // A budget-only task also records here the approved review that a verification stall withdrew when the code was then
 // changed by hand, also under a Codex phase schedule, so that the round can be reviewed again.
 export const MAX_REVIEW_FAILURES = 6;

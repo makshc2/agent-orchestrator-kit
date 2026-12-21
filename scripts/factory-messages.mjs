@@ -63,6 +63,7 @@ row('analysis', 'Три незалежні сесії паралельно ан�
 row('add', 'Використати поглиблене планування для цієї задачі?|Use in-depth planning for this task?|Użyć pogłębionego planowania dla tego zadania?|¿Usar la planificación en profundidad para esta tarea?|Vertiefte Planung für diese Aufgabe verwenden?|Utiliser la planification approfondie pour cette tâche ?|このタスクで詳細計画を使用しますか？|为此任务使用深度规划吗？');
 row('base', 'Звичайний Strict|Ordinary Strict|Zwykły Strict|Strict normal|Reguläres Strict|Strict ordinaire|通常の Strict|常规 Strict');
 row('enhanced', 'Обрано поглиблене планування|In-depth planning selected|Wybrano pogłębione planowanie|Planificación en profundidad seleccionada|Vertiefte Planung ausgewählt|Planification approfondie sélectionnée|詳細計画を選択|已选择深度规划');
+row('analysisTarget', 'Орієнтир на одного аналітика в межах спільної стелі|Per-analyst target within the shared ceiling|Orientacyjny koszt na analityka we wspólnym limicie|Estimación por analista dentro del límite compartido|Richtwert je Analyse im gemeinsamen Budget|Estimation par analyste dans le plafond commun|共通予算内での分析担当者ごとの目安|共享预算内每位分析员的参考金额');
 row('extra', 'Різниця з аналізом і синтезом|Difference including analysis and synthesis|Różnica z analizą i syntezą|Diferencia con análisis y síntesis|Differenz mit Analyse und Synthese|Écart avec analyse et synthèse|分析・統合を含む差額|含分析与综合的差额');
 row('total', 'Разом|Total|Razem|Total|Gesamt|Total|合計|总计');
 row('ceiling', 'Стеля|Ceiling|Limit|Límite|Obergrenze|Plafond|上限|上限');

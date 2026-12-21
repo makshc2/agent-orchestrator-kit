@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { fstatSync, writeSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { testPath, browserCommand, browserOutput, diagnosticBlock, validDiagnostic } from './check-diagnostics.js';
 import { closed } from '../../project-knowledge.js';
 
@@ -16,7 +17,7 @@ const testExit = code => positive(code) && code < 128;
 // including a second occurrence that passed or was skipped.
 export function tapAssertions(root) {
   const titles = new Map();
-  const failures = [];
+  let eligible = 0;
   const buffer = Buffer.alloc(MAX_BYTES);
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let size = 0;
@@ -53,7 +54,11 @@ export function tapAssertions(root) {
   }
 
   function field(record, text) {
-    const match = /^(location|failureType|code):(.*)$/.exec(text);
+    if (record.stack === '|-' && !record.frame) {
+      const frame = /^  (?:async )?TestContext[.][^(]+ \((.+):[1-9]\d*:[1-9]\d*\)$/.exec(text);
+      if (frame) record.frame = frame[1].startsWith('file:') ? fileURLToPath(frame[1]) : frame[1];
+    }
+    const match = /^(location|failureType|code|type|stack|exitCode):(.*)$/.exec(text);
     if (!match) return;
     const key = match[1];
     record[key] = Object.hasOwn(record, key) ? null : match[2].trim();
@@ -65,15 +70,27 @@ export function tapAssertions(root) {
     assertions.push({ path: match?.[1], line: Number(match?.[2]) });
   }
 
-  function retain({ title, id, location, failureType, code }) {
-    if (failureType !== "'testCodeFailure'" || code !== "'ERR_ASSERTION'") return;
+  function retain({ title, id, location, failureType, code, type, frame, stack, exitCode }) {
+    if (failureType !== "'testCodeFailure'") return;
+    // Node also uses ERR_TEST_FAILURE for process crashes. Require a real
+    // test body frame in the declared file, never just a failed file/exit.
+    const exception = code === "'ERR_TEST_FAILURE'" && type === "'test'" && exitCode === undefined
+      && stack === '|-' && frame;
+    if (!exception && code !== "'ERR_ASSERTION'") return;
     const match = /^'(.+):([1-9]\d*):([1-9]\d*)'$/.exec(location);
     if (!match || !positive(Number(match[2])) || !positive(Number(match[3]))) return;
     const path = testPath(root, match[1]);
-    if (!path) return;
-    if (failures.length === MAX_CASES) { invalid = true; return; }
+    if (!path || (exception && testPath(root, frame) !== path)) return;
+    eligible++;
+    // Retain candidates in the bounded title map. A later duplicate (including a pass) disqualifies
+    // the whole title. Apply the delivery limit only after validating the complete stream.
+    if (titles.get(id) !== true) return;
+    if (exception) {
+      titles.set(id, { path, line: Number(match[2]) });
+      return;
+    }
     const check = sha256(JSON.stringify(['node-tap-assertion-v1', path, title]));
-    failures.push({ id, value: { check, path, line: Number(match[2]) } });
+    titles.set(id, { check, path, line: Number(match[2]) });
   }
 
   function line(text) {
@@ -141,15 +158,17 @@ export function tapAssertions(root) {
     } catch { invalid = true; }
   }
 
-  function cases() {
-    if (invalid || size || !plan || !positive(failed) || failed < failures.length || failed > (tests ?? plan)) return [];
-    return failures.filter(({ id }) => titles.get(id)).map(({ value }) => value);
+  function candidates() {
+    if (invalid || size || !plan || !positive(failed) || failed < eligible || failed > (tests ?? plan)) return [];
+    return [...titles.values()].filter(value => typeof value === 'object');
   }
+  const cases = () => candidates().filter(value => value.check).slice(0, MAX_CASES);
+  const exceptions = () => candidates().filter(value => !value.check);
   function locations() {
     return !invalid && !size && plan && positive(failed) && failed >= assertions.length
       && failed <= (tests ?? plan) && assertions.length <= 8192 ? assertions : [];
   }
-  return { push, cases, locations };
+  return { push, cases, locations, exceptions };
 }
 
 export function checkOutput(root, command) {
@@ -159,7 +178,7 @@ export function checkOutput(root, command) {
     push: (browser ?? tap).push,
     finish(ran, check = 1) {
       const cases = testExit(ran.exitCode) && tap ? tap.cases() : [];
-      return { cases, ...diagnosticBlock(root, check, ran, tap?.locations(), browser) };
+      return { cases, ...diagnosticBlock(root, check, ran, tap?.locations(), browser, !cases.length && tap?.exceptions()) };
     },
   };
 }
@@ -214,7 +233,7 @@ export function confirmedFailure(root, name, session, verification, report, conf
     proof = JSON.parse(typeof raw === 'string' ? raw : new TextDecoder('utf-8', { fatal: true }).decode(raw));
   } catch { return null; }
   if (!proof || typeof proof !== 'object') return null;
-  const optional = ['diagnostic', 'browserProof'].filter(key => Object.hasOwn(proof, key));
+  const optional = ['diagnostic', 'browserProof', 'exceptionProof'].filter(key => Object.hasOwn(proof, key));
   if (!closed(proof, [...optional, 'change', 'sessionDigest', 'key', 'mode', 'baseDigest', 'actualDigest',
     'inputDigest', 'postDigest', 'status', 'spawned', 'closed', 'error', 'exitCode', 'signal',
     'timedOut', 'reused', 'unstable', 'cases'])) return null;
@@ -232,9 +251,16 @@ export function confirmedFailure(root, name, session, verification, report, conf
   if (!Array.isArray(proof.cases) || proof.cases.length > MAX_CASES
       || !proof.cases.every(item => closed(item, ['check', 'path', 'line']) && digest(item.check)
         && positive(item.line) && typeof item.path === 'string' && testPath(root, item.path) === item.path)) return null;
-  const { diagnostic, browserProof, cases } = proof;
+  const { diagnostic, browserProof, exceptionProof, cases } = proof;
   const result = { cases, reportFingerprint: report.reportFingerprint };
   const valid = validDiagnostic(root, diagnostic) && diagnostic.check === 1 && diagnostic.exitCode === proof.exitCode;
+  if (optional.includes('exceptionProof') || diagnostic?.category === 'test-error') {
+    if (browserCommand(config.baseCommand) || optional.includes('browserProof') || cases.length || !valid
+        || diagnostic.category !== 'test-error' || !closed(exceptionProof, ['kind', 'path', 'line'])
+        || exceptionProof.kind !== 'node-test-exception' || exceptionProof.path !== diagnostic.locations[0].path
+        || exceptionProof.line !== diagnostic.locations[0].line) return null;
+    return { ...result, diagnostic };
+  }
   if (browserCommand(config.baseCommand)) {
     if (cases.length || !valid || diagnostic.category !== 'browser'
         || !closed(browserProof, ['kind', 'path', 'line', 'retry', 'unexpected'])

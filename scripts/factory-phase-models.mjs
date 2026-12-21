@@ -226,23 +226,31 @@ function verifyCall(row, call, meter, evidence) {
 }
 
 // Each spec review records which Architect attempt produced its input.
-// Failed Tier 1 checks can skip review of a revision, but never repeat it. The one exception is
-// `specRetry`: a reply that could not be accepted may be asked for once more for the same revision.
+// A failed local check can skip review. An unusable reply allows one retry of that revision.
+// specRetry identifies the latest such revision. In a budget-only run earlier pairs are
+// backed by the recorded failure of the first review, indexed by its spec review ordinal.
 export function callOrder(run) {
   const revisions = run.specRounds ?? [];
   const a = run.byRole.Architect.attempts;
   const first = run.analysis ? 2 : 1;
   const retry = run.specRetry;
-  check(retry === undefined || (count(retry) && retry >= first && retry <= a && !Object.hasOwn(run, 'phasePlan')));
+  check(retry === undefined || (count(retry) && retry >= first && retry <= a
+    && (isBudgetOnly(run) || !Object.hasOwn(run, 'phasePlan'))));
   const repairs = maxPlanningRepairs(run);
   check(count(a) && a <= first + repairs && Array.isArray(revisions) && revisions.length <= repairs + (retry === undefined ? 1 : 2));
+  check(retry === undefined || revisions.includes(retry));
+  const failures = retry !== undefined && isBudgetOnly(run) && Array.isArray(run.specFailures)
+    ? new Set(run.specFailures.filter(f => typeof f?.reason === 'string' && f.reason).map(f => f.attempt)) : null;
   let spec = 0;
   const planning = [];
   for (let attempt = 1; attempt <= a; attempt++) {
     planning.push({ role: 'Architect', attempt });
     if (attempt >= first && revisions[spec] === attempt) {
       planning.push({ role: 'Reviewer', attempt: ++spec, spec: true });
-      if (retry === attempt && revisions[spec] === attempt) planning.push({ role: 'Reviewer', attempt: ++spec, spec: true });
+      if (revisions[spec] === attempt) {
+        check(retry === attempt || (attempt < retry && failures?.has(spec)));
+        planning.push({ role: 'Reviewer', attempt: ++spec, spec: true });
+      }
     }
   }
   check(spec === revisions.length && spec <= run.byRole.Reviewer.attempts);

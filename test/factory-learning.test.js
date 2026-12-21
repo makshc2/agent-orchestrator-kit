@@ -235,6 +235,26 @@ test('fd3-diagnostic-overflow preserves the entire TAP proof and its learning id
   assert.equal(proofEnvelope('é'.repeat(4097), base), base);
 });
 
+test('a full test exception requires a separate matching proof and never creates learning cases', t => {
+  const { receive, proof, put, sha } = privateFailure(t, 'node --test');
+  put('a.test.js', '');
+  const location = { path: 'a.test.js', line: 42 };
+  proof.diagnostic = { check: 1, exitCode: 1, category: 'test-error', locations: [location], omitted: 0 };
+  const exceptionProof = { kind: 'node-test-exception', ...location };
+  const run = (overrides = {}) => receive(JSON.stringify({ ...proof, exceptionProof, ...overrides }));
+  assert.deepEqual(run().diagnostic, proof.diagnostic);
+  assert.deepEqual(run().cases, []);
+  assert.equal(receive(JSON.stringify(proof)), null);
+  for (const change of [{ line: 5 }, { path: 'x.test.js' }, { kind: 'other' }, { extra: true }]) {
+    assert.equal(run({ exceptionProof: { ...exceptionProof, ...change } }), null);
+  }
+  for (const change of [{ unstable: true }, { exitCode: 2 }, { signal: 'SIGTERM' }, { timedOut: true },
+    { cases: [{ check: sha('mixed'), ...location }] }, { browserProof: {} }, { sessionDigest: sha('old') },
+    { diagnostic: { ...proof.diagnostic, check: 2 } }, { diagnostic: { ...proof.diagnostic, locations: [] } }]) {
+    assert.equal(run(change), null);
+  }
+});
+
 test('full Playwright FAIL requires a separate closed proof matching the first location', t => {
   const { receive, proof, put, sha } = privateFailure(t, 'node browser.cjs --reporter=json');
   put('a.spec.ts', '');

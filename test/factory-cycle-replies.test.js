@@ -33,6 +33,26 @@ test('a spec review reply that cannot be recorded is asked for once more and its
   }
 });
 
+for (const stop of [false, true]) {
+  test('each new automatic plan revision gets its own retry and ' + (stop ? 'two invalid replies still stop it' : 'the final review can pass'), t => {
+    const p = project(t, stop ? 'spec-revisions-stop' : 'spec-revisions');
+    const phase = stop ? 'planning-blocked' : 'human-pr';
+    const exit = stop ? 1 : 0;
+    assert.equal(p.approve(exit).phase, phase);
+    const state = checkpointOf(p);
+    assert.deepEqual(state.specRounds, [1, 1, 2, 2, 3, 3]);
+    const failures = stop ? [1, 3, 5, 6] : [1, 3, 5];
+    assert.deepEqual(state.specFailures.map(row => row.attempt), failures);
+    assert.deepEqual(failureRows(p).map(row => row.retry), failures.map(n => n !== 6));
+    const calls = p.calls();
+    assert.equal(calls.filter(role => role === 'spec-review').length, 6);
+    assert.equal(state.taskBudget.calls.length, stop ? 9 : 11);
+    for (const index of [1, 3, 5]) assert.match(p.outside('spec-previous-' + index), /previous reply could not be accepted/);
+    assert.equal(p.resume(exit).phase, phase);
+    assert.deepEqual(p.calls(), calls);
+  });
+}
+
 test('two unusable spec review replies stop the run with the reason instead of an uncertain call, and a changed bound file is refused', t => {
   const p = project(t, 'spec-retry-twice');
   const result = p.approve(1);
@@ -54,7 +74,10 @@ test('two unusable spec review replies stop the run with the reason instead of a
   writeFileSync(map, readFileSync(map, 'utf8') + '\n');
   const refused = p.resume(1);
   assert.equal(refused.phase, 'blocked');
+  assert.equal(refused.reason, 'BINDING_CHANGED');
   assert.match(refused.next, /installed Factory release changed.*start a new one/s);
+  assert.equal(refused.operator.operatorAction, refused.next);
+  assert.equal(refused.message, refused.next);
   assert.deepEqual(failureRows(p).map(row => row.reason).slice(-1), ['BINDING_CHANGED']);
   assert.deepEqual(p.calls(), ['plan', 'spec-review', 'spec-review']);
 });

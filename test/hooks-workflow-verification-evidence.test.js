@@ -168,12 +168,12 @@ test('TAP ignores directives, ambiguous cases, partial diagnostics and missing, 
   assert.deepEqual(parse(valid), []);
 });
 
-test('TAP overflows discard preceding evidence at the byte, title and case limits', async t => {
+test('TAP bounds retained cases only after validating the entire stream, including late duplicates', async t => {
   const root = await mkdtemp(join(tmpdir(), 'tap-bounds-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(join(root, 'test'));
   await writeFile(join(root, 'test/red.cjs'), 'test');
-  function count({ line = '', total = 1, red = 1 }) {
+  function count({ line = '', total = 1, red = 1, failed = red }) {
     const tap = tapAssertions(root);
     const push = text => tap.push(Buffer.from(text + '\n'));
     push('TAP version 13');
@@ -181,13 +181,20 @@ test('TAP overflows discard preceding evidence at the byte, title and case limit
     for (let i = red + 1; i <= total; i++) push('# Subtest: green' + i + '\nok ' + i + ' - green' + i);
     push(line);
     push('1..' + total);
-    push('# fail ' + red);
+    push('# fail ' + failed);
     return tap.cases().length;
   }
   assert.equal(count({ line: 'β'.repeat(4096), total: 8192, red: 16 }), 16);
   assert.equal(count({ line: 'β'.repeat(4096) + 'a' }), 0);
   assert.equal(count({ total: 8193 }), 0);
-  assert.equal(count({ total: 17, red: 17 }), 0);
+  assert.equal(count({ total: 17, red: 17 }), 16);
+  assert.equal(count({ total: 17, red: 17, failed: 16 }), 0);
+  assert.equal(count({ total: 17, red: 17, line: 'Bail out!' }), 0);
+  const tap = tapAssertions(root);
+  tap.push(Buffer.from('TAP version 13\n' + Array.from({ length: 17 }, (_, i) => assertion('red' + i, i + 1)).join('\n')
+    + '\n# Subtest: red0\nok 18 - red0\n1..18\n# fail 17\n'));
+  assert.equal(tap.cases().length, 16);
+  assert.equal(tap.locations().length, 17);
 });
 
 test('only the bound private pipe receives a proof and the verifier inherits neither marker nor pipe', async t => {
@@ -651,6 +658,35 @@ test('Playwright requires final assertions in eligible files under the single co
   assert.equal(parse(valid, {}, 'node run').browserProof, undefined);
   assert.equal(parse(JSON.stringify(valid) + '{}').browserProof, undefined);
   assert.equal(parse(JSON.stringify(valid) + 'é'.repeat(524288)).browserProof, undefined);
+});
+
+test('TAP exceptions need a unique top-level test and its own test frame, with no process exit', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'tap-exception-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await execFileAsync('git', ['init', '-q'], { cwd });
+  for (const file of ['a.test.js', 'other.test.js', 'secret.test.js']) await writeFile(join(cwd, file), '');
+  const input = ['TAP version 13', assertion('PRIVATE', 1, 'a.test.js').replace("  code: 'ERR_ASSERTION'", [
+    "  type: 'test'", "  code: 'ERR_TEST_FAILURE'", '  stack: |-', '    TestContext.<anonymous> (a.test.js:4:2)',
+  ].join('\n')), '1..1', '# tests 1', '# fail 1', ''].join('\n');
+  const parse = (text, ran) => {
+    const parser = checkOutput(cwd, 'node --test');
+    parser.push(Buffer.from(text));
+    const result = parser.finish({ exitCode: 1, ...ran });
+    assert.deepEqual(result.cases, []);
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE|TestContext/);
+    return result.exceptionProof;
+  };
+  assert.deepEqual(parse(input), { kind: 'node-test-exception', path: 'a.test.js', line: 3 });
+  for (const text of [input.replace('TestContext', 'process'), input.replace('testCodeFailure', 'subtestsFailed'),
+    input.replace('a.test.js:4', 'other.test.js:4'), input.replaceAll('a.test.js', 'secret.test.js'),
+    input.replace('  stack:', '  exitCode: 1\n  stack:'), input.replace('stack:', 'error:'),
+    input.replace('1..1\n# tests 1', '# Subtest: PRIVATE\nok 2 - PRIVATE\n1..2\n# tests 2'),
+    input.replace('  type:', '  type: file\n  type:'), input.slice(0, -1), input + 'Bail out!\n']) {
+    assert.equal(parse(text), undefined);
+  }
+  for (const ran of [{ timedOut: true }, { error: true }, { signal: 'SIGTERM' }, { exitCode: 128 }]) {
+    assert.equal(parse(input, ran), undefined);
+  }
 });
 
 test('TAP diagnostics allow an npm preamble and filter each location independently', async t => {

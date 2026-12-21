@@ -164,9 +164,23 @@ function fakeCli(t) {
     const schema = JSON.parse(fs.readFileSync(value('--output-schema')));
     const number = fs.existsSync('calls') ? fs.readFileSync('calls', 'utf8').trim().split('\n').length : 0;
     const instructions = prompt.split('\n').slice(0, -1).join('\n');
-    fs.appendFileSync('calls', JSON.stringify({ argv, data, schema, instructions }) + '\n');
+    const timeoutEnv = process.env.FACTORY_PROVIDER_TIMEOUT_MS;
+    fs.appendFileSync('calls', JSON.stringify({ argv, data, schema, instructions, timeoutEnv }) + '\n');
     const mode = process.env.MODE;
     console.error('PRIVATE');
+    if (mode === 'limited') {
+      console.error('HTTP 429 usage limit exceeded PRIVATE');
+      process.exit(17);
+    }
+    if (mode === 'context') {
+      console.log(JSON.stringify({ type: 'thread.started', thread_id: 'PRIVATE' }));
+      console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'context_length_exceeded PRIVATE' } }));
+      process.exit(1);
+    }
+    if (mode === 'error-event') {
+      console.log(JSON.stringify({ type: 'error', message: 'Maximum context length is 128000 tokens PRIVATE' }));
+      process.exit(0);
+    }
     if (mode === 'fail') process.exit(1);
     if (mode === 'hang') while (true) {}
     if (mode === 'slow') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
@@ -250,6 +264,40 @@ test('per-call timeout is bounded, configurable and longer than the former outer
     assert.throws(() => providerTimeout(undefined, { FACTORY_PROVIDER_TIMEOUT_MS: value }),
       { message: 'Invalid FACTORY_PROVIDER_TIMEOUT_MS' });
   }
+});
+
+test('Codex adapter forwards the deadline without mutating the environment fingerprinted by Quick', t => {
+  const f = fakeCli(t);
+  for (const value of [undefined, '12345']) {
+    const env = { ...f.env, ...(value && { FACTORY_PROVIDER_TIMEOUT_MS: value }) };
+    dispatchProvider(codex, f.request, { cwd: f.cwd, env, timeout: 6000 });
+    assert.equal(f.calls().at(-1).timeoutEnv, value);
+  }
+});
+
+test('Codex provider and analysis errors preserve only the category and actual exit code', t => {
+  const f = analysisFixture(t);
+  for (const [mode, reason, exitCode] of [
+    ['limited', 'RATE_LIMIT', 17], ['context', 'CONTEXT_LIMIT', 1], ['error-event', 'CONTEXT_LIMIT', 0],
+  ]) {
+    const options = { cwd: f.cwd, env: { ...f.env, MODE: mode } };
+    for (const call of [() => dispatchProvider(codex, f.request, options), () => f.analyze(mode)]) {
+      assert.throws(call, error => {
+        assert.deepEqual(error.diagnostic, { reason, exitCode });
+        assert.doesNotMatch(error.message + JSON.stringify(error), /PRIVATE/);
+        return true;
+      });
+    }
+  }
+});
+
+test('parallel Codex analysis reports a rate limit for each slot without raw output', t => {
+  const f = analysisFixture(t);
+  isolateProfile(t, { ...f.env, MODE: 'limited' });
+  const { slot, ...request } = f.analysis;
+  const failures = [];
+  assert.deepEqual(analyze(codex, request, { cwd: f.cwd, onFailure: failure => failures.push(failure) }), [null, null, null]);
+  assert.deepEqual(failures, [1, 2, 3].map(slot => ({ slot, reason: 'RATE_LIMIT', exitCode: 17 })));
 });
 
 test('Codex times out inside the adapter, cleans up synthesis and reports only a fixed reason', t => {

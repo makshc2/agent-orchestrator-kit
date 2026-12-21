@@ -5621,6 +5621,9 @@ async function printEvidence(opts) {
   } catch (error) {
     const m = opts.summarizeChecks && !opts.json && cliMessages[storedLanguage(projectDir, opts.change)];
     const message = error instanceof ReportInputError ? error.message : 'report failed';
+    if (opts.summarizeChecks && opts.json && error instanceof ReportInputError && error.code === 'NO_ACTIVE_CHANGE') {
+      process.stdout.write(JSON.stringify({ error: error.code }) + '\n');
+    }
     process.stderr.write(m && m !== cliMessages.en
       ? `Factory report: ${opts.input && error instanceof ReportInputError ? m.input : m.report}\n`
       : `hooks report: ${message}\n`);

@@ -1,10 +1,10 @@
 import { detectLanguage, validateLanguage, workflowLanguage } from './factory-language.mjs';
 import { checkProgress, closeVerification, currentApproval } from './factory-cycle.mjs';
 import { validateQuickCall } from './factory-phase-models.mjs';
-import { checkDesign, currentPlan, designDigest, factory, matchesEvidence, readPlan, readReport, runKit } from './factory.mjs';
+import { checkDesign, currentPlan, currentReport, designDigest, factory, matchesEvidence, quickReady, readPlan, taskStatus } from './factory.mjs';
 import { collectCheckFailures, withLearning, printLearning } from '../bin/factory-learning.js';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -125,22 +125,9 @@ export function recordQuickCall(file, call) {
   save(file, state);
 }
 
-function currentReport(cwd, name) {
-  const result = runKit(cwd, 'hooks', 'report', '--change', name, '--json');
-  return readReport(result);
-}
-
-function taskStatus(cwd, name) {
-  const path = join(cwd, 'openspec/changes', name, 'tasks.md');
-  if (!existsSync(path)) return 'missing';
-  const tasks = [...readFileSync(path, 'utf8').matchAll(/^\s*- \[([ xX])\]/gm)];
-  if (!tasks.length) return 'missing';
-  return tasks.some(task => task[1] === ' ') ? 'pending' : 'done';
-}
-
 function taskPaths(cwd, name) {
   const path = join(cwd, 'openspec/changes', name, 'tasks.md');
-  if (!existsSync(path)) return 0;
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return 0;
   const found = new Set();
   for (const line of readFileSync(path, 'utf8').matchAll(/^[ \t]*Files:[ \t]*(.+)$/gm)) {
     for (const item of line[1].split(',')) {
@@ -250,6 +237,7 @@ export function workflow([action, name, ...args], {
     }
     if (hold && action === 'resume') clearHold(cwd, name);
     result.operator = factoryStatus(cwd, name, { prefix: shown, reason: why });
+    if (quick && state.quickCall) result.next = result.operator.operatorAction;
     if (nested && recordingFailed) result.learningWarning = true;
     return learning && !nested ? withLearning(cwd, result, recordingFailed) : result;
   }
@@ -259,12 +247,6 @@ export function workflow([action, name, ...args], {
         || !positive(record.startedAt) || !matchesEvidence(name, record.evidence, report(name))) return false;
     return currentPlan(join(cwd, 'openspec/changes', name), record.digest)
       && existsSync(factoryFile) && isDeepStrictEqual(load(factoryFile), record);
-  }
-
-  function quickPass() {
-    const checks = report(name)?.checks;
-    return Array.isArray(checks) && checks.some(c => c?.scope === 'full')
-      && checks.every(c => c?.status === 'PASS');
   }
 
   const cycle = state.prompt?.cycle === 1;
@@ -307,8 +289,8 @@ export function workflow([action, name, ...args], {
   }
   if (quick) {
     if (action === 'start' || action === 'verify') throw Error('Quick owns start and verification');
-    if (taskStatus(cwd, name) === 'done' && quickPass()) return completion();
-    if (state.quickCall) return finish('quick', 'Inspect Quick evidence without replay: ' + shown + 'report ' + name);
+    if (quickReady(cwd, name, report)) return completion();
+    if (state.quickCall) return finish('quick');
     return finish('quick', '/opsx:quick ' + name);
   }
 

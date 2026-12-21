@@ -13,7 +13,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import {
-  advisoryBudget, allowance, analysisConsent, analysisReport, analysisShare, checkBudget, checkedAgents, effectiveLimits,
+  advisoryBudget, allowance, analysisConsent, analysisReport, analysisAllocation, checkBudget, checkedAgents, effectiveLimits,
   normalizeLimits, projectionHistory, raisedCeilingLimits, raisedTokenLimits, synthesisMeasurement, unacceptedSpecReview, validateAnalysis, validateCharges,
 } from './factory-task-budget.mjs';
 import { analyze } from './factory-analysis.mjs';
@@ -83,7 +83,7 @@ function validateBreakdown(run, limits) {
   const r = data.Reviewer.attempts - (run.specRounds?.length ?? 0) - reviewFailures(run).length + (run.unreviewed?.length ?? 0);
   // A reserve can leave no allowance even for the first planning call.
   const beforeLaunch = run.phase === 'budget' && !i && run.planningRepairs === 0
-    && (run.analysis ? !data.Architect.attempts && !analysisShare(allowance(limits, run, 'Architect'), limits)
+    && (run.analysis ? !data.Architect.attempts && !analysisAllocation(allowance(limits, run, 'Architect'), limits, run)
       : meters.some(k => limits[k] !== undefined && limits.reviewerReserve?.[k] === limits[k]));
   const initial = run.analysis && data.Architect.attempts > 1 ? 2 : 1;
   if (meters.some(k => total[k] !== run.usage[k])
@@ -164,7 +164,7 @@ function dispatch(cwd, adapter, { language, ...request }, timeout) {
   if (child.error?.code === 'ETIMEDOUT') {
     throw Object.assign(Error('Adapter timed out'), { diagnostic: { reason: 'ETIMEDOUT', exitCode: null } });
   }
-  if (child.error || child.status !== 0) throw Error('Adapter did not finish');
+  if (child.error || child.status !== 0) throw Object.assign(Error('Adapter did not finish'), { diagnostic: child.diagnostic });
   const reply = JSON.parse(child.stdout);
   if (!text(reply?.agent, 128) || !text(reply.summary, 4096)
       || meters.some(key => reply[key] !== null && !count(reply[key]))) {
@@ -343,7 +343,7 @@ function recordCall(run, role, reply, slot = null) {
     costSource: costMicros === null ? null : estimated ? 'estimated' : 'reported' });
 }
 
-function collectAnalysis(replies, share, pricing, journal, events, ends = []) {
+function collectAnalysis(replies, caps, pricing, journal, events, ends = []) {
   const sessions = new Set();
   const proposals = [];
   const overflow = new Set();
@@ -378,7 +378,7 @@ function collectAnalysis(replies, share, pricing, journal, events, ends = []) {
         proposals.push(reply.summary);
         item.outcome = 'ok';
       }
-      if (meters.some(k => share[k] !== undefined && (item[k] === null || item[k] > share[k]))) {
+      if (meters.some(k => caps[k] !== undefined && (item[k] === null || item[k] > caps[k]))) {
         item.outcome = 'budget';
       }
       if (item.outcome === 'invalid') item.invalidReason = invalidReason;
@@ -386,7 +386,7 @@ function collectAnalysis(replies, share, pricing, journal, events, ends = []) {
     return item;
   });
   const over = overflow.size || items.some(item => item.outcome === 'budget'
-    || meters.some(k => share[k] !== undefined && usage[k] === null));
+    || meters.some(k => caps[k] !== undefined && usage[k] === null));
   return { items, usage, over, sessions, proposals };
 }
 
@@ -771,6 +771,7 @@ function conduct(argv, options = {}) {
 
   // A budget-only code stop is not final: back at the review, the code guard stops unchanged code again without a
   // call, and changed code is reviewed.
+  let publishResumedReview = false;
   if (state && automatic && resumeSynthesis === undefined && isBudgetOnly(run) && run.phase === 'blocked'
       && run.stopReason === 'stalled' && !readHold(cwd, name)) {
     // A verification stall rests after an approved round: as many counted reviews as implementations. Its approval is
@@ -784,6 +785,7 @@ function conduct(argv, options = {}) {
       if (counted === round) (run.reviewFailures ??= []).push(round);
     }
     run.phase = 'Reviewer';
+    publishResumedReview = Boolean(run.analysis);
     delete run.stopReason;
     delete run.verifyStall;
     delete run.checkStall;
@@ -804,8 +806,8 @@ function conduct(argv, options = {}) {
   updateProjection();
   if (run.analysis && !state) {
     const route = map.routes.Architect;
-    const share = analysisShare(allowance(limits, run, 'Architect'), limits);
-    if (!share) {
+    const batch = analysisAllocation(allowance(limits, run, 'Architect'), limits, run);
+    if (!batch) {
       run.phase = 'budget';
       run.previous = 'Insufficient analysis allowance';
       save();
@@ -813,6 +815,7 @@ function conduct(argv, options = {}) {
     }
     if (readHold(cwd, name)) return result('held', run, 'Analysis was not launched');
     if (inspect().binding !== binding) throw Error('Binding changed');
+    const { share, caps } = batch;
     const rows = run.analysis.slots.map(slot => phaseRow(phasePlan, 'Architect', 1, slot));
     run.phase = 'uncertain';
     run.reserved = 'Architect';
@@ -841,12 +844,15 @@ function conduct(argv, options = {}) {
     });
     const elapsed = now() - started;
     if (elapsed < 0 || !count(Math.ceil(elapsed))) throw Error('Invalid dispatch time');
-    const { items, usage, over, sessions, proposals } = collectAnalysis(replies, share, pricing, journal, events, ends);
+    const { items, usage, over, sessions, proposals } = collectAnalysis(replies, caps, pricing, journal, events, ends);
+    const atCeiling = isBudgetOnly(run) && count(usage.costMicros) && usage.costMicros >= limits.costMicros;
+    if (atCeiling) diagnostic ??= { provider: route.provider, role: 'Architect', reason: 'ANALYSIS_CEILING', exitCode: null };
     for (const failure of failures) logFailure(cwd, name, { role: 'Architect', phase: 'analysis', ...failure });
     for (const item of items) {
       if (item.outcome === 'ok' || failures.some(failure => failure.slot === item.slot)) continue;
       logFailure(cwd, name, { role: 'Architect', phase: 'analysis', slot: item.slot, tokens: item.tokens, costMicros: item.costMicros,
-        reason: item.invalidReason ?? (item.outcome === 'budget' ? 'OVER_SHARE' : 'NO_RESULT') });
+        reason: item.invalidReason ?? (item.outcome !== 'budget' ? 'NO_RESULT'
+          : atCeiling ? 'ANALYSIS_CEILING' : item.costMicros === null ? 'UNKNOWN_COST' : 'OVER_SHARE') });
     }
     replies.forEach((reply, i) => recordCall(run, 'Architect', reply, i + 1));
     run.timeMs = Math.ceil(elapsed);
@@ -995,7 +1001,9 @@ function conduct(argv, options = {}) {
       // Includes old cycle checkpoints stopped between Implementer and
       // Reviewer. Validate the approved revision before spending a repair.
       if (!run.plan || !run.approvedDigest || run.plan.digest !== run.approvedDigest
-          || !currentPlan(changeDir, run.plan.digest)) return result('blocked', run, 'Inspect changed plan');
+          || !currentPlan(changeDir, run.plan.digest)) {
+        return { ...result('blocked', run, 'Inspect changed plan'), reason: 'PLAN_CHANGED' };
+      }
       let open;
       try { open = unfinishedTasks(changeDir); }
       catch { return result('blocked', run, 'Check tasks.md and the pending [factory-verify] task'); }
@@ -1113,6 +1121,12 @@ function conduct(argv, options = {}) {
       break;
     }
     if (!spec && role !== 'Architect') {
+      // The reviewed start for in-depth planning reads the durable phase. Publish the transition only
+      // after the plan, rejected-code guard, project checks and allowance have all accepted the edit.
+      if (publishResumedReview && role === 'Reviewer') {
+        save();
+        publishResumedReview = false;
+      }
       try {
         run.plan = approvedStart();
       } catch {
@@ -1256,12 +1270,11 @@ function conduct(argv, options = {}) {
       }
       let specRejected;
       let codeRejected;
-      // A charged code review without a usable reply may be asked for again: the automatic cycle only, never in a
-      // Codex phase schedule, at most 3 times for one implementation round and 6 times for the task.
-      // A budget-only task counts nothing here: the reply is kept and the next step is decided below.
+      // Automatic budget-only runs already have priced spec-re-review and re-review rows.
+      // Older Codex schedules have fixed call counts and cannot accept extra attempts.
       const failedReviews = run.reviewFailures ?? [];
-      const codeRetryable = automatic && providers && !spec && role === 'Reviewer' && !run.phasePlan
-        && (isBudgetOnly(run) || (failedReviews.length < MAX_REVIEW_FAILURES
+      const codeRetryable = automatic && providers && !spec && role === 'Reviewer'
+        && (isBudgetOnly(run) || (!run.phasePlan && failedReviews.length < MAX_REVIEW_FAILURES
           && failedReviews.filter(n => n === run.byRole.Implementer.attempts).length < 3));
       if (tokenStop || otherStop) {
         // A review stopped at the budget boundary has no accepted approval.
@@ -1342,7 +1355,10 @@ function conduct(argv, options = {}) {
       if (specRejected) {
         // The reviewer was paid and answered, but nothing can be recorded from the answer. Never leave the call
         // reserved: keep the reason and the (bounded) answer, ask once more, then stop with the reason shown.
-        const retry = specRejected.retry && !run.phasePlan && run.specRetry === undefined;
+        // A revised plan starts a new pair of reviews. Older capped runs retain
+        // their single retry for the task, without a Codex phase schedule.
+        const retry = specRejected.retry && (isBudgetOnly(run) ? reviewedRevision === 0
+          : !run.phasePlan && run.specRetry === undefined);
         (run.specFailures ??= []).push({ attempt: run.specRounds.length, reason: specRejected.reason,
           ...(text(reply.summary, 4096) && { summary: reply.summary }) });
         if (retry) {
@@ -1432,9 +1448,6 @@ export function runAgents(argv, options = {}) {
   const intakeFile = validName(name) && join(cwd, '.agents/factory/workflows', name + '.json');
   const known = intakeFile && existsSync(intakeFile);
   const invalid = 'Check provider map, adapter, intake, limits and checkpoint before continuing';
-  // The checkpoint is bound to the map, limits, intake and the kit's own provider code. Say which one is the likely cause.
-  const changed = 'The provider map, adapter files, limits, intake or the installed Factory release changed since this task started. '
-    + 'Restore them to continue this task, or start a new one. Installing a different kit release makes an unfinished task impossible to continue.';
   if (known) {
     try {
       const intake = read(intakeFile);
@@ -1465,19 +1478,24 @@ export function runAgents(argv, options = {}) {
     learning.invalidStart = true;
     if (error instanceof PhaseUnavailable || error === designChanged) output = result('blocked', null, error.message);
     else if (options.providers) {
-      const binding = error?.message === 'Binding changed';
-      if (known) logFailure(cwd, name, { phase: 'continue', reason: binding ? 'BINDING_CHANGED' : 'CHECKPOINT_REFUSED' });
-      output = result('blocked', null, binding ? changed : invalid);
+      const binding = ['Binding changed', 'Provider executable changed', 'Project checks changed'].includes(error?.message);
+      const plan = ['Plan changed', 'Inspect changed plan'].includes(error?.message);
+      const reason = binding ? 'BINDING_CHANGED' : plan ? 'PLAN_CHANGED' : 'CHECKPOINT_REFUSED';
+      if (known) logFailure(cwd, name, { phase: 'continue', reason });
+      output = result('blocked', null, invalid);
+      if (binding || plan) output.reason = reason;
     } else throw error;
   } finally {
     if (output) note(() => journal.finish(output.phase));
     end();
   }
   const agentsNext = output.phase === 'blocked' ? output.next : undefined;
-  const response = { ...output, operator: operatorFor(cwd, name, { prefix, agentsNext, providers: options.providers }) };
+  const response = { ...output, operator: operatorFor(cwd, name, { prefix, agentsNext, providers: options.providers, reason: output.reason }) };
   // The nested verifier still sees the live command. Use the final localized
   // handoff only after the outer command has released its running record.
-  if (response.phase === 'human-pr') response.next = response.operator.operatorAction;
+  if (response.phase === 'human-pr' || response.reason === 'BINDING_CHANGED' || response.reason === 'PLAN_CHANGED') {
+    response.next = response.operator.operatorAction;
+  }
   return known && !learning.invalidStart ? withLearning(cwd, response, learning.recordingFailed) : response;
 }
 

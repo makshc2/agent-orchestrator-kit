@@ -137,6 +137,45 @@ test('Quick delegates and needs completed active tasks and fresh full evidence',
   assert.equal(options.calls, 0);
 });
 
+test('Quick status checks current full evidence and task completion without rewriting the workflow', t => {
+  const { cwd, intake, checkpoint } = fixture(t);
+  const cli = fileURLToPath(new URL('../bin/agent-orchestrator.js', import.meta.url));
+  const env = { ...process.env, HOME: join(cwd, 'home') };
+  delete env.NODE_TEST_CONTEXT;
+  const run = (...args) => execFileSync(process.execPath, [cli, ...args], { cwd, env, encoding: 'utf8' });
+  const status = (...args) => JSON.parse(run('factory', 'status', ...args, '--json'));
+  execFileSync('git', ['init', '-q'], { cwd });
+  intake();
+  const dir = join(cwd, 'openspec/changes/demo');
+  mkdirSync(dir, { recursive: true });
+  const tasks = join(dir, 'tasks.md');
+  writeFileSync(join(cwd, '.agents/orchestrator.yaml'), 'verifier:\n  test_command: node greeting.cjs\n');
+  writeFileSync(join(cwd, '.gitignore'), '.agents/factory/\nhome/\n');
+  writeFileSync(tasks, '- [ ] 1.1 Greet\n');
+  const hooks = (action, ...args) => run('hooks', action, '--change', 'demo', '--session', 'quick-evidence', ...args);
+  hooks('bind', '--role', 'implementer', '--task', '1.1');
+  const file = join(cwd, 'greeting.cjs');
+  writeFileSync(file, 'console.log("hello")');
+  writeFileSync(tasks, '- [x] 1.1 Greet\n');
+  assert.equal(JSON.parse(hooks('verify', '--json')).scope, 'full');
+  assert.equal(JSON.parse(run('factory', 'resume', 'demo')).phase, 'human-pr');
+  const before = readFileSync(checkpoint, 'utf8');
+  assert.equal(status('demo').workflow.phase, 'human-pr');
+  writeFileSync(file, 'process.exit(1)');
+  for (const args of [['demo'], ['demo', '--live'], []]) {
+    assert.equal(status(...args).workflow.phase, 'quick');
+  }
+  writeFileSync(file, 'console.log("hello")');
+  assert.equal(status('demo').workflow.phase, 'human-pr');
+  writeFileSync(tasks, '- [ ] 1.1 Greet\n');
+  assert.equal(status('demo').workflow.phase, 'quick');
+  rmSync(tasks);
+  assert.equal(status('demo').workflow.phase, 'quick');
+  mkdirSync(tasks);
+  assert.equal(status('demo').workflow.phase, 'quick');
+  assert.equal(readFileSync(checkpoint, 'utf8'), before);
+});
+
 test('reviewed start is mandatory and Strict requires independent review for every launch', t => {
   const { invoke, options } = conductor(t, { highRisk: true });
   options.block = true;

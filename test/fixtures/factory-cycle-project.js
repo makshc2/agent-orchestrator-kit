@@ -16,7 +16,7 @@ function claude(scenario) {
   const fs = require('node:fs');
   const request = JSON.parse(fs.readFileSync(0, 'utf8').trim().split('\n').pop());
   const { changeDir, role, operation, previous } = request;
-  const step = operation ?? role;
+  const step = request.slot ? 'analysis' : request.proposals ? 'synthesis' : operation ?? role;
   const log = '../calls';
   const calls = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [];
   fs.appendFileSync(log, step + '\n');
@@ -26,7 +26,11 @@ function claude(scenario) {
   const read = file => fs.readFileSync(changeDir + '/' + file, 'utf8');
   const answer = { summary: 'Done' };
   const finding = 'Specify the exported string.';
-  if (step === 'plan') {
+  if (step === 'analysis') {
+    if (process.argv[process.argv.indexOf('--tools') + 1] !== 'Read,Grep,Glob') process.exit(9);
+    answer.summary = 'Proposal ' + request.slot;
+  } else if (step === 'plan' || step === 'synthesis') {
+    if (step === 'synthesis' && new Set(request.proposals).size !== 3) process.exit(9);
     fs.mkdirSync(changeDir + '/specs/greeting', { recursive: true });
     put('proposal.md', '## Why\nGreet users.\n## What Changes\nExport hello.\n## Capabilities\nGreeting.\n## Impact\nLibrary.\n'
       + (scenario === 'plan-fix' ? '' : '## Non-goals\nTranslation.\n## Acceptance criteria\nReturn hello.\n'));
@@ -37,6 +41,7 @@ function claude(scenario) {
     const plans = calls.filter(call => call === 'plan').length;
     if (plans) fs.writeFileSync('../plan-previous-' + plans, previous ?? '');
     const rejected = (scenario === 'repair' && !revise) || (scenario === 'review-thrice' && plans < 3)
+      || (scenario.startsWith('spec-revisions') && plans < 2)
       || (scenario === 'review-eight' && plans < 8) || scenario === 'plan-stall' || (scenario === 'plan-pause' && !plans);
     // A rejected plan is written again with other text, except in 'plan-stall', where the Architect changes nothing.
     put('design.md', !rejected ? 'Export the string "hello".'
@@ -53,7 +58,8 @@ function claude(scenario) {
     answer.summary = (reject ? '1.1 | ✗ | ' + finding : '1.1 | ✓ | Clear export contract.')
       + '\n1.2 | ✓ | Full check covers export.';
     // A reply that cannot be recorded: no task lines, or no JSON at all.
-    if (scenario === 'spec-retry-twice' || (['spec-retry', 'spec-prose'].includes(scenario) && !seen)) {
+    if (scenario === 'spec-retry-twice' || (['spec-retry', 'spec-prose'].includes(scenario) && !seen)
+        || (scenario.startsWith('spec-revisions') && (seen % 2 === 0 || (seen === 5 && scenario === 'spec-revisions-stop')))) {
       answer.summary = 'PRIVATE_REVIEW Looks fine overall.';
       if (scenario === 'spec-prose') answer.prose = 'The plan looks good to me. PRIVATE_PROSE';
     }
@@ -62,10 +68,10 @@ function claude(scenario) {
     if (scenario === 'partial-rejected' && attempt === 2 && !previous.includes('instead of the audience')) process.exit(6);
     if (attempt) fs.writeFileSync('../previous', previous);
     const value = scenario === 'partial-rejected' && attempt === 2 ? 'hello again'
-      : ['checks', 'browser', 'full-browser', 'nested', 'full-nested', 'full-tap'].includes(scenario) && !attempt ? 'wrong' : ['repair', 'adaptive'].includes(scenario) ? ['world', 'Hello', 'hello'][attempt]
+      : ['checks', 'browser', 'full-browser', 'nested', 'full-nested', 'full-tap', 'many-assertions', 'test-exception'].includes(scenario) && !attempt ? 'wrong' : ['repair', 'adaptive'].includes(scenario) ? ['world', 'Hello', 'hello'][attempt]
         : scenario === 'review-five' && attempt < 5 ? 'hello ' + attempt : 'hello';
     // In the verification scenarios each round writes other code, so that only the verification guard can stop the task.
-    const round = ['verify-vary', 'verify-same', 'verify-pause', 'reserve', 'spend-notices', 'no-cost'].includes(scenario) ? '// round ' + attempt + '\n' : '';
+    const round = ['verify-vary', 'verify-same', 'verify-until-edited', 'verify-pause', 'reserve', 'spend-notices', 'no-cost'].includes(scenario) ? '// round ' + attempt + '\n' : '';
     fs.writeFileSync('hello.cjs', 'module.exports = ' + JSON.stringify(value) + ';\n' + round);
     if (['check-loop', 'check-vary'].includes(scenario) && attempt < 4) {
       fs.writeFileSync('hello.cjs', 'module.exports = "wrong"; // revision ' + attempt + '\n');
@@ -113,7 +119,8 @@ function claude(scenario) {
       : step === 'spec-review' && first && scenario === 'plan-pause' ? 9.99 : 0.01;
   console.log(JSON.stringify({
     type: 'result', is_error: false,
-    session_id: 'session-' + (reused ? calls.indexOf('spec-review') : calls.length),
+    session_id: request.slot ? 'analysis-' + request.slot : 'session-' + (reused ? calls.indexOf('spec-review') : calls.length),
+    ...(request.slot && { structured_output: answer }),
     usage: { total_tokens: 12 }, total_cost_usd: cost,
     ...(scenario === 'approve' && role === 'Reviewer' && { permission_denials: [{ tool_name: 'Read', tool_input: { file_path: 'PRIVATE_PATH' } }] }),
     result: answer.prose ?? JSON.stringify(answer),
@@ -121,7 +128,7 @@ function claude(scenario) {
 }
 
 // `answers` are merged into the preview answers, for example the repairs and verify forecasts of a budget-only task.
-export function project(t, scenario, tier = 'Standard', answers = {}) {
+export function project(t, scenario, tier = 'Standard', { inDepth = false, ...answers } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'factory cycle '));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const cwd = join(dir, 'project');
@@ -153,6 +160,8 @@ require('node:test')('vary 2', () => assert.notEqual(runs, 2));
 require('node:test')('vary 3', () => assert.notEqual(runs, 3));
 require('node:test')('vary 4', () => assert.notEqual(runs, 4));`,
     'verify-same': "require('node:test')('same', () => assert.equal(runs, 0));",
+    'verify-until-edited': "require('node:test')('same', () => assert.match(fs.readFileSync('hello.cjs', 'utf8'), /fixed by hand/));",
+    'many-assertions': "for (let i=0; i<35; i++) require('node:test')('test '+i, () => assert.equal(require('./hello.cjs'), 'hello'));",
     // 'verify-pause' fails its first full verification only.
     'verify-pause': "require('node:test')('pause', () => assert.notEqual(runs, 1));",
   }[scenario];
@@ -183,6 +192,12 @@ ${forced}
     const command = ['node', '--test', '--test-reporter=tap', file];
     if (scenario === 'nested') put('.agents/factory-checks.json', JSON.stringify([command]));
     else put('.agents/orchestrator.yaml', 'verifier:\n  test_command: ' + command.join(' ') + '\n');
+  }
+  if (scenario === 'test-exception' || scenario === 'file-crash') {
+    const body = "if (require('./hello.cjs') !== 'hello') throw Error('PRIVATE_LOG')";
+    put('error.test.cjs', scenario === 'test-exception'
+      ? "require('node:test')('PRIVATE_TITLE', () => { " + body + " });" : "throw Error('PRIVATE_LOG');");
+    put('.agents/orchestrator.yaml', 'verifier:\n  test_command: node --test --test-reporter=tap error.test.cjs\n');
   }
   if (scenario.includes('browser')) {
     mkdirSync(join(cwd, 'tests'));
@@ -223,7 +238,11 @@ ${forced}
     return child.stdout;
   }
   const prompt = ['prompt', '--json'];
-  const preview = run(prompt, { name: 'demo', description: 'Add a greeting module', answers: { mode: 'auto', tier, ...(scenario === 'partial-rejected' && { repairs: 1 }), ...answers } });
+  let preview = run(prompt, { name: 'demo', description: 'Add a greeting module', answers: { mode: 'auto', tier, ...(inDepth && { risk: 'high' }), ...(scenario === 'partial-rejected' && { repairs: 1 }), ...answers } });
+  if (inDepth) {
+    assert.equal(preview.phase, 'analysis-decision');
+    preview = run(prompt, { ...preview.request, analysisDecision: { answer: 'yes', offerDigest: preview.offer.offerDigest } });
+  }
   assert.equal(preview.phase, 'preview');
   assert.equal(preview.preview.tier, tier);
   assert.equal(preview.preview.cycle, 1);

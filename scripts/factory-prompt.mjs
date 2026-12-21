@@ -9,7 +9,8 @@ import { planPrompt, promptAmount } from './factory-prompt-plan.mjs';
 import { captureDesign, checkDesignPath, saveDesign, withDecisions, withFailure } from './factory-design.mjs';
 import { ceilingAfter, runDesignAgent } from './factory-design-agent.mjs';
 import { FigmaError } from '../bin/figma.js';
-import { designChanged } from './factory.mjs';
+import { designChanged, hasActiveChange } from './factory.mjs';
+import { statusMessages } from './factory-status-messages.mjs';
 import { runAgents } from './factory-agents.mjs';
 import { providerTimeout } from './factory-timeout.mjs';
 import { preflight } from './factory-auth.mjs';
@@ -65,6 +66,7 @@ function guide(output, t) {
   // A refused ceiling raise or cost estimate changed nothing: its code, then what the task still needs.
   if (output.refusal) return '(' + output.refusal + ') ' + t.raiseRefused + (output.operator?.operatorAction ? ' ' + output.operator.operatorAction : '');
   if (output.phase.startsWith('synthesis-')) return output.next;
+  if (output.reason === 'NO_ACTIVE_CHANGE') return output.next;
   if (output.analysis?.recovery && ['uncertain', 'planning-blocked'].includes(output.phase)) {
     return output.operator?.operatorAction ?? output.next;
   }
@@ -105,6 +107,10 @@ function quickRun(plan, paths, options) {
       call.usd = spending(plan.limits, costMicros, estimate);
       recordQuickCall(paths.workflow, call);
       const { phaseDigest, phaseCalls, ...output } = call;
+      // Keep the paid call in the ledger even if the session produced no change.
+      if (call.phase === 'quick' && !hasActiveChange(cwd, name)) {
+        Object.assign(output, { phase: 'blocked', reason: 'NO_ACTIVE_CHANGE', next: statusMessages[language].quickMissing });
+      }
       return { ...output, ...(estimate && { codexEstimate: estimate }),
         ...(row && { codexProjection: codexProjection(phasePlan, plan.limits, { run: call, finished: true, unknown: !reply }) }) };
     }

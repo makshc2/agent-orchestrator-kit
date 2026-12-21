@@ -107,7 +107,7 @@ function scan(cwd, withLive) {
     check(!inspect(join(root, 'running', file + '.lock'), false));
     const { state: call, open, pid } = processInfo(mark);
     effectivePhase(cwd, name, workflow, agents);
-    const found = { workflow, agents, hold: held?.kind ?? null, call, open, pid, obstacle: null };
+    const found = { workflow, agents, activeChange: active, hold: held?.kind ?? null, call, open, pid, obstacle: null };
     const report = reportFromSnapshot(name, found, mark?.command, {});
     check(report.workflow && report.taskBudget?.state !== 'unavailable' && (!workflow.quickCall || report.quickCall));
     const live = journal ? { state: 'ok', journal, record: mark && { id: mark.id, command: mark.command } }

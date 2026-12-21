@@ -536,6 +536,10 @@ function progressProject(t) {
     const req = JSON.parse(fs.readFileSync(0, 'utf8').trim().split('\\n').pop());
     const put = (file, data) => fs.writeFileSync(req.changeDir + '/' + file, data);
     const step = req.operation ?? req.role;
+    if (step === 'Quick') {
+      fs.mkdirSync(req.changeDir, { recursive: true });
+      put('tasks.md', '- [x] 1.1 Greeting');
+    }
     if (step === 'plan') {
       fs.mkdirSync(req.changeDir + '/specs/demo', { recursive: true });
       put('proposal.md', '## Why\\nGreet users.\\n## What Changes\\nPrint hello.\\n## Capabilities\\nGreeting.\\n## Impact\\nCLI.\\n## Non-goals\\nFlags.\\n## Acceptance criteria\\nPrint hello.');

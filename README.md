@@ -9,13 +9,19 @@ Agent Orchestrator Kit adds a local software development workflow to **Codex, Cl
 
 [Install](#quickstart) · [Upgrade](#update) · [Try a task](#local-factory-workflow) · [Set a budget](#budgets-and-codex-pricing) · [Monitor a run](#review-and-continue) · [Reference](docs/reference.md)
 
+## What changed in 0.28.1
+
+- **Quick status.** A task stays ready for review only while its checklist is complete and its full verification is current. If the change is missing, the JSON report returns `NO_ACTIVE_CHANGE`.
+- **Strict recovery.** After a manual fix, a stalled task can resume at code review without repeating the three analyses or the judge. An unusable review can be retried once per revision within the approved budget.
+- **Analysis costs.** The preview shows a target for each analyst. The three parallel calls share the task ceiling. Factory checks their total before starting the judge.
+
+Finish active Factory tasks before upgrading. Their checkpoints are tied to the installed release.
+
 ## What changed in 0.28.0
 
 - **Resumable budgets.** New automatic Standard and Strict tasks use repair and verification counts as forecasts. Factory pauses before the next paid call if the balance cannot cover the next round. You can raise the task ceiling or supply a missing cost estimate when prompted.
 - **Retry protection.** Factory stops before paying to review a rejected plan again. Three matching failures in a row also stop local checks or full verification. Fix the work and run `npx agent-orchestrator-kit factory prompt --continue NAME --json`.
 - **Design and review.** A read-only design agent can fill in missing UI decisions. The final handoff lists items the agents could not verify and asks which review findings to save for this project.
-
-Finish active Factory tasks before upgrading. Their checkpoints are tied to the installed release.
 
 ## What changed in 0.27.4
 

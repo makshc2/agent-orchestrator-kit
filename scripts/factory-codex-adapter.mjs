@@ -1,5 +1,6 @@
 import { messagesForAgent } from './factory-agent-messages.mjs';
 import { CODEX_TIMEOUT_EXIT, spawnProvider } from './factory-timeout.mjs';
+import { codexFailure } from './factory-provider-diagnostic.mjs';
 import { providerExecutable } from './factory-auth.mjs';
 import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -280,10 +281,8 @@ function runCodex(request, prompt, { cwd = process.cwd(), timeout, env = process
       cwd, env, input: prompt, timeout,
       maxBuffer: 4 * 1024 * 1024, encoding: 'utf8',
     });
-    if (child.error?.code === 'ETIMEDOUT') {
-      throw Object.assign(Error('Codex timed out'), { diagnostic: { reason: 'ETIMEDOUT', exitCode: null } });
-    }
-    check(!child.error && child.status === 0);
+    const diagnostic = codexFailure(child);
+    if (diagnostic) throw Object.assign(Error(analysis ? 'Invalid Codex analysis' : 'Codex CLI failed'), { diagnostic });
     codexSucceeded = true;
     usage = telemetry(child.stdout, model, effort, analysis);
     const info = lstatSync(last);
@@ -309,7 +308,7 @@ function runCodex(request, prompt, { cwd = process.cwd(), timeout, env = process
     if (review) check(verdicts.includes(reply.verdict));
     return { ...usage, ...reply };
   } catch (error) {
-    if (error.diagnostic?.reason === 'ETIMEDOUT') throw error;
+    if (error.diagnostic) throw error;
     if (analysis) {
       if (!count(usage?.tokens)) throw Error('Invalid Codex analysis');
       const { agent, ...meters } = usage;
@@ -323,12 +322,17 @@ function runCodex(request, prompt, { cwd = process.cwd(), timeout, env = process
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const timeout = process.argv.at(-2) === '--factory-timeout-ms' ? Number(process.argv.at(-1)) : undefined;
   try {
     const request = JSON.parse(readFileSync(0, 'utf8'));
-    console.log(JSON.stringify(executeCodex(request, { deferVerdict: process.argv[2] === '--defer-verdict' })));
+    console.log(JSON.stringify(executeCodex(request, { timeout, deferVerdict: process.argv[2] === '--defer-verdict' })));
   } catch (error) {
     console.error('Codex adapter failed');
     if (error instanceof CodexResponseError && error.usage) console.log(JSON.stringify(error.usage));
+    if (timeout !== undefined && error.diagnostic) {
+      const { reason, exitCode } = error.diagnostic;
+      console.log(JSON.stringify({ reason, exitCode }));
+    }
     process.exitCode = error.diagnostic?.reason === 'ETIMEDOUT' ? CODEX_TIMEOUT_EXIT
       : error instanceof CodexResponseError ? CODEX_RESPONSE_EXIT : 1;
   }

@@ -106,6 +106,8 @@ A raise sets a new ceiling for this task above the current ceiling and the spend
 
 Factory remembers rejected plan revisions. Returning to any of them stops the task before another paid review. Three consecutive identical local check failures also stop the task, even when only comments change between attempts. A different failure starts a new count. After a manual fix, `factory prompt --continue NAME --json` reruns local checks before review.
 
+For in-depth Strict planning, `factory prompt` shows a per-analyst target in `offer.analysisTargetUsd` and `preview.analysisTargetUsd`. Each analyst receives one quarter of the initial forecast. Factory accounts for all three replies together before starting synthesis. A slot that exceeds its target reports the difference in `overTargetMicros`. Synthesis requires three valid independent replies, known costs and a positive remaining balance. Reaching the shared ceiling ends the analysis stage with `ANALYSIS_CEILING`. Direct runs retain their numeric per-slot caps.
+
 A raise lifts none of the stops that stay: a no-progress stop (`stalled`, which includes three identical failed full verifications), the ceiling stop inside the Strict analysis stage, login, hold, binding and uncertain-call stops, and an unknown cost under a Codex phase schedule. Direct runs and tasks from earlier releases keep their numeric limits and still end as `exhausted` at their verify attempts.
 
 ## Which history counts

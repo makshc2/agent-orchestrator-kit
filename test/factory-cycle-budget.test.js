@@ -99,6 +99,20 @@ test('the call order of a budget-only run accepts more than 12 unreviewed rounds
   assert.throws(() => callOrder({ ...run, automation: { maxRepairs: 10, completions: 2, checks: [] } }), /Invalid Codex phase plan/);
 });
 
+test('earlier plan review retries require the matching failed review on each revision', () => {
+  const run = { automation: budgetOnly, repairs: 0, byRole: byRole(3, 1, 7), specRetry: 3,
+    specRounds: [1, 1, 2, 2, 3, 3], specFailures: [1, 3, 5].map(attempt => ({ attempt, reason: 'REVIEW_TASK_LINES' })) };
+  const at = callOrder(run);
+  assert.deepEqual(at(8), { role: 'Reviewer', attempt: 6, spec: true });
+  assert.deepEqual(at(9), { role: 'Implementer', attempt: 1, round: 1 });
+  assert.deepEqual(at(10), { role: 'Reviewer', attempt: 1, round: 1 });
+  for (const change of [
+    { specFailures: run.specFailures.slice(1) }, { specFailures: [{ attempt: 1 }, ...run.specFailures.slice(1)] },
+    { specRounds: [1, 1, 1, 2, 3, 3] }, { specRounds: [1, 1, 2, 2] },
+    { automation: { maxRepairs: 10, completions: 2, checks: [] } },
+  ]) assert.throws(() => callOrder({ ...run, ...change }), /Invalid Codex phase plan/);
+});
+
 test('the projection of a budget-only Codex plan prices the forecast rounds', () => {
   const plan = codexPlan();
   const history = plan.rows.flatMap(row => Array(3).fill({ ...row, inputTokens: 60000, cacheReadTokens: 0, outputTokens: 10000, tokens: 70000 }));
@@ -246,7 +260,7 @@ test('verify-same: three failed verifications with the same failure stop as stal
   assert.equal(p.run(['status', '--live', '--json']).workflow.attempts, 3);
   assert.equal(state.approval, undefined);
   assert.match(state.previous, /Full verification failed/);
-  assert.match(stopped.operator.operatorAction, /No progress/);
+  assert.match(stopped.operator.operatorAction, /No progress.*Full verification failed the same way three times/);
   const still = p.resume(1);
   assert.equal(still.phase, 'blocked');
   assert.deepEqual(p.calls(), calls);
@@ -258,6 +272,39 @@ test('verify-same: three failed verifications with the same failure stop as stal
   // The hand edit withdraws the approval of round 3, so its review is charged without counting as a round.
   assert.deepEqual(checkpointOf(p).reviewFailures, [3]);
 });
+
+for (const scenario of ['check-loop', 'verify-until-edited']) {
+  test('Strict analysis resumes ' + scenario + ' only after a hand edit, without repeating synthesis', t => {
+    const p = project(t, scenario, 'Strict', { inDepth: true });
+    assert.equal(p.approve(1).phase, 'blocked');
+    const before = checkpointOf(p);
+    assert.equal(before.stopReason, 'stalled');
+    assert.equal(before.taskBudget.charges[1].outcome, 'ok');
+    const calls = p.calls();
+    assert.deepEqual(calls.slice(0, 5), ['analysis', 'analysis', 'analysis', 'synthesis', 'spec-review']);
+    assert.equal(p.resume(1).phase, 'blocked');
+    assert.deepEqual(checkpointOf(p), before);
+    assert.deepEqual(p.calls(), calls);
+    p.put('hello.cjs', 'module.exports = "hello"; // fixed by hand\n');
+    const plan = p.read('design.md');
+    p.put('openspec/changes/demo/design.md', plan + '\nUnreviewed edit\n');
+    const blocked = p.resume(1);
+    assert.equal(blocked.phase, 'blocked');
+    assert.equal(blocked.reason, 'PLAN_CHANGED');
+    assert.match(blocked.message, /approved plan/);
+    assert.equal(blocked.operator.operatorAction, blocked.message);
+    assert.equal(blocked.next, blocked.message);
+    assert.deepEqual(checkpointOf(p), before);
+    assert.deepEqual(p.calls(), calls);
+    p.put('openspec/changes/demo/design.md', plan);
+    assert.equal(p.resume().phase, 'human-pr');
+    assert.equal(p.resume().phase, 'human-pr');
+    assert.deepEqual(p.calls().slice(calls.length), [...(scenario === 'check-loop' ? ['verify'] : []), 'Reviewer', 'verify']);
+    const after = checkpointOf(p);
+    assert.equal(after.stopReason, undefined);
+    assert.equal(after.taskBudget.calls.length, before.taskBudget.calls.length + 1);
+  });
+}
 
 const reviewRound = ['plan', 'spec-review', 'implement', 'Reviewer'];
 // Each pause stops before a paid call, keeps the findings for that call and makes no call on a continue.

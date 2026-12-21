@@ -47,6 +47,30 @@ const APPLY = '/opsx:apply demo leaving the last task unchecked, then ' + P + 'v
 const HOLD = kind => 'Operator ' + kind + ' is active (pause and stop differ only in this label): ' + RESUME + ' lifts it';
 const terminal = (why, manual) => 'Terminal for the role run: ' + why + ', so Factory run launches nothing more for demo. Continue by hand: ' + manual;
 const w = (phase, tier = 'Standard') => ({ identity: 'ticket:PRIVATE', budget: 2, tier, reason: 'standard-scope', attempts: 0, phase });
+
+test('a refusal to continue explains the changed inputs before the older stall, without hiding a live call', () => {
+  const workflow = { ...w('failed', 'Strict'), triage: { language: 'uk' }, prompt: { cycle: 1 } };
+  const agents = { phase: 'blocked', stopReason: 'stalled', automation: { budgetOnly: true }, verifyStall: { repeats: 3 } };
+  const show = (reason, call = 'gone') => operatorStatus({ name: 'demo', workflow, agents, reason, call });
+  assert.match(show().operatorAction, /тричі/);
+  for (const [reason, words] of [['BINDING_CHANGED', /шлях.*провайдер/], ['PLAN_CHANGED', /схвален.*план/]]) {
+    const status = show(reason);
+    assert.equal(status.phase, 'agents:blocked');
+    assert.match(status.operatorAction, words);
+    assert.doesNotMatch(status.operatorAction, /тричі/);
+    assert.equal(show(reason, 'alive').running, true);
+    assert.equal(show(reason, 'unproven').running, 'unknown');
+  }
+});
+
+test('Quick keeps reconciliation visible even with verified work ready for review', () => {
+  for (const phase of ['uncertain', 'budget', 'pending']) {
+    const workflow = { ...w('human-pr', 'Quick'), quickCall: { phase } };
+    const status = operatorStatus({ name: 'demo', workflow, call: 'gone' });
+    assert.equal(status.phase, 'human-pr');
+    assert.match(status.operatorAction, /Reconcile provider spend.*Do not replay.*report demo.*Human PR/);
+  }
+});
 const a = (phase, reserved) => ({ phase, reserved, previous: 'PRIVATE summary', usage: { tokens: 1, costMicros: 1 } });
 
 // [label, input, running, phase, finished, operatorAction, required]

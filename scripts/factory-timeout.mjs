@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { readAdapterDiagnostic } from './factory-provider-diagnostic.mjs';
 
 const defaultTimeout = 30 * 60 * 1000;
 const maximumTimeout = 24 * 60 * 60 * 1000;
@@ -32,10 +33,12 @@ export function spawnProvider(command, args, options, codexAdapter = false) {
   const timeout = providerTimeout(options.timeout, options.env);
   if (!codexAdapter) return spawnTimed(command, args, { ...options, timeout });
   // Let the built-in adapter reap the CLI and remove its private schema and answer.
-  const env = { ...options.env, FACTORY_PROVIDER_TIMEOUT_MS: String(timeout) };
-  const child = spawnTimed(command, args, { ...options, env, timeout: timeout + CLEANUP_MS });
+  // Quick can verify inside the CLI. Keep its fingerprinted environment unchanged.
+  const child = spawnTimed(command, [...args, '--factory-timeout-ms', String(timeout)],
+    { ...options, timeout: timeout + CLEANUP_MS });
   if (!child.error && child.status === CODEX_TIMEOUT_EXIT) {
     return { status: null, error: { code: 'ETIMEDOUT' } };
   }
+  if (!child.error && child.status === 1) child.diagnostic = readAdapterDiagnostic(child.stdout);
   return child;
 }

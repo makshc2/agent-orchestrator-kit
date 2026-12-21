@@ -32,6 +32,10 @@ export function verification(cwd) {
 
 export const actions = `
   const spec = req.operation === 'spec-review';
+  if (req.role === 'Quick' && !fs.existsSync('empty-quick')) {
+    fs.mkdirSync(req.changeDir, { recursive: true });
+    fs.writeFileSync(req.changeDir + '/tasks.md', '- [x] 1.1 Fix typo');
+  }
   const summary = spec ? '1.1 | ✓ | complete\\n1.2 | ✓ | verified' : 'ok';
   if (req.role === 'Implementer') {
     const tasks = req.changeDir + '/tasks.md';

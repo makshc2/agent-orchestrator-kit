@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.28.1] - 2026-12-21
+
+### Changed
+
+- Automatic Strict planning shows the cost target for each of the three analysts. Factory checks their combined spend against the approved ceiling before calling the judge. Direct runs and explicit token caps keep their existing limits.
+
+### Fixed
+
+- A stalled Strict task can review a manual code fix without rerunning the analyses or the judge. A changed plan or provider configuration now explains why continuation was refused.
+- Automatic reviews can retry an unusable response once per revision when the cost is known and the remaining budget allows it. This also works with Codex phase pricing.
+- Quick withdraws stale readiness when code, tasks or verification inputs change. An absent change returns `NO_ACTIVE_CHANGE` in the JSON report. Codex timeouts no longer invalidate otherwise current verification evidence.
+- Claude and Codex report distinct rate and context limits. Factory keeps up to 16 unambiguous assertion failures from larger TAP reports and can act on a verified exception inside a Node.js test.
+- Scope estimates preserve paths such as `scripts/payments.test.js` and distinguish runtime names such as Node.js from filenames.
+
 ## [0.28.0] - 2026-12-20
 
 ### Added

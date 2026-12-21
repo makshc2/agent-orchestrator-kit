@@ -110,6 +110,30 @@ export function readReport(report) {
   try { return JSON.parse(report.stdout); } catch { return null; }
 }
 
+export function currentReport(cwd, name) {
+  const result = runKit(cwd, 'hooks', 'report', '--change', name, '--json');
+  return readReport(result);
+}
+
+export function taskStatus(cwd, name) {
+  const path = join(cwd, 'openspec/changes', name, 'tasks.md');
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isFile()) return 'missing';
+  const tasks = [...readFileSync(path, 'utf8').matchAll(/^\s*- \[([ xX])\]/gm)];
+  if (!tasks.length) return 'missing';
+  return tasks.some(task => task[1] === ' ') ? 'pending' : 'done';
+}
+
+export function hasActiveChange(cwd, name) {
+  return lstatSync(join(cwd, 'openspec/changes', name), { throwIfNoEntry: false })?.isDirectory() === true;
+}
+
+export function quickReady(cwd, name, report = id => currentReport(cwd, id)) {
+  if (!hasActiveChange(cwd, name) || taskStatus(cwd, name) !== 'done') return false;
+  const checks = report(name)?.checks;
+  return Array.isArray(checks) && checks.some(c => c?.scope === 'full')
+    && checks.every(c => c?.status === 'PASS');
+}
+
 export function currentPlan(dir, digest) {
   try { return readPlan(dir).digest === digest; } catch { return false; }
 }

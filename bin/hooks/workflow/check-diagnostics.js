@@ -137,7 +137,7 @@ export function browserOutput(root) {
   };
 }
 
-export function diagnosticBlock(root, check, ran, assertions, browser) {
+export function diagnosticBlock(root, check, ran, assertions, browser, exceptions) {
   const exitCode = Number.isSafeInteger(ran.exitCode) ? ran.exitCode : null;
   const diagnostic = { check, exitCode, category: 'unknown', locations: [], omitted: null };
   const result = { diagnostic };
@@ -148,9 +148,9 @@ export function diagnosticBlock(root, check, ran, assertions, browser) {
     if (exitCode >= 128) return result;
     const parsed = browser?.parse();
     if (parsed?.infrastructure) diagnostic.category = 'infrastructure';
-    const candidates = browser ? parsed?.locations : assertions;
+    const candidates = browser ? parsed?.locations : exceptions?.length ? exceptions : assertions;
     if (!candidates?.length) return result;
-    diagnostic.category = browser ? 'browser' : 'assertion';
+    diagnostic.category = browser ? 'browser' : exceptions?.length ? 'test-error' : 'assertion';
     if (browser) result.browserProof = parsed.browserProof;
     const files = browser ? null : inventory(root);
     for (const item of candidates) {
@@ -163,6 +163,10 @@ export function diagnosticBlock(root, check, ran, assertions, browser) {
       diagnostic.locations.pop();
       diagnostic.omitted++;
     }
+    if (diagnostic.category === 'test-error') {
+      if (diagnostic.locations.length) result.exceptionProof = { kind: 'node-test-exception', ...diagnostic.locations[0] };
+      else Object.assign(diagnostic, { category: 'exit', omitted: null });
+    }
   }
   return result;
 }
@@ -170,10 +174,10 @@ export function diagnosticBlock(root, check, ran, assertions, browser) {
 export function validDiagnostic(root, block) {
   if (!closed(block, ['check', 'exitCode', 'category', 'locations', 'omitted'])
       || !positive(block.check) || !(block.exitCode === null || Number.isSafeInteger(block.exitCode))
-      || !['timeout', 'infrastructure', 'assertion', 'browser', 'exit', 'unknown'].includes(block.category)
+      || !['timeout', 'infrastructure', 'assertion', 'browser', 'test-error', 'exit', 'unknown'].includes(block.category)
       || !Array.isArray(block.locations) || block.locations.length > 5
       || Buffer.byteLength(JSON.stringify(block)) > 1024) return false;
-  if (!['assertion', 'browser'].includes(block.category)) return !block.locations.length && block.omitted === null;
+  if (!['assertion', 'browser', 'test-error'].includes(block.category)) return !block.locations.length && block.omitted === null;
   if (!positive(block.exitCode) || block.exitCode >= 128 || !Number.isSafeInteger(block.omitted) || block.omitted < 0
       || !(block.locations.length || (block.category === 'assertion' && block.omitted))) return false;
   const files = inventory(root);

@@ -16,7 +16,7 @@ import { cleanDesignInput, designFor, designReason, designTaskText } from './fac
 import { providerAvailability } from './factory-auth.mjs';
 import { installedProviders, supportsAnalysis } from './factory-providers.mjs';
 import { AGENT_ROLES, validName } from './factory-status.mjs';
-import { createBudget } from './factory-task-budget.mjs';
+import { analysisTarget, createBudget } from './factory-task-budget.mjs';
 import { expectedTimeMs, expectedTokens } from './factory-targets.mjs';
 import { ceiling, dollars, usdMicros } from './factory-usd.mjs';
 import { usdCeiling, UNLIMITED_COST_MICROS } from './factory-ceiling.mjs';
@@ -32,9 +32,17 @@ export function promptAmount(value, t) {
 }
 
 function mentionedPaths(cwd, description) {
-  const mentions = description.match(/(?:[\p{L}\d_.-]+\/)*[\p{L}\d_-]+\.(?:[cm]?[jt]sx?|vue|svelte|css|scss|html|json|md|py|rb|go|rs|java|php|ya?ml|sql|toml|txt)\b/giu) ?? [];
-  const paths = new Set(mentions.map(path => path.replace(/^(?:\.\/)+/, '')));
-  const basenames = [...paths].filter(path => !path.includes('/'));
+  const mentions = description.matchAll(/(?<![\p{L}\d_.-])(?:[\p{L}\d_.-]+\/)*[\p{L}\d_.-]+\.(?:[cm]?[jt]sx?|vue|svelte|css|scss|html|json|md|py|rb|go|rs|java|php|ya?ml|sql|toml|txt)\b/giu);
+  const paths = new Set();
+  const technologies = new Set();
+  for (const { 0: mention, index } of mentions) {
+    const path = mention.replace(/^(?:\.\/)+/, '');
+    // Bare technology names count only when Git resolves them to a real file.
+    // Quoted filenames and explicit paths also cover files about to be created.
+    if (/^(?:node|next|nuxt)\.js$/i.test(mention) && !/[`'"]/.test(description[index - 1])) technologies.add(path);
+    else paths.add(path);
+  }
+  const basenames = [...new Set([...paths, ...technologies])].filter(path => !path.includes('/'));
   if (basenames.length) {
     const tracked = spawnSync('git', ['ls-files', '-z', '--', ...basenames.map(file => ':(glob)**/' + file)],
       { cwd, encoding: 'utf8', timeout: 2000, maxBuffer: 256 * 1024 });
@@ -130,6 +138,7 @@ export function quoteAnalysis({ cwd, name, ticket, assessment, settings, baselin
     scope: { files: ticket.files, ...(ticket.paths && { paths: ticket.paths }), highRisk: ticket.highRisk, risks: ticket.risks },
     reasons: [...scopeReasons(ticket, assessment, t), ...(ticket.design ? designReason(ticket.design, ticket.language) : [])],
     baselineUsd: baseline.usd, extraUsd: extra / 100, combinedUsd: combined.usd,
+    analysisTargetUsd: analysisTarget(Math.round(combined.usd * 1e6)) / 1e6,
     ceilingUsd: settings.ceilingUsd, basis: baseline.basis, rates, executors,
   };
   if (ordinary) {
@@ -163,6 +172,7 @@ function quoteMessage(offer, t) {
     t.task + ' ' + name + ' — ' + description,
     ...offer.reasons,
     'Strict · ' + t.analysisName + ' · Architect → ' + executors.Architect + '. ' + t.analysis,
+    t.analysisTarget + ' $' + offer.analysisTargetUsd + '.',
     t.estimate + ' · ' + t.base + ' ' + money(baselineUsd) + ', ' + t.extra + ' ' + money(extraUsd)
       + ', ' + t.total + ' ' + money(combinedUsd) + '. ' + t.ceiling + ' ' + money(ceilingUsd) + '.',
     ...Object.entries(offer.rates).map(([provider, rates]) =>
@@ -330,6 +340,7 @@ export function planPrompt(input, cwd) {
       ? [t.preferClaude] : []),
     ...(analysis?.reason ? [analysis.reason] : []),
     ...(analysis?.offer ? [enhanced ? t.enhanced : t.base + ' · 1 × Architect'] : []),
+    ...(enhanced ? [t.analysisTarget + ' $' + analysis.offer.analysisTargetUsd + '.'] : []),
     quick ? '1 × Quick' : t.steps + ' ' + t.automaticCycle,
     ...(samples ? [t.history + ' (' + samples + ').'] : []),
   ];
@@ -348,6 +359,7 @@ export function planPrompt(input, cwd) {
   const preview = {
     ...(design && { design }),
     ...(phasePlan && { phasePlan }),
+    ...(enhanced && { analysisTargetUsd: analysis.offer.analysisTargetUsd }),
     ...(!quick && { cycle: 1, automation }), tier, executors, reasons, repairs, verify, initialUsd: initial / 1e6, ceilingUsd: usdCeiling(cap).ceilingUsd,
     forecast: estimate, ...(!quick && { recommendedCeilingUsd: recommended }),
     overUsd: over === null ? null : over / 1e6, available: choices, providerStatus: checks,
